@@ -16,6 +16,7 @@ to it over the system bus:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import logging
 import os
@@ -26,7 +27,10 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 from typing import Optional
+
+_FICLONE = 0x40049409  # Linux FS_IOC_FICLONE (instant zero-space CoW clone on btrfs/xfs)
 
 LOG = logging.getLogger("aurora-awdld")
 
@@ -42,6 +46,7 @@ INTROSPECTION = f"""
     <method name="GetState"><arg type="a{{sv}}" direction="out"/></method>
     <method name="SetEnabled"><arg name="on" type="b" direction="in"/></method>
     <method name="SetReceiving"><arg name="seconds" type="i" direction="in"/></method>
+    <method name="SetReceiveMode"><arg name="mode" type="s" direction="in"/><arg name="seconds" type="i" direction="in"/></method>
     <method name="SetName"><arg name="name" type="s" direction="in"/><arg type="s" direction="out"/></method>
     <method name="Browse"><arg name="on" type="b" direction="in"/></method>
     <method name="GetPeers"><arg type="aa{{sv}}" direction="out"/></method>
@@ -50,10 +55,29 @@ INTROSPECTION = f"""
       <arg name="offer" type="s" direction="in"/><arg name="accept" type="b" direction="in"/>
       <arg type="b" direction="out"/>
     </method>
+    <method name="AnswerAndTrust">
+      <arg name="offer" type="s" direction="in"/><arg name="accept" type="b" direction="in"/>
+      <arg name="trust" type="b" direction="in"/><arg type="b" direction="out"/>
+    </method>
+    <method name="GetTrusted"><arg type="aa{{sv}}" direction="out"/></method>
+    <method name="TrustDevice">
+      <arg name="name" type="s" direction="in"/><arg name="model" type="s" direction="in"/>
+      <arg name="sender_id" type="s" direction="in"/><arg name="auto_accept" type="b" direction="in"/>
+      <arg type="a{{sv}}" direction="out"/>
+    </method>
+    <method name="UntrustDevice"><arg name="id" type="s" direction="in"/><arg type="b" direction="out"/></method>
+    <method name="GetContacts"><arg type="as" direction="out"/></method>
+    <method name="SetContacts"><arg name="contacts" type="as" direction="in"/><arg type="as" direction="out"/></method>
     <method name="Send">
       <arg name="peer" type="s" direction="in"/>
       <arg name="names" type="as" direction="in"/>
       <arg name="files" type="ah" direction="in"/>
+      <arg name="transfer" type="s" direction="out"/>
+    </method>
+    <method name="SendText">
+      <arg name="peer" type="s" direction="in"/>
+      <arg name="text" type="s" direction="in"/>
+      <arg name="title" type="s" direction="in"/>
       <arg name="transfer" type="s" direction="out"/>
     </method>
     <method name="Cancel"><arg name="transfer" type="s" direction="in"/><arg type="b" direction="out"/></method>
@@ -64,6 +88,8 @@ INTROSPECTION = f"""
     <signal name="OfferAdded"><arg type="a{{sv}}"/></signal>
     <signal name="OfferClosed"><arg name="offer" type="s"/><arg name="outcome" type="s"/></signal>
     <signal name="TransferChanged"><arg type="a{{sv}}"/></signal>
+    <signal name="TrustedChanged"><arg type="aa{{sv}}"/></signal>
+    <signal name="HandoffReceived"><arg type="a{{sv}}"/></signal>
   </interface>
 </node>
 """
@@ -161,6 +187,7 @@ class Service:
 
     def __init__(self, engine_kwargs: dict, polkit: bool = True, allow_uids: tuple = ()) -> None:
         from gi.repository import Gio, GLib
+        from .continuity import apply_incoming_items
         from .engine import Engine
         self.Gio, self.GLib = Gio, GLib
         self.polkit = polkit
@@ -173,7 +200,10 @@ class Service:
         os.chmod(staging, 0o711)
         self.deliver = Deliverer(staging)
         self.engine = Engine(emit=self._emit, deliver=self.deliver, staging_dir=staging,
-                             cert_dir=self.state_dir / "tls", **engine_kwargs)
+                             cert_dir=self.state_dir / "tls",
+                             trust_path=self.state_dir / "trusted.json",
+                             on_items=self._on_incoming_items, **engine_kwargs)
+        self._apply_items = apply_incoming_items
         self.out_dir = self.state_dir / "outgoing"
         self.out_dir.mkdir(mode=0o700, exist_ok=True)
         self.conn = None
@@ -220,8 +250,11 @@ class Service:
                 pass
         if saved.get("owner") is not None:
             self.deliver.owner_uid = int(saved["owner"])
-        if saved.get("discoverable"):
-            self.engine.set_receiving(0)  # remembered; applied when AWDL comes on
+        saved_mode = saved.get("receive_mode")
+        if saved_mode in ("contacts", "everyone"):
+            self.engine.set_receive_mode(saved_mode, 0)
+        elif saved.get("discoverable"):
+            self.engine.set_receive_mode("everyone", 0)
         if saved.get("enabled"):
             self.engine.set_enabled(True)
 
@@ -256,6 +289,12 @@ class Service:
         elif kind == "transfer":
             args = GLib.Variant("(a{sv})", (to_variant_dict(payload),))
             name = "TransferChanged"
+        elif kind == "trusted":
+            args = GLib.Variant("(aa{sv})", ([to_variant_dict(d) for d in payload["devices"]],))
+            name = "TrustedChanged"
+        elif kind == "handoff":
+            args = GLib.Variant("(a{sv})", (to_variant_dict(payload),))
+            name = "HandoffReceived"
         else:
             return False
         self.conn.emit_signal(None, OBJECT_PATH, IFACE, name, args)
@@ -337,6 +376,13 @@ class Service:
                 e.set_receiving(int(seconds))
                 self._save_state()
                 inv.return_value(None)
+            elif method == "SetReceiveMode":
+                mode, seconds = params.unpack()
+                if mode != "off":
+                    self.deliver.owner_uid = self._caller_uid(sender)
+                e.set_receive_mode(str(mode), int(seconds))
+                self._save_state()
+                inv.return_value(None)
             elif method == "Browse":
                 (on,) = params.unpack()
                 have = self.browsers.get(sender, 0)
@@ -357,8 +403,32 @@ class Service:
                     self.deliver.owner_uid = self._caller_uid(sender)
                     self._save_state()
                 inv.return_value(GLib.Variant("(b)", (e.answer(offer, accept),)))
+            elif method == "AnswerAndTrust":
+                offer, accept, trust = params.unpack()
+                if accept:
+                    self.deliver.owner_uid = self._caller_uid(sender)
+                    self._save_state()
+                inv.return_value(GLib.Variant("(b)", (e.answer(offer, accept, trust=trust),)))
+            elif method == "GetTrusted":
+                inv.return_value(GLib.Variant("(aa{sv})", ([to_variant_dict(d) for d in e.trusted_devices()],)))
+            elif method == "TrustDevice":
+                dname, dmodel, sid, auto = params.unpack()
+                dev = e.trust_device(dname, dmodel, sid, auto_accept=bool(auto))
+                inv.return_value(GLib.Variant("(a{sv})", (to_variant_dict(dev),)))
+            elif method == "UntrustDevice":
+                (did,) = params.unpack()
+                inv.return_value(GLib.Variant("(b)", (e.untrust_device(did),)))
+            elif method == "GetContacts":
+                inv.return_value(GLib.Variant("(as)", (e.contacts(),)))
+            elif method == "SetContacts":
+                (contacts,) = params.unpack()
+                inv.return_value(GLib.Variant("(as)", (e.set_contacts(contacts),)))
             elif method == "Send":
                 self._send(sender, params, inv)
+            elif method == "SendText":
+                peer_id, text, title = params.unpack()
+                tid = e.send_text(peer_id, text, title=title or "Clipboard")
+                inv.return_value(GLib.Variant("(s)", (tid,)))
             elif method == "Cancel":
                 (tid,) = params.unpack()
                 inv.return_value(GLib.Variant("(b)", (e.cancel(tid),)))
@@ -384,31 +454,72 @@ class Service:
             inv.return_dbus_error("org.aurora.Awdl1.Error.Failed", str(exc))
 
     def _send(self, sender, params, inv) -> None:
-        """Copy the caller's open files into a private directory, then send those."""
+        """Stage the caller's open file descriptors (reflink if possible, else async copy) and send."""
         peer = params.get_child_value(0).get_string()
         names = params.get_child_value(1).unpack()
         handles = params.get_child_value(2).unpack()
         fdlist = inv.get_message().get_unix_fd_list()
         if fdlist is None or len(handles) != len(names) or not names:
             raise ValueError("one open file per name is needed")
-        box = Path(self._mkdtemp())
-        paths: list[Path] = []
+        # Extract and own the FDs synchronously before returning from the D-Bus handler.
+        staged_fds: list[tuple[str, int]] = []
         try:
             for name, h in zip(names, handles):
-                fd = fdlist.get(h)
-                dest = box / safe_name(name)
-                n = 1
-                while dest.exists():
-                    dest = box / f"{Path(safe_name(name)).stem} ({n}){Path(safe_name(name)).suffix}"
-                    n += 1
-                with os.fdopen(fd, "rb") as src, open(dest, "xb") as out:
-                    shutil.copyfileobj(src, out, 1 << 20)
-                paths.append(dest)
+                staged_fds.append((safe_name(name), fdlist.get(h)))
         except Exception:
-            shutil.rmtree(box, ignore_errors=True)
+            for _, fd in staged_fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             raise
-        tid = self.engine.send(peer, paths, on_finished=lambda _t: shutil.rmtree(box, ignore_errors=True))
-        inv.return_value(self.GLib.Variant("(s)", (tid,)))
+
+        def _stage_and_send() -> None:
+            box = Path(self._mkdtemp())
+            paths: list[Path] = []
+            try:
+                for base_name, fd in staged_fds:
+                    dest = box / base_name
+                    n = 1
+                    while dest.exists():
+                        dest = box / f"{Path(base_name).stem} ({n}){Path(base_name).suffix}"
+                        n += 1
+                    with os.fdopen(fd, "rb") as src, open(dest, "xb") as out:
+                        cloned = False
+                        try:
+                            fcntl.ioctl(out.fileno(), _FICLONE, src.fileno())
+                            cloned = True
+                        except OSError:
+                            pass
+                        if not cloned:
+                            shutil.copyfileobj(src, out, 1 << 20)
+                    paths.append(dest)
+                tid = self.engine.send(
+                    peer, paths, on_finished=lambda _t: shutil.rmtree(box, ignore_errors=True),
+                )
+            except Exception as exc:
+                for _, fd in staged_fds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                shutil.rmtree(box, ignore_errors=True)
+                LOG.warning("Send staging failed: %s", exc)
+                self.GLib.idle_add(
+                    lambda msg=str(exc): (
+                        inv.return_dbus_error("org.aurora.Awdl1.Error.Failed", msg), False
+                    )[1]
+                )
+                return
+            self.GLib.idle_add(
+                lambda t=tid: (inv.return_value(self.GLib.Variant("(s)", (t,))), False)[1]
+            )
+
+        threading.Thread(target=_stage_and_send, name="awdl-stage", daemon=True).start()
+
+    def _on_incoming_items(self, items: list[dict], sender: str) -> None:
+        """Handle URL/text handoff items arriving via AWDL /Ask."""
+        self._apply_items(items, sender=sender, auto_open=False)
 
     def _mkdtemp(self) -> str:
         import tempfile
@@ -429,8 +540,13 @@ class Service:
         want_on = st["enabled"] or st["status"] == "starting"
         try:
             tmp = self.state_dir / "state.json.tmp"
-            tmp.write_text(json.dumps({"enabled": bool(want_on), "discoverable": bool(st["discoverable"]),
-                                       "owner": self.deliver.owner_uid, "name": self._custom_name}))
+            tmp.write_text(json.dumps({
+                "enabled": bool(want_on),
+                "discoverable": bool(st["discoverable"]),
+                "receive_mode": st.get("receive_mode", "everyone" if st["discoverable"] else "off"),
+                "owner": self.deliver.owner_uid,
+                "name": self._custom_name,
+            }))
             tmp.replace(self.state_dir / "state.json")
         except OSError as exc:
             LOG.debug("saving state: %s", exc)
@@ -444,6 +560,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--allow-user", action="append", default=[], metavar="USER",
                    help="Let this user use AWDL without asking polkit (systems without polkit)")
     p.add_argument("--no-ble", action="store_true", help="No Bluetooth wake advert or listener")
+    p.add_argument("--no-quic", action="store_true", help="Disable HTTP/3 (QUIC) receiver/sender")
+    p.add_argument("--quic-port", type=int, default=0, help="UDP port for HTTP/3 (default: ephemeral)")
     p.add_argument("--quiet-start", type=float, default=20.0)
     p.add_argument("--port", type=int, default=8770)
     p.add_argument("--name", default=None, help="Computer name shown to others (default: the pretty host name)")
@@ -457,7 +575,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     from gi.repository import Gio
     svc = Service({
         "ifname": a.interface, "computer_name": a.name or computer_name(), "model": a.model,
-        "port": a.port, "ble": not a.no_ble, "quiet_start": a.quiet_start, "state_dir": a.state_dir,
+        "port": a.port, "ble": not a.no_ble, "quic": not a.no_quic, "quic_port": a.quic_port,
+        "quiet_start": a.quiet_start, "state_dir": a.state_dir,
         "neighbors": not a.no_neighbors,
     }, polkit=not a.no_polkit, allow_uids=tuple(pwd.getpwnam(u).pw_uid for u in a.allow_user))
     svc.run(Gio.BusType.SESSION if a.session_bus else Gio.BusType.SYSTEM)

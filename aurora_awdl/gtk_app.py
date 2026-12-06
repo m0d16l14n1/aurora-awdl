@@ -24,9 +24,14 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
+import tempfile
+import threading
 import time
 from typing import Optional
+from urllib.parse import unquote, urlparse
 
 import math
 
@@ -216,23 +221,30 @@ class DeviceTile(Gtk.Box):
         self.icon.set_from_gicon(Gio.ThemedIcon.new_from_names(KIND_ICONS.get(peer.get("kind"), KIND_ICONS["computer"])))
         self.name.set_label(peer.get("name") or "Apple device")
         self.set_tooltip_text(f"{peer.get('name')}  ·  {peer.get('model') or 'Apple device'}")
-        busy = transfer is not None and transfer.get("state") in ("waiting", "sending")
+        busy = transfer is not None and transfer.get("state") in ("waiting", "sending", "receiving")
         self.avatar.set_css_classes(["awdl-avatar"] + (["busy"] if busy else []))
-        self.ring.set_visible(bool(transfer and transfer.get("state") == "sending"))
+        st = transfer.get("state") if transfer else None
+        total = int(transfer.get("total") or 0) if transfer else 0
+        done = int(transfer.get("done") or 0) if transfer else 0
+        self.ring.set_visible(bool(transfer and st in ("sending", "receiving") and total > 0))
         if transfer is None:
             self.state.set_label(peer.get("model") or ("" if peer.get("resolved") else "…"))
             return
-        st = transfer.get("state")
-        total = int(transfer.get("total") or 0)
-        done = int(transfer.get("done") or 0)
         if st == "waiting":
             self.state.set_label("Waiting…")
         elif st == "sending":
             frac = done / total if total else 0.0
             self.ring.set_fraction(frac)
             self.state.set_label(f"Sending {int(frac * 100)} %")
+        elif st == "receiving":
+            if total:
+                frac = min(1.0, done / total)
+                self.ring.set_fraction(frac)
+                self.state.set_label(f"Receiving {int(frac * 100)} %")
+            else:
+                self.state.set_label(f"Receiving {human_size(done)}" if done else "Receiving…")
         elif st == "done":
-            self.state.set_label("Sent")
+            self.state.set_label("Received" if transfer.get("direction") == "in" else "Sent")
         elif st == "declined":
             self.state.set_label("Declined")
         elif st == "cancelled":
@@ -253,9 +265,14 @@ class AwdlWindow(Adw.ApplicationWindow):
         super().__init__(application=app, title="AWDL", default_width=560, default_height=680)
         self.app = app
         self.tiles: dict[str, DeviceTile] = {}
-        self.peer_transfer: dict[str, dict] = {}  # peer name -> latest outgoing transfer
+        self.peer_transfer: dict[str, dict] = {}  # peer name -> latest transfer
         self.transfer_rows: dict[str, Adw.ActionRow] = {}
+        self.trusted_rows: dict[str, Adw.ActionRow] = {}
         self.pending_send: list[Gio.File] = []
+        self.pending_text: Optional[tuple[str, str]] = None  # (text, title)
+        self.pending_cleanup: Optional[Path] = None
+        self.display_server = None
+        self.display_url: str = ""
         self.browsing = False
 
         view = Adw.ToolbarView()
@@ -283,7 +300,7 @@ class AwdlWindow(Adw.ApplicationWindow):
         self.stack.add_named(page, "main")
 
         self.send_banner = Adw.Banner(revealed=False, button_label="Cancel")
-        self.send_banner.connect("button-clicked", lambda *_: self._set_pending([]))
+        self.send_banner.connect("button-clicked", lambda *_: self._clear_pending())
 
         recv = Adw.PreferencesGroup(title="This Computer")
         # The name iPhones and Macs show for us; the service cleans it (no control characters,
@@ -291,15 +308,29 @@ class AwdlWindow(Adw.ApplicationWindow):
         self.name_row = Adw.EntryRow(title="Name", show_apply_button=True)
         self.name_row.connect("apply", self._on_name_apply)
         recv.add(self.name_row)
-        self.discover_row = Adw.SwitchRow(title="Discoverable")
-        self.discover_handler = self.discover_row.connect("notify::active", self._on_discover)
-        recv.add(self.discover_row)
+        self._modes = ("off", "contacts", "everyone")
+        self.mode_row = Adw.ComboRow(
+            title="Receiving",
+            model=Gtk.StringList.new(["Off", "Known Devices Only", "Everyone"]),
+        )
+        self.mode_handler = self.mode_row.connect("notify::selected", self._on_mode)
+        recv.add(self.mode_row)
+        self.contacts_row = Adw.EntryRow(
+            title="Contact Emails / Phones (for Contacts-Only BLE Wake)",
+            show_apply_button=True,
+        )
+        self.contacts_row.connect("apply", self._on_contacts_apply)
+        recv.add(self.contacts_row)
         page.add(recv)
 
         nearby = Adw.PreferencesGroup(title="Nearby")
+        clip_btn = Gtk.Button(label="Send Clipboard", valign=Gtk.Align.CENTER)
+        clip_btn.add_css_class("flat")
+        clip_btn.connect("clicked", self._on_send_clipboard)
+        nearby.set_header_suffix(clip_btn)
         self.nearby_hint = Gtk.Label(wrap=True, xalign=0,
-                                     label="Looking for devices… On an iPhone, open Control Center or "
-                                           "Settings › General › AirDrop and choose Everyone for 10 Minutes.")
+                                     label="Looking for devices… On an iPhone or iPad, set AirDrop to "
+                                           "Everyone for 10 Minutes (or add your email/phone above for Contacts Only).")
         self.nearby_hint.add_css_class("dim-label")
         self.spinner = Gtk.Spinner(spinning=True)
         hint_box = Gtk.Box(spacing=10, margin_top=6, margin_bottom=6)
@@ -315,6 +346,34 @@ class AwdlWindow(Adw.ApplicationWindow):
         holder.append(self.flow)
         nearby.add(holder)
         page.add(nearby)
+
+        disp_group = Adw.PreferencesGroup(title="Wireless Second Display")
+        self.display_row = Adw.SwitchRow(
+            title="Extend Screen to iPad / Tablet",
+            subtitle="Creates a virtual monitor with a one-time paired session link",
+        )
+        self.display_handler = self.display_row.connect("notify::active", self._on_display_toggle)
+        disp_group.add(self.display_row)
+        self.display_actions_row = Adw.ActionRow(
+            title="Display Ready",
+            subtitle="Push the one-time link to your iPad over AWDL or copy it",
+            visible=False,
+        )
+        disp_btns = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+        self.display_push_btn = Gtk.Button(label="Send to Device")
+        self.display_push_btn.add_css_class("suggested-action")
+        self.display_push_btn.connect("clicked", self._on_display_push)
+        disp_copy_btn = Gtk.Button(icon_name="edit-copy-symbolic", tooltip_text="Copy one-time link")
+        disp_copy_btn.add_css_class("flat")
+        disp_copy_btn.connect("clicked", self._on_display_copy)
+        disp_btns.append(self.display_push_btn)
+        disp_btns.append(disp_copy_btn)
+        self.display_actions_row.add_suffix(disp_btns)
+        disp_group.add(self.display_actions_row)
+        page.add(disp_group)
+
+        self.trusted_group = Adw.PreferencesGroup(title="Known Devices", visible=False)
+        page.add(self.trusted_group)
 
         self.transfers_group = Adw.PreferencesGroup(title="Transfers", visible=False)
         clear = Gtk.Button(label="Clear", valign=Gtk.Align.CENTER)
@@ -359,16 +418,45 @@ class AwdlWindow(Adw.ApplicationWindow):
             GLib.idle_add(lambda: (self.set_focus(None), False)[1])
         if st.get("name") and self.name_row.get_text() != st["name"] and not self._name_focused():
             self.name_row.set_text(st["name"])
-        discoverable = bool(st.get("discoverable", st.get("receiving")))
-        self.discover_row.handler_block(self.discover_handler)
-        self.discover_row.set_active(discoverable)
-        self.discover_row.handler_unblock(self.discover_handler)
+        mode = str(st.get("receive_mode") or ("everyone" if st.get("discoverable", st.get("receiving")) else "off"))
+        idx = self._modes.index(mode) if mode in self._modes else 0
+        self.mode_row.handler_block(self.mode_handler)
+        self.mode_row.set_selected(idx)
+        self.mode_row.handler_unblock(self.mode_handler)
         name = st.get("name") or "this computer"
-        if discoverable:
-            self.discover_row.set_subtitle(esc(f"Everyone nearby can send to “{name}”"))
+        trusted_n = int(st.get("trusted_count") or 0)
+        if mode == "everyone":
+            self.mode_row.set_subtitle(esc(f"Everyone nearby can send to “{name}”"))
+        elif mode == "contacts":
+            self.mode_row.set_subtitle(esc(f"Only your {trusted_n} known device(s) can send to “{name}”"))
         else:
-            self.discover_row.set_subtitle(esc(f"Others can’t send to “{name}”"))
+            self.mode_row.set_subtitle(esc(f"Others can’t send to “{name}”"))
         self._sync_browse()
+
+    def apply_trusted(self, devices: list[dict]) -> None:
+        for did, row in list(self.trusted_rows.items()):
+            self.trusted_group.remove(row)
+            del self.trusted_rows[did]
+        for dev in devices:
+            row = Adw.ActionRow(
+                title=esc(dev.get("name") or "Known Device"),
+                subtitle=esc(f"{dev.get('model') or 'Device'} · Auto-accept enabled"),
+            )
+            rm = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Remove trusted device",
+                            valign=Gtk.Align.CENTER)
+            rm.add_css_class("flat")
+            did = str(dev["id"])
+            rm.connect("clicked", lambda _b, i=did: self.app.backend.call(
+                "UntrustDevice", GLib.Variant("(s)", (i,)), done=self._toast_error))
+            row.add_suffix(rm)
+            self.trusted_rows[did] = row
+            self.trusted_group.add(row)
+        self.trusted_group.set_visible(bool(devices))
+
+    def apply_contacts(self, contacts: list[str]) -> None:
+        text = ", ".join(contacts)
+        if self.contacts_row.get_text() != text and not self._widget_focused(self.contacts_row):
+            self.contacts_row.set_text(text)
 
     def _sync_browse(self) -> None:
         want = self.get_visible() and bool(getattr(self, "state", {}).get("enabled"))
@@ -394,11 +482,10 @@ class AwdlWindow(Adw.ApplicationWindow):
         self.nearby_hint.set_visible(not peers)
 
     def apply_transfer(self, t: dict) -> None:
-        if t.get("direction") == "out":
-            self.peer_transfer[t.get("peer")] = t
-            for tile in self.tiles.values():
-                if tile.peer.get("name") == t.get("peer"):
-                    tile.update(tile.peer, t)
+        self.peer_transfer[t.get("peer")] = t
+        for tile in self.tiles.values():
+            if tile.peer.get("name") == t.get("peer"):
+                tile.update(tile.peer, t)
         row = self.transfer_rows.get(t["id"])
         if row is None:
             row = Adw.ActionRow()
@@ -417,48 +504,225 @@ class AwdlWindow(Adw.ApplicationWindow):
         verb = "from" if t["direction"] == "in" else "to"
         row.set_title(esc(f"{what} {verb} {t.get('peer')}"))
         st = t.get("state")
+        proto = " · HTTP/3" if t.get("transport") == "h3" else ""
         sub = {"waiting": "Waiting for them to accept…", "receiving": "Receiving…",
-               "done": "Received" if t["direction"] == "in" else "Sent",
+               "done": ("Received" if t["direction"] == "in" else "Sent") + proto,
                "declined": "Declined", "cancelled": "Cancelled",
                "failed": f"Failed: {t.get('error') or 'unknown error'}"}.get(st, st)
-        if st == "sending" and t.get("total"):
-            sub = f"Sending · {human_size(int(t['done']))} of {human_size(int(t['total']))}"
+        done_b = int(t.get("done") or 0)
+        total_b = int(t.get("total") or 0)
+        if st == "sending" and total_b:
+            sub = f"Sending · {human_size(done_b)} of {human_size(total_b)}{proto}"
+        elif st == "receiving":
+            if total_b and done_b:
+                sub = f"Receiving · {human_size(done_b)} of {human_size(total_b)}{proto}"
+            elif done_b:
+                sub = f"Receiving · {human_size(done_b)}{proto}"
         row.set_subtitle(esc(sub))
         child = row.buttons.get_first_child()
         while child is not None:
             nxt = child.get_next_sibling()
             row.buttons.remove(child)
             child = nxt
-        if st in ("waiting", "sending") and t["direction"] == "out":
+        if st in ("waiting", "sending", "receiving"):
             b = Gtk.Button(icon_name="process-stop-symbolic", tooltip_text="Cancel")
             b.add_css_class("flat")
             b.connect("clicked", lambda *_: self.app.backend.call("Cancel", GLib.Variant("(s)", (t["id"],))))
             row.buttons.append(b)
         if st == "done" and t["direction"] == "in" and t.get("paths"):
             paths = list(t["paths"])
+            c = Gtk.Button(icon_name="edit-copy-symbolic", tooltip_text="Copy to Clipboard")
+            c.add_css_class("flat")
+            c.connect("clicked", lambda *_: (
+                self.app.copy_files_to_clipboard(paths),
+                self.toasts.add_toast(Adw.Toast(title=esc(f"Copied {what} to clipboard"), timeout=3)),
+            ))
             o = Gtk.Button(label="Open")
             o.add_css_class("flat")
             o.connect("clicked", lambda *_: self.app.open_uri(Gio.File.new_for_path(paths[0])))
             f = Gtk.Button(icon_name="folder-open-symbolic", tooltip_text="Show in Folder")
             f.add_css_class("flat")
             f.connect("clicked", lambda *_: self.app.show_in_folder(paths[0]))
+            row.buttons.append(c)
             row.buttons.append(o)
             row.buttons.append(f)
-            self.toasts.add_toast(Adw.Toast(title=esc(f"Received {what} from {t.get('peer')}"), timeout=4))
+            if t.get("trusted"):
+                self.toasts.add_toast(Adw.Toast(title=esc(f"Received & copied {what} from {t.get('peer')}"), timeout=4))
+            else:
+                self.toasts.add_toast(Adw.Toast(title=esc(f"Received {what} from {t.get('peer')}"), timeout=4))
 
     # ------------------------------------------------------------ actions
 
     def _on_power(self, sw, _p) -> None:
         self.app.backend.call("SetEnabled", GLib.Variant("(b)", (sw.get_active(),)), done=self._toast_error)
 
-    def _on_discover(self, row, _p) -> None:
-        # 0: no end (it stays on until switched off); -1: off
-        self.app.backend.call("SetReceiving", GLib.Variant("(i)", (0 if row.get_active() else -1,)),
+    def _on_mode(self, row, _p) -> None:
+        idx = row.get_selected()
+        mode = self._modes[idx] if 0 <= idx < len(self._modes) else "off"
+        self.app.backend.call("SetReceiveMode", GLib.Variant("(si)", (mode, 0)),
                               done=self._toast_error)
 
-    def _name_focused(self) -> bool:
+    def _on_contacts_apply(self, row) -> None:
+        parts = [c.strip() for c in row.get_text().split(",") if c.strip()]
+
+        def done(out, err) -> None:
+            if err is not None:
+                self._toast_error(out, err)
+            else:
+                n = len(out[0]) if out else 0
+                self.toasts.add_toast(Adw.Toast(title=esc(f"Saved {n} contact hash(es) for BLE wake"), timeout=3))
+
+        self.app.backend.call("SetContacts", GLib.Variant("(as)", (parts,)), done=done)
+
+    def _widget_focused(self, widget) -> bool:
         focus = self.get_focus()
-        return focus is not None and (focus == self.name_row or focus.is_ancestor(self.name_row))
+        return focus is not None and (focus == widget or focus.is_ancestor(widget))
+
+    def _name_focused(self) -> bool:
+        return self._widget_focused(self.name_row)
+
+    @staticmethod
+    def _parse_uri_paths(raw: str) -> list[Path]:
+        paths: list[Path] = []
+        for line in raw.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or s in ("copy", "cut"):
+                continue
+            if s.startswith("file://"):
+                p = Path(unquote(urlparse(s).path))
+            elif s.startswith("/"):
+                p = Path(s)
+            else:
+                continue
+            if p.is_file():
+                paths.append(p)
+        return paths
+
+    def _on_send_clipboard(self, _b) -> None:
+        cb = Gdk.Display.get_default().get_clipboard()
+        formats = cb.get_formats()
+        mimes = set(formats.get_mime_types() or [])
+
+        def _try_text() -> None:
+            def _got_text(_cb, res) -> None:
+                try:
+                    text = cb.read_text_finish(res)
+                except GLib.Error:
+                    text = ""
+                if not text or not text.strip():
+                    self.toasts.add_toast(Adw.Toast(title="Clipboard has no files, photo, URL, or text", timeout=3))
+                    return
+                uri_paths = self._parse_uri_paths(text)
+                if uri_paths:
+                    self._set_pending([Gio.File.new_for_path(str(p)) for p in uri_paths])
+                    return
+                self._set_pending_text(text.strip(), "Clipboard")
+
+            cb.read_text_async(None, _got_text)
+
+        def _try_image() -> None:
+            def _got_tex(_cb, res) -> None:
+                try:
+                    tex = cb.read_texture_finish(res)
+                except GLib.Error:
+                    tex = None
+                if tex is None:
+                    _try_text()
+                    return
+                tmp_dir = Path(tempfile.mkdtemp(prefix="aurora-clip-"))
+                out_png = tmp_dir / f"Clipboard-{time.strftime('%Y%m%d-%H%M%S')}.png"
+                try:
+                    tex.save_to_png(str(out_png))
+                except Exception:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    _try_text()
+                    return
+                self._set_pending([Gio.File.new_for_path(str(out_png))], cleanup_dir=tmp_dir)
+
+            cb.read_texture_async(None, _got_tex)
+
+        if "text/uri-list" in mimes or "x-special/gnome-copied-files" in mimes:
+            def _got_uris(_cb, res) -> None:
+                try:
+                    stream, _mime = cb.read_finish(res)
+                    data = stream.read_bytes(1024 * 1024, None).get_data()
+                    stream.close(None)
+                except Exception:
+                    data = b""
+                paths = self._parse_uri_paths(data.decode("utf-8", errors="replace")) if data else []
+                if paths:
+                    self._set_pending([Gio.File.new_for_path(str(p)) for p in paths])
+                elif any(m.startswith("image/") for m in mimes):
+                    _try_image()
+                else:
+                    _try_text()
+
+            cb.read_async(["text/uri-list", "x-special/gnome-copied-files"], GLib.PRIORITY_DEFAULT, None, _got_uris)
+            return
+
+        if any(m.startswith("image/") for m in mimes):
+            _try_image()
+            return
+
+        _try_text()
+
+    def _on_display_toggle(self, row, _p) -> None:
+        active = row.get_active()
+        if not active:
+            self._stop_display_server()
+            return
+        row.set_sensitive(False)
+        row.set_subtitle("Starting virtual display… (approve the desktop screen share prompt)")
+
+        def _start_bg() -> None:
+            from .sidecar import DisplayServer
+            srv = DisplayServer(ifname="awdl0", source="auto", enable_input=True, require_auth=True)
+            try:
+                urls = srv.start()
+            except Exception as exc:
+                GLib.idle_add(self._on_display_started, None, [], str(exc))
+                return
+            GLib.idle_add(self._on_display_started, srv, urls, "")
+
+        threading.Thread(target=_start_bg, name="awdl-display-start", daemon=True).start()
+
+    def _on_display_started(self, srv, urls: list[str], err: str) -> bool:
+        self.display_row.set_sensitive(True)
+        if err or srv is None or not urls:
+            self.display_row.handler_block(self.display_handler)
+            self.display_row.set_active(False)
+            self.display_row.handler_unblock(self.display_handler)
+            self.display_row.set_subtitle("Creates a virtual monitor with a one-time paired session link")
+            self.display_actions_row.set_visible(False)
+            self.toasts.add_toast(Adw.Toast(title=esc(f"Display did not start: {err or 'cancelled'}"), timeout=5))
+            return False
+        self.display_server = srv
+        self.display_url = urls[0]
+        backend = srv.hub.active_backend
+        self.display_row.set_subtitle(esc(f"Active ({backend}) · One-time pairing link ready"))
+        self.display_actions_row.set_subtitle(esc(self.display_url))
+        self.display_actions_row.set_visible(True)
+        return False
+
+    def _stop_display_server(self) -> None:
+        srv = self.display_server
+        self.display_server = None
+        self.display_url = ""
+        self.display_actions_row.set_visible(False)
+        self.display_row.set_subtitle("Creates a virtual monitor with a one-time paired session link")
+        if srv is not None:
+            threading.Thread(target=srv.stop, daemon=True).start()
+
+    def _on_display_push(self, _b) -> None:
+        if not self.display_url:
+            return
+        self._set_pending_text(self.display_url, "Aurora Display")
+
+    def _on_display_copy(self, _b) -> None:
+        if not self.display_url:
+            return
+        self.app.copy_to_clipboard(self.display_url)
+        self.toasts.add_toast(Adw.Toast(title="Copied one-time display link", timeout=3))
 
     def _on_name_apply(self, row) -> None:
         def done(out, err) -> None:
@@ -475,7 +739,8 @@ class AwdlWindow(Adw.ApplicationWindow):
     def _on_clear(self, _b) -> None:
         self.app.backend.call("ClearFinished")
         for tid, row in list(self.transfer_rows.items()):
-            if "Sending" not in (row.get_subtitle() or "") and "Waiting" not in (row.get_subtitle() or ""):
+            sub = row.get_subtitle() or ""
+            if not any(k in sub for k in ("Sending", "Waiting", "Receiving")):
                 self.transfers_group.remove(row)
                 del self.transfer_rows[tid]
         self.transfers_group.set_visible(bool(self.transfer_rows))
@@ -485,18 +750,52 @@ class AwdlWindow(Adw.ApplicationWindow):
             msg = err.message.split(": ", 2)[-1] if err.message else "Something went wrong"
             self.toasts.add_toast(Adw.Toast(title=esc(msg), timeout=5))
 
-    def _set_pending(self, files: list) -> None:
+    def _clear_pending(self) -> None:
+        self.pending_send = []
+        self.pending_text = None
+        if self.pending_cleanup is not None:
+            shutil.rmtree(self.pending_cleanup, ignore_errors=True)
+            self.pending_cleanup = None
+        self.send_banner.set_revealed(False)
+
+    def _set_pending(self, files: list, cleanup_dir: Optional[Path] = None) -> None:
+        if self.pending_cleanup is not None and self.pending_cleanup != cleanup_dir:
+            shutil.rmtree(self.pending_cleanup, ignore_errors=True)
+        self.pending_cleanup = cleanup_dir
+        self.pending_text = None
         self.pending_send = files
         if files:
             n = len(files)
             self.send_banner.set_title(esc(f"Choose a device to send {files[0].get_basename() if n == 1 else f'{n} items'}"))
         self.send_banner.set_revealed(bool(files))
 
+    def _set_pending_text(self, text: str, title: str) -> None:
+        if self.pending_cleanup is not None:
+            shutil.rmtree(self.pending_cleanup, ignore_errors=True)
+            self.pending_cleanup = None
+        self.pending_send = []
+        self.pending_text = (text, title)
+        label = "display link" if title == "Aurora Display" else (
+            "URL" if text.startswith(("http://", "https://")) else "clipboard text"
+        )
+        self.send_banner.set_title(esc(f"Choose a device to send {label}"))
+        self.send_banner.set_revealed(True)
+
     def pick_and_send(self, peer: dict) -> None:
+        if self.pending_text:
+            text, title = self.pending_text
+            self._clear_pending()
+            self.app.backend.call(
+                "SendText", GLib.Variant("(sss)", (peer["id"], text, title)),
+                done=self._toast_error,
+            )
+            return
         if self.pending_send:
             files, self.pending_send = self.pending_send, []
+            cleanup = self.pending_cleanup
+            self.pending_cleanup = None
             self.send_banner.set_revealed(False)
-            self.send_files(peer, files)
+            self.send_files(peer, files, cleanup_dir=cleanup)
             return
         dialog = Gtk.FileDialog(title=f"Send to {peer.get('name')}", accept_label="Send")
 
@@ -509,7 +808,7 @@ class AwdlWindow(Adw.ApplicationWindow):
             self.send_files(peer, [f for f in files if f.get_path()])
         dialog.open_multiple(self, None, _picked)
 
-    def send_files(self, peer: dict, files: list) -> None:
+    def send_files(self, peer: dict, files: list, cleanup_dir: Optional[Path] = None) -> None:
         fdlist = Gio.UnixFDList()
         names, handles = [], []
         try:
@@ -524,11 +823,21 @@ class AwdlWindow(Adw.ApplicationWindow):
                 names.append(os.path.basename(path))
         except OSError as exc:
             self.toasts.add_toast(Adw.Toast(title=esc(f"Can’t open {exc.filename}"), timeout=5))
+            if cleanup_dir is not None:
+                shutil.rmtree(cleanup_dir, ignore_errors=True)
             return
         if not names:
+            if cleanup_dir is not None:
+                shutil.rmtree(cleanup_dir, ignore_errors=True)
             return
         args = GLib.Variant("(sasah)", (peer["id"], names, handles))
-        self.app.backend.call("Send", args, fdlist=fdlist, done=self._toast_error)
+
+        def _done(out, err) -> None:
+            if cleanup_dir is not None:
+                shutil.rmtree(cleanup_dir, ignore_errors=True)
+            self._toast_error(out, err)
+
+        self.app.backend.call("Send", args, fdlist=fdlist, done=_done)
 
     def _on_close(self, _w) -> bool:
         if self.app.background or self.app.tray_held:
@@ -548,6 +857,7 @@ class AwdlApp(Adw.Application):
         self.peers: list[dict] = []
         self.offers: dict[str, dict] = {}
         self.dialogs: dict[str, Adw.AlertDialog] = {}
+        self._auto_copied: set[str] = set()
         self.add_main_option("send", 0, GLib.OptionFlags.NONE, GLib.OptionArg.NONE,
                              "Pick a device for the files given", None)
         self.add_main_option("background", 0, GLib.OptionFlags.NONE, GLib.OptionArg.NONE,
@@ -622,6 +932,11 @@ class AwdlApp(Adw.Application):
             return
         try:
             self.win.apply_state(v_unpack(self.backend.call_sync("GetState")[0]))
+            try:
+                self.win.apply_trusted([v_unpack(d) for d in self.backend.call_sync("GetTrusted")[0]])
+                self.win.apply_contacts(list(self.backend.call_sync("GetContacts")[0]))
+            except GLib.Error:
+                pass
             if self.win.state.get("enabled"):
                 self.peers = [v_unpack(p) for p in self.backend.call_sync("GetPeers")[0]]
                 self.win.apply_peers(self.peers)
@@ -682,12 +997,102 @@ class AwdlApp(Adw.Application):
         elif name == "TransferChanged":
             t = v_unpack(params.unpack()[0])
             self.win.apply_transfer(t)
-            if t.get("direction") == "in" and t.get("state") == "done" and not self.win.is_active():
-                n = Gio.Notification.new("AWDL")
-                files = t.get("files") or []
-                n.set_body(f"Received {files[0] if len(files) == 1 else f'{len(files)} items'} from {t.get('peer')}")
-                n.set_default_action("app.show")
-                self.send_notification(f"done-{t['id']}", n)
+            if t.get("direction") == "in" and t.get("state") == "done":
+                paths = list(t.get("paths") or [])
+                tid = str(t.get("id") or "")
+                if paths and t.get("trusted") and tid not in self._auto_copied:
+                    self._auto_copied.add(tid)
+                    self.copy_files_to_clipboard(paths)
+                if not self.win.is_active():
+                    n = Gio.Notification.new("AWDL")
+                    files = t.get("files") or []
+                    suffix = " (copied to clipboard)" if (paths and t.get("trusted")) else ""
+                    n.set_body(
+                        f"Received {files[0] if len(files) == 1 else f'{len(files)} items'} from {t.get('peer')}{suffix}"
+                    )
+                    n.set_default_action("app.show")
+                    self.send_notification(f"done-{t['id']}", n)
+        elif name == "TrustedChanged":
+            self.win.apply_trusted([v_unpack(d) for d in params.unpack()[0]])
+        elif name == "HandoffReceived":
+            self.on_handoff(v_unpack(params.unpack()[0]))
+
+    def copy_files_to_clipboard(self, paths: list[str]) -> bool:
+        """Copy received files (and decoded image pixels for single photos) to the Wayland clipboard."""
+        valid = [Path(p).resolve() for p in paths if p and os.path.isfile(p)]
+        if not valid:
+            return False
+        try:
+            disp = Gdk.Display.get_default()
+            if disp is None:
+                return False
+            uris = [p.as_uri() for p in valid]
+            uri_list = ("\r\n".join(uris) + "\r\n").encode("utf-8")
+            gnome_files = ("copy\n" + "\n".join(uris)).encode("utf-8")
+            providers = [
+                Gdk.ContentProvider.new_for_bytes("text/uri-list", GLib.Bytes.new(uri_list)),
+                Gdk.ContentProvider.new_for_bytes("x-special/gnome-copied-files", GLib.Bytes.new(gnome_files)),
+            ]
+            if len(valid) == 1:
+                ext = valid[0].suffix.lower()
+                if ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"):
+                    try:
+                        tex = Gdk.Texture.new_from_filename(str(valid[0]))
+                        providers.insert(0, Gdk.ContentProvider.new_for_bytes("image/png", tex.save_to_png_bytes()))
+                        if ext in (".jpg", ".jpeg"):
+                            providers.insert(1, Gdk.ContentProvider.new_for_bytes(
+                                "image/jpeg", GLib.Bytes.new(valid[0].read_bytes()),
+                            ))
+                    except Exception:
+                        pass
+            disp.get_clipboard().set_content(Gdk.ContentProvider.new_union(providers))
+            return True
+        except Exception:
+            return False
+
+    def copy_to_clipboard(self, text: str) -> None:
+        """Copy UTF-8 text into the active Wayland/Plasma desktop clipboard."""
+        try:
+            disp = Gdk.Display.get_default()
+            if disp is not None:
+                disp.get_clipboard().set(text)
+        except Exception:
+            pass
+        for cmd in (
+            ["qdbus6", "org.kde.klipper", "/klipper", "setClipboardContents", text],
+            ["qdbus", "org.kde.klipper", "/klipper", "setClipboardContents", text],
+        ):
+            if shutil.which(cmd[0]):
+                try:
+                    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    break
+                except OSError:
+                    pass
+
+    def on_handoff(self, item: dict) -> None:
+        """Handle incoming URL/text Handoff in the user's desktop session (clipboard + browser)."""
+        kind = str(item.get("kind") or "text")
+        value = str(item.get("value") or "")
+        sender = str(item.get("sender") or "Nearby device")
+        auto_open = bool(item.get("auto_open", kind == "url"))
+        if not value:
+            return
+        self.copy_to_clipboard(value)
+        if kind == "url" and auto_open and value.startswith(("http://", "https://")):
+            try:
+                Gtk.UriLauncher.new(value).launch(self.win, None, None)
+            except Exception:
+                if shutil.which("xdg-open"):
+                    subprocess.Popen(["xdg-open", value], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            msg = f"Opened & copied link from {sender}"
+        else:
+            msg = f"Copied text from {sender}"
+        self.win.toasts.add_toast(Adw.Toast(title=esc(msg), timeout=4))
+        if not self.win.is_active():
+            n = Gio.Notification.new("AWDL Handoff")
+            n.set_body(f"{msg}: {value[:100]}")
+            n.set_default_action("app.show")
+            self.send_notification(f"handoff-{int(time.time() * 1000)}", n)
 
     def on_offer(self, o: dict) -> None:
         if o["id"] in self.offers:
@@ -701,8 +1106,13 @@ class AwdlApp(Adw.Application):
             dlg = Adw.AlertDialog(heading=heading, body=names or None)
             dlg.add_response("decline", "Decline")
             dlg.add_response("accept", "Accept")
-            dlg.set_response_appearance("accept", Adw.ResponseAppearance.SUGGESTED)
-            dlg.set_default_response("accept")
+            if not o.get("trusted"):
+                dlg.add_response("trust", "Accept & Trust")
+                dlg.set_response_appearance("trust", Adw.ResponseAppearance.SUGGESTED)
+                dlg.set_default_response("trust")
+            else:
+                dlg.set_response_appearance("accept", Adw.ResponseAppearance.SUGGESTED)
+                dlg.set_default_response("accept")
             dlg.set_close_response("decline")
             icon = o.get("icon")
             if icon:
@@ -714,7 +1124,8 @@ class AwdlApp(Adw.Application):
                     dlg.set_extra_child(pic)
                 except GLib.Error:
                     pass
-            dlg.connect("response", lambda _d, resp, oid=o["id"]: self.answer(oid, resp == "accept", True))
+            dlg.connect("response", lambda _d, resp, oid=o["id"]: self.answer(
+                oid, resp in ("accept", "trust"), from_dialog=True, trust=(resp == "trust")))
             self.dialogs[o["id"]] = dlg
             dlg.present(self.win)
         n = Gio.Notification.new("AWDL")
@@ -725,12 +1136,16 @@ class AwdlApp(Adw.Application):
         n.set_default_action("app.show")
         self.send_notification(f"offer-{o['id']}", n)
 
-    def answer(self, oid: str, accept: bool, from_dialog: bool = False) -> None:
+    def answer(self, oid: str, accept: bool, from_dialog: bool = False, trust: bool = False) -> None:
         """Answer from the dialog, a notification button or the tray menu."""
         self.withdraw_notification(f"offer-{oid}")
         if oid in self.offers:
             self.offers.pop(oid, None)
-            self.backend.call("Answer", GLib.Variant("(sb)", (oid, accept)), done=self.win._toast_error)
+            if trust and accept:
+                self.backend.call("AnswerAndTrust", GLib.Variant("(sbb)", (oid, True, True)),
+                                  done=self.win._toast_error)
+            else:
+                self.backend.call("Answer", GLib.Variant("(sb)", (oid, accept)), done=self.win._toast_error)
         # Only after the offer is gone: closing the dialog emits its close response ("decline"),
         # which comes back here and must find nothing left to answer
         dlg = self.dialogs.pop(oid, None)

@@ -195,10 +195,14 @@ def cmd_receive(args: argparse.Namespace) -> int:
     server.start()
     quic_server = None
     quic_instance = None
-    if args.quic:
+    want_quic = args.quic and not args.no_quic
+    if want_quic:
         from .quic import ShareQuicServer, quic_available
         if not quic_available():
-            LOG.error("--quic needs aioquic (not importable); receiving over HTTPS only")
+            if args.quic_explicit:
+                LOG.error("--quic needs aioquic (not importable); receiving over HTTPS only")
+            else:
+                LOG.debug("aioquic not importable; receiving over HTTPS only")
         else:
             quic_instance = args.quic_instance or str(uuid.uuid4()).upper()
             ctx = SimpleNamespace(computer_name=computer_name, model_name=args.model,
@@ -543,6 +547,255 @@ def _send_to(args, info, paths, sender_name: str, target_ip: str, target_port: i
     return 0
 
 
+def cmd_airplay(args: argparse.Namespace) -> int:
+    from .airplay import (
+        AirPlayClient,
+        AirPlayReceiver,
+        cast_media_to_target,
+        discover_airplay_targets,
+    )
+
+    if args.airplay_cmd == "discover":
+        targets = discover_airplay_targets(
+            ifname=args.interface, timeout=args.timeout, include_lan=not args.awdl_only,
+        )
+        if not targets:
+            print("No AirPlay targets discovered.")
+            return 0
+        for idx, t in enumerate(targets, 1):
+            print(f"[{idx}] {t.name} ({t.model or 'AirPlay'}) addr={t.display_addr()} "
+                  f"iface={t.ifname or '?'} id={t.device_id or '-'}")
+        return 0
+
+    if args.airplay_cmd == "info":
+        host, port, ifname = _parse_target_spec(args.target, default_port=7000, default_ifname=args.interface)
+        client = AirPlayClient(host, port, ifname=ifname)
+        try:
+            info = client.server_info()
+        finally:
+            client.close()
+        for k, v in sorted(info.items()):
+            print(f"{k}: {v}")
+        return 0
+
+    if args.airplay_cmd == "send":
+        targets = discover_airplay_targets(
+            ifname=args.interface, timeout=args.timeout, include_lan=not args.awdl_only,
+        )
+        target = None
+        if args.target:
+            want = args.target.lower()
+            for t in targets:
+                if want in t.name.lower() or want == t.ipv4 or want == t.ipv6:
+                    target = t
+                    break
+            if target is None and (":" in args.target or "." in args.target):
+                from .airplay import AirPlayTarget
+                host, port, ifname = _parse_target_spec(args.target, 7000, args.interface)
+                target = AirPlayTarget(
+                    name=host, host=host, port=port,
+                    ipv6=host if ":" in host else "",
+                    ipv4="" if ":" in host else host,
+                    ifname=ifname,
+                )
+        elif targets:
+            target = targets[0]
+        if target is None:
+            LOG.error("AirPlay target %r not found", args.target or "(any)")
+            return 1
+        status = cast_media_to_target(target, args.media, wait_seconds=args.wait)
+        print(f"Cast to {target.name} ({target.display_addr()}): HTTP {status}")
+        return 0
+
+    if args.airplay_cmd == "receive":
+        recv = AirPlayReceiver(
+            ifname=args.interface,
+            name=args.name,
+            port=args.port,
+            save_dir=Path(args.dir).expanduser(),
+            hci=args.hci,
+            ble=not args.no_ble,
+        )
+        recv.start()
+        stop = False
+
+        def _sig(_s, _f) -> None:
+            nonlocal stop
+            stop = True
+
+        signal.signal(signal.SIGINT, _sig)
+        signal.signal(signal.SIGTERM, _sig)
+        try:
+            while not stop:
+                time.sleep(0.5)
+        finally:
+            recv.stop()
+        return 0
+    return 2
+
+
+def _parse_target_spec(spec: str, default_port: int, default_ifname: str) -> tuple[str, int, str]:
+    if spec.startswith("["):
+        host_part, _, rest = spec[1:].partition("]")
+        port = int(rest[1:]) if rest.startswith(":") else default_port
+        host, _, zone = host_part.partition("%")
+        return host, port, zone or default_ifname
+    if spec.count(":") == 1:
+        host, port_s = spec.split(":", 1)
+        return host, int(port_s), ""
+    if ":" in spec:
+        host, _, zone = spec.partition("%")
+        return host, default_port, zone or default_ifname
+    return spec, default_port, ""
+
+
+def cmd_handoff(args: argparse.Namespace) -> int:
+    from .continuity import ContinuityMonitor, HandoffPeerService, push_url_over_awdl
+
+    if args.handoff_cmd == "scan":
+        def _on_ev(ev) -> None:
+            print(f"[{time.strftime('%H:%M:%S')}] BLE {ev.kind} (0x{ev.tlv_type:02x}): {ev.summary}",
+                  flush=True)
+
+        mon = ContinuityMonitor(adapter_index=args.hci, on_event=_on_ev)
+        if not mon.start():
+            LOG.error("BLE Continuity monitor could not start (need btmon + BlueZ)")
+            return 1
+        stop = False
+
+        def _sig(_s, _f) -> None:
+            nonlocal stop
+            stop = True
+
+        signal.signal(signal.SIGINT, _sig)
+        signal.signal(signal.SIGTERM, _sig)
+        end = time.monotonic() + args.timeout if args.timeout > 0 else 0.0
+        try:
+            while not stop and (end == 0.0 or time.monotonic() < end):
+                time.sleep(0.25)
+        finally:
+            mon.stop()
+        return 0
+
+    if args.handoff_cmd == "push-url":
+        info = ensure_interface_up(args.interface)
+        if not info:
+            LOG.error("AWDL interface %s is not available", args.interface)
+            return 1
+        sender_name = args.name or socket.gethostname()
+        ble = BlueZAdvertiser(adapter_index=args.hci)
+        if not args.no_ble:
+            ble.start(build_wake_payload(()))
+        mdns = LinkLocalMdns(
+            ifname=info.name,
+            on_peer=lambda peer: ensure_peer_neighbor(info.name, peer.ipv6),
+            on_source=lambda ip: ensure_peer_neighbor(info.name, ip, register=False),
+        )
+        mdns.start()
+        try:
+            deadline = time.monotonic() + args.timeout
+            peers = []
+            while time.monotonic() < deadline:
+                mdns.send_query()
+                peers = _merge_discovered_peers(info.name, mdns.peers())
+                if peers and not args.to_model:
+                    break
+                time.sleep(0.8)
+            if not peers:
+                LOG.error("No AWDL peers found on %s", args.interface)
+                return 1
+            peer = peers[0]
+            if args.to_model:
+                peer = _pick_by_model(info, peers, args.to_model, sender_name, "MacBookAir")
+                if peer is None:
+                    LOG.error("No peer matching %r found", args.to_model)
+                    return 1
+            ensure_peer_neighbor(info.name, peer.ipv6)
+            client = ShareClient(ipv6=peer.ipv6, port=peer.port, ifindex=info.ifindex,
+                                 sender_name=sender_name, sender_model="MacBookAir")
+            try:
+                reply = push_url_over_awdl(client, args.url, title=args.title)
+            finally:
+                client.close()
+            print(f"Sent URL to {reply.get('ReceiverComputerName', peer.ipv6)}")
+            return 0
+        finally:
+            mdns.stop()
+            ble.stop()
+
+    if args.handoff_cmd == "daemon":
+        svc = HandoffPeerService(
+            ifname=args.interface,
+            name=args.name,
+            port=args.port,
+            passphrase=args.passphrase or "",
+            poll_clipboard=not args.no_clipboard,
+        )
+        svc.start()
+        stop = False
+
+        def _sig(_s, _f) -> None:
+            nonlocal stop
+            stop = True
+
+        signal.signal(signal.SIGINT, _sig)
+        signal.signal(signal.SIGTERM, _sig)
+        try:
+            while not stop:
+                time.sleep(0.5)
+        finally:
+            svc.stop()
+        return 0
+    return 2
+
+
+def cmd_display(args: argparse.Namespace) -> int:
+    from .sidecar import DisplayServer, discover_companions
+
+    if args.display_cmd == "discover":
+        devs = discover_companions(ifname=args.interface, timeout=args.timeout)
+        if not devs:
+            print("No companion or wireless display peers discovered on AWDL.")
+            return 0
+        for idx, d in enumerate(devs, 1):
+            print(f"[{idx}] {d.instance} ({d.service_type}) host={d.host_name} "
+                  f"addr=[{d.ipv6}%{args.interface}]:{d.port} model={d.model or '-'}")
+        return 0
+
+    if args.display_cmd == "serve":
+        srv = DisplayServer(
+            ifname=args.interface,
+            name=args.name,
+            port=args.port,
+            source=args.source,
+            width=args.width,
+            height=args.height,
+            fps=args.fps,
+            quality=args.quality,
+            pipewire_node=args.pipewire_node,
+            enable_input=not args.view_only,
+        )
+        urls = srv.start()
+        print("Aurora Wireless Display active (open on iPad Safari, no Apple ID required):")
+        for u in urls:
+            print(f"  {u}")
+        stop = False
+
+        def _sig(_s, _f) -> None:
+            nonlocal stop
+            stop = True
+
+        signal.signal(signal.SIGINT, _sig)
+        signal.signal(signal.SIGTERM, _sig)
+        try:
+            while not stop:
+                time.sleep(0.5)
+        finally:
+            srv.stop()
+        return 0
+    return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aurora-awdl",
@@ -573,13 +826,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_recv.add_argument("--flags", type=lambda v: int(v, 0), default=DEFAULT_SHARE_FLAGS,
                         help="AWDL receiver flags advertised in mDNS and the AWDL service TLVs "
                              f"(default: {DEFAULT_SHARE_FLAGS:#x})")
-    p_recv.add_argument("--quic", action="store_true",
-                        help="Also receive over HTTP/3 (QUIC) and advertise <UUID>._asquic._udp (needs aioquic)")
+    p_recv.add_argument("--quic", action="store_true", default=True,
+                        help="Receive over HTTP/3 (QUIC) and advertise <UUID>._asquic._udp (default when aioquic is installed)")
+    p_recv.add_argument("--no-quic", action="store_true",
+                        help="Disable HTTP/3 (QUIC) receiver and use HTTPS only")
     p_recv.add_argument("--quic-port", type=int, default=0, help="UDP port for --quic (default: any)")
     p_recv.add_argument("--quic-instance", default=None, help="_asquic._udp instance name (default: a new UUID)")
     p_recv.add_argument("--quic-log-dir", default=None,
                         help="Keep every HTTP/3 request (headers + body) here, for analysis")
-    p_recv.add_argument("--quic-tlv", action="store_true",
+    p_recv.add_argument("--quic-tlv", action="store_true", default=True,
                         help="With --quic, put the _asquic PTR in the AWDL service TLVs too")
     p_recv.add_argument("--keep-failed", default=None,
                         help="Directory to keep uploads that could not be unpacked (they are the sender's files)")
@@ -611,11 +866,65 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--to-model", default=None,
                         help="Send to the first peer whose /Discover model or computer name contains this "
                              "(an iPhone sends no model: give a part of its name)")
-    p_send.add_argument("--transport", choices=("tcp", "quic", "auto"), default="tcp",
-                        help="HTTPS (default), HTTP/3 to the peer's _asquic._udp service, or HTTP/3 "
-                             "falling back to HTTPS")
+    p_send.add_argument("--transport", choices=("tcp", "quic", "auto"), default="auto",
+                        help="Transfer transport: HTTP/3 falling back to HTTPS (auto, default), "
+                             "HTTPS only (tcp), or HTTP/3 only (quic)")
     p_send.add_argument("--upload-format", choices=("gzip", "framed"), default="framed",
                         help="Upload body: the iPhone's DVZip frames (default, chunked) or one gzip CPIO stream")
+
+    p_ap = sub.add_parser("airplay", help="AirPlay discovery, casting, and peer-to-peer receiver")
+    ap_sub = p_ap.add_subparsers(dest="airplay_cmd", required=True)
+    ap_disc = ap_sub.add_parser("discover", help="Discover AirPlay receivers on AWDL and LAN")
+    ap_disc.add_argument("-t", "--timeout", type=float, default=5.0)
+    ap_disc.add_argument("--awdl-only", action="store_true", help="Only scan awdl0 (skip LAN)")
+    ap_info = ap_sub.add_parser("info", help="Query /server-info on an AirPlay receiver")
+    ap_info.add_argument("target", help="Target host[:port] or [ipv6%%iface]:port")
+    ap_send = ap_sub.add_parser("send", help="Cast a photo, video file, or URL to an AirPlay receiver")
+    ap_send.add_argument("media", help="Path to a local photo/video or an http(s) URL")
+    ap_send.add_argument("--target", default=None, help="Target name or IP address (default: first discovered)")
+    ap_send.add_argument("-t", "--timeout", type=float, default=5.0)
+    ap_send.add_argument("--wait", type=float, default=0.0, help="Keep local media server up for N seconds")
+    ap_send.add_argument("--awdl-only", action="store_true")
+    ap_recv = ap_sub.add_parser("receive", help="Advertise an AWDL AirPlay photo/URL receiver")
+    ap_recv.add_argument("-p", "--port", type=int, default=7000)
+    ap_recv.add_argument("-d", "--dir", default="~/Downloads/AirPlay")
+    ap_recv.add_argument("--name", default=None)
+    ap_recv.add_argument("--hci", type=int, default=0)
+    ap_recv.add_argument("--no-ble", action="store_true")
+
+    p_ho = sub.add_parser("handoff", help="BLE Continuity scan, URL handoff, and Universal Clipboard")
+    ho_sub = p_ho.add_subparsers(dest="handoff_cmd", required=True)
+    ho_scan = ho_sub.add_parser("scan", help="Monitor nearby BLE Continuity (Handoff/Clipboard/AirPlay) beacons")
+    ho_scan.add_argument("-t", "--timeout", type=float, default=0.0, help="Stop after N seconds (0 = forever)")
+    ho_scan.add_argument("--hci", type=int, default=0)
+    ho_push = ho_sub.add_parser("push-url", help="Send a URL (.webloc) to a nearby peer over AWDL")
+    ho_push.add_argument("url", help="HTTP(S) URL to hand off")
+    ho_push.add_argument("--title", default="Link", help="Bookmark filename title")
+    ho_push.add_argument("--to-model", default=None, help="Filter peer by model or computer name")
+    ho_push.add_argument("--name", default=None)
+    ho_push.add_argument("-t", "--timeout", type=float, default=8.0)
+    ho_push.add_argument("--hci", type=int, default=0)
+    ho_push.add_argument("--no-ble", action="store_true")
+    ho_d = ho_sub.add_parser("daemon", help="Run peer-to-peer Universal Clipboard & Handoff over AWDL")
+    ho_d.add_argument("-p", "--port", type=int, default=8774)
+    ho_d.add_argument("--name", default=None)
+    ho_d.add_argument("--passphrase", default="", help="Shared HMAC passphrase for peer authentication")
+    ho_d.add_argument("--no-clipboard", action="store_true", help="Do not watch local clipboard")
+
+    p_disp = sub.add_parser("display", help="Companion discovery and Wireless Second Display (Sidecar-style)")
+    disp_sub = p_disp.add_subparsers(dest="display_cmd", required=True)
+    disp_disc = disp_sub.add_parser("discover", help="Discover _companion-link._tcp and wireless displays on AWDL")
+    disp_disc.add_argument("-t", "--timeout", type=float, default=5.0)
+    disp_srv = disp_sub.add_parser("serve", help="Serve a Wireless Second Display for iPad Safari over AWDL & LAN")
+    disp_srv.add_argument("-p", "--port", type=int, default=8775)
+    disp_srv.add_argument("--name", default=None)
+    disp_srv.add_argument("--source", choices=("auto", "portal", "pipewire", "x11", "test"), default="auto")
+    disp_srv.add_argument("--pipewire-node", default=None, help="PipeWire screencast node path")
+    disp_srv.add_argument("--width", type=int, default=1600)
+    disp_srv.add_argument("--height", type=int, default=1000)
+    disp_srv.add_argument("--fps", type=int, default=30)
+    disp_srv.add_argument("--quality", type=int, default=80)
+    disp_srv.add_argument("--view-only", action="store_true", help="Disable touch/stylus injection")
 
     return parser
 
@@ -623,6 +932,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "receive":
+        args.quic_explicit = "--quic" in (argv if argv is not None else sys.argv[1:])
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s.%(msecs)03d %(levelname)s: %(message)s",
@@ -636,6 +947,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         return cmd_discover(args)
     if args.command == "send":
         return cmd_send(args)
+    if args.command == "airplay":
+        return cmd_airplay(args)
+    if args.command == "handoff":
+        return cmd_handoff(args)
+    if args.command == "display":
+        return cmd_display(args)
     parser.error(f"unknown command: {args.command}")
     return 2
 
