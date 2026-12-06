@@ -39,7 +39,7 @@ as_user() {  # systemctl --user and friends for the desktop user, if there is on
 have_systemd() { [ -d /run/systemd/system ]; }
 
 FILES=(
-  /usr/bin/aurora-awdl /usr/bin/aurora-awdld /usr/bin/aurora-awdl-gtk
+  /usr/bin/aurora-awdl /usr/bin/aurora-awdld /usr/bin/aurora-awdl-gtk /usr/bin/aurora-awdl-applet-ctl
   /usr/lib/systemd/system/aurora-awdld.service
   /etc/systemd/system/aurora-awdld.service.d/10-installer.conf
   /usr/lib/systemd/user/aurora-awdl.service
@@ -72,6 +72,7 @@ if [ "$ACTION" = uninstall ]; then
   have_systemd && systemctl disable --now aurora-awdld.service 2>/dev/null || true
   as_user systemctl --user disable --now aurora-awdl.service
   rm -f "${FILES[@]}"
+  rm -rf /usr/share/plasma/plasmoids/org.aurora.awdl
   rmdir /etc/systemd/system/aurora-awdld.service.d 2>/dev/null || true
   rm -rf "$LIB"
   [ "$PURGE" = yes ] && rm -rf /var/lib/aurora-awdl
@@ -127,7 +128,7 @@ if [ -n "$VENDOR_SRC" ]; then
 fi
 find "$LIB" -name '__pycache__' -prune -exec rm -rf {} + ; find "$LIB" -name '._*' -delete
 chmod -R a+rX "$LIB"
-for pair in aurora-awdl:cli aurora-awdld:daemon aurora-awdl-gtk:gtk_app; do
+for pair in aurora-awdl:cli aurora-awdld:daemon aurora-awdl-gtk:gtk_app aurora-awdl-applet-ctl:applet_ctl; do
   printf '#!/bin/sh\nexec env PYTHONPATH=%s:%s/vendor${PYTHONPATH:+:$PYTHONPATH} python3 -m aurora_awdl.%s "$@"\n' \
     "$LIB" "$LIB" "${pair#*:}" > "/usr/bin/${pair%%:*}"
   chmod 755 "/usr/bin/${pair%%:*}"
@@ -146,6 +147,11 @@ for i in "$P"/icons/*-symbolic.svg; do
   install -Dm644 "$i" "/usr/share/icons/hicolor/symbolic/apps/$(basename "$i")"
 done
 install -Dm644 "$P/80-centauri-awdl.rules" /etc/udev/rules.d/80-centauri-awdl.rules
+if [ -d "$P/plasma/org.aurora.awdl" ] && [ -d /usr/share/plasma/plasmoids ]; then
+  rm -rf /usr/share/plasma/plasmoids/org.aurora.awdl
+  cp -r "$P/plasma/org.aurora.awdl" /usr/share/plasma/plasmoids/org.aurora.awdl
+  chmod -R a+rX /usr/share/plasma/plasmoids/org.aurora.awdl
+fi
 
 # The installing user may always use the service, whatever polkit says (single-user laptops; and a
 # desktop without a polkit agent). Others still go through polkit (org.aurora.awdl.use).

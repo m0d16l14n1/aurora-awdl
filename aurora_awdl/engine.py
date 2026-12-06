@@ -571,6 +571,8 @@ class Engine:
             self.receive_until = 0 if seconds == 0 else time.monotonic() + seconds
             if not already:
                 self._open_window_locked()
+        if already:
+            self._trigger_wake_announce()
         self._send_state()
 
     def set_receiving(self, seconds: int) -> None:
@@ -1026,14 +1028,27 @@ class Engine:
 
             if not sent_ok:
                 t.transport = "https"
-                client = ShareClient(ipv6=peer.ipv6, port=peer.port, ifindex=info.ifindex,
-                                     sender_name=self.computer_name, sender_model=self.model)
-                t.client = client
-                try:
-                    client.send_files(paths, on_asking=_asking, progress=_progress)
-                finally:
-                    client.close()
-                    t.client = None
+                for attempt in range(2):
+                    client = ShareClient(ipv6=peer.ipv6, port=peer.port, ifindex=info.ifindex,
+                                         sender_name=self.computer_name, sender_model=self.model)
+                    t.client = client
+                    try:
+                        client.send_files(paths, on_asking=_asking, progress=_progress)
+                        break
+                    except OSError as exc:
+                        if attempt == 0 and not t.cancelled and "Connection refused" in str(exc):
+                            if self._mdns is not None:
+                                self._mdns.send_query()
+                            time.sleep(1.2)
+                            continue
+                        if "Connection refused" in str(exc):
+                            raise RuntimeError(
+                                "Peer refused connection (on iPhone/iPad, set AirDrop to 'Everyone for 10 Minutes')"
+                            ) from exc
+                        raise
+                    finally:
+                        client.close()
+                        t.client = None
             t.state, t.done_bytes = "done", t.total_bytes
         except PermissionError:
             t.state = "declined"

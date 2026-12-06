@@ -14,6 +14,7 @@ autostart entry), so it is there whenever the session is.
 from __future__ import annotations
 
 import logging
+import math
 import os
 from pathlib import Path
 from typing import Callable, Optional
@@ -40,8 +41,10 @@ ITEM_XML = """
     <property name="Status" type="s" access="read"/>
     <property name="WindowId" type="i" access="read"/>
     <property name="IconName" type="s" access="read"/>
+    <property name="IconPixmap" type="a(iiay)" access="read"/>
     <property name="IconThemePath" type="s" access="read"/>
     <property name="AttentionIconName" type="s" access="read"/>
+    <property name="AttentionIconPixmap" type="a(iiay)" access="read"/>
     <property name="OverlayIconName" type="s" access="read"/>
     <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
     <property name="ItemIsMenu" type="b" access="read"/>
@@ -106,6 +109,100 @@ MENU_XML = """
 def plain(text: str) -> str:
     """A menu label from outside text: dbusmenu reads "_" as a mnemonic marker."""
     return text.replace("_", "__")
+
+
+_PIXMAP_CACHE: dict[tuple[str, int], bytes] = {}
+
+
+def render_status_icon_argb(visual: str, size: int = 32) -> bytes:
+    """Render a crisp anti-aliased ARGB32 network-byte-order status icon for StatusNotifierItem."""
+    key = (visual, size)
+    cached = _PIXMAP_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    palettes = {
+        "off": ((150, 156, 165, 110), (150, 156, 165, 110), (150, 156, 165, 110)),
+        "on": ((236, 239, 244, 240), (236, 239, 244, 240), (236, 239, 244, 240)),
+        "everyone": ((96, 165, 250, 255), (96, 165, 250, 255), (96, 165, 250, 255)),
+        "contacts": ((52, 211, 153, 255), (52, 211, 153, 255), (52, 211, 153, 255)),
+        "transfer": ((96, 165, 250, 255), (52, 211, 153, 255), (96, 165, 250, 255)),
+        "attention": ((236, 239, 244, 250), (236, 239, 244, 250), (236, 239, 244, 250)),
+    }
+    outer_col, inner_col, dot_col = palettes.get(visual, palettes["on"])
+    buf = bytearray(size * size * 4)
+
+    def _blend(px: int, py: int, r: int, g: int, b: int, a: float) -> None:
+        if a <= 0.0 or px < 0 or py < 0 or px >= size or py >= size:
+            return
+        ia = min(255, int(round(a)))
+        off = (py * size + px) * 4
+        oa = buf[off]
+        if oa == 0:
+            buf[off] = ia
+            buf[off + 1] = r
+            buf[off + 2] = g
+            buf[off + 3] = b
+            return
+        sa = ia / 255.0
+        da = oa / 255.0
+        out_a = sa + da * (1.0 - sa)
+        if out_a <= 0:
+            return
+        buf[off] = min(255, int(round(out_a * 255.0)))
+        buf[off + 1] = min(255, int(round((r * sa + buf[off + 1] * da * (1.0 - sa)) / out_a)))
+        buf[off + 2] = min(255, int(round((g * sa + buf[off + 2] * da * (1.0 - sa)) / out_a)))
+        buf[off + 3] = min(255, int(round((b * sa + buf[off + 3] * da * (1.0 - sa)) / out_a)))
+
+    cx = size * 0.5
+    cy = size * 0.56
+    r_out = size * 0.36
+    r_in = size * 0.21
+    half_w = max(1.1, size * 0.052)
+    dot_cy = cy + size * 0.05
+    dot_r = size * 0.085
+    p1 = size * 0.18
+    p2 = size * 0.82
+    badge_cx, badge_cy, badge_r = size * 0.78, size * 0.22, size * 0.15
+
+    for y in range(size):
+        fy = y + 0.5
+        for x in range(size):
+            fx = x + 0.5
+            dx = fx - cx
+            dy = fy - cy
+            dist = math.hypot(dx, dy)
+            ang = math.atan2(dy, dx)
+            # Top arc: -155 deg to -25 deg
+            if -2.72 <= ang <= -0.42:
+                d_out = abs(dist - r_out)
+                if d_out < half_w + 1.0:
+                    cov = max(0.0, min(1.0, half_w + 0.5 - d_out))
+                    _blend(x, y, outer_col[0], outer_col[1], outer_col[2], outer_col[3] * cov)
+                d_in = abs(dist - r_in)
+                if d_in < half_w + 1.0:
+                    cov = max(0.0, min(1.0, half_w + 0.5 - d_in))
+                    _blend(x, y, inner_col[0], inner_col[1], inner_col[2], inner_col[3] * cov)
+            d_dot = math.hypot(fx - cx, fy - dot_cy)
+            if d_dot < dot_r + 1.0:
+                cov = max(0.0, min(1.0, dot_r + 0.5 - d_dot))
+                _blend(x, y, dot_col[0], dot_col[1], dot_col[2], dot_col[3] * cov)
+            if visual == "off":
+                # Diagonal slash from (p1, p1) to (p2, p2)
+                if p1 - 1.5 <= fx <= p2 + 1.5 and p1 - 1.5 <= fy <= p2 + 1.5:
+                    d_line = abs(fx - fy) / math.sqrt(2.0)
+                    if d_line < half_w + 1.0:
+                        cov = max(0.0, min(1.0, half_w + 0.5 - d_line))
+                        _blend(x, y, 200, 204, 210, 195 * cov)
+            elif visual == "attention":
+                d_b = math.hypot(fx - badge_cx, fy - badge_cy)
+                if d_b < badge_r + 1.0:
+                    cov = max(0.0, min(1.0, badge_r + 0.5 - d_b))
+                    _blend(x, y, 245, 158, 11, 255 * cov)
+
+    raw = bytes(buf)
+    _PIXMAP_CACHE[key] = raw
+    return raw
 
 
 class MenuItem:
@@ -192,31 +289,49 @@ class Tray:
 
     # -------------------------------------------------------------- state
 
-    def _status(self) -> tuple[str, str, str]:
-        """(Status, IconName, tooltip line) from the service state."""
+    def _status(self) -> tuple[str, str, str, str]:
+        """(Status, IconName, visual_key, tooltip line) from the service state."""
         st = self.app.tray_state()
         if self.app.offers:
             n = len(self.app.offers)
-            return "NeedsAttention", ICON_ATTENTION, f"{n} request{'s' if n > 1 else ''} waiting"
+            return "NeedsAttention", ICON_ATTENTION, "attention", f"{n} request{'s' if n > 1 else ''} waiting"
         if not st.get("available", True) or st.get("status") in ("unavailable", "error"):
-            return "Active", ICON_OFF, st.get("detail") or "Not available"
+            return "Active", ICON_OFF, "off", st.get("detail") or "Not available"
         if not st.get("enabled"):
-            return "Active", ICON_OFF, "Off"
-        if st.get("discoverable", st.get("receiving")):
-            return "Active", ICON_ON, "On · discoverable"
-        return "Active", ICON_ON, "On · not discoverable"
+            return "Active", ICON_OFF, "off", "Off"
+        active_xfers = self.app.tray_active_transfers() if hasattr(self.app, "tray_active_transfers") else []
+        if active_xfers:
+            dirs = {t.get("direction") for t in active_xfers}
+            if "in" in dirs and "out" in dirs:
+                return "Active", ICON_ON, "transfer", "Sending & Receiving"
+            return "Active", ICON_ON, "transfer", "Receiving…" if "in" in dirs else "Sending…"
+        mode = str(st.get("receive_mode") or ("everyone" if st.get("discoverable", st.get("receiving")) else "off"))
+        if mode == "contacts":
+            return "Active", ICON_ON, "contacts", f"On · Known Devices ({st.get('trusted_count', 0)})"
+        if mode == "everyone":
+            return "Active", ICON_ON, "everyone", "On · Everyone"
+        return "Active", ICON_ON, "on", "On · Receiving Off"
 
     def rebuild(self) -> None:
         """Rebuild the menu and icon from the app's state; call after every change."""
         st = self.app.tray_state()
         on = bool(st.get("enabled"))
         usable = st.get("available", True) and st.get("status") not in ("unavailable",)
+        mode = str(st.get("receive_mode") or ("everyone" if st.get("discoverable", st.get("receiving")) else "off"))
+        set_mode = getattr(self.app, "set_receive_mode", None)
         items = [MenuItem("Open AWDL", self.app.show_window),
                  MenuItem(separator=True),
-                 MenuItem("AWDL", lambda: self.app.set_enabled(not on), check=on, enabled=bool(usable)),
-                 MenuItem("Discoverable", lambda d=bool(st.get("discoverable", st.get("receiving"))):
-                          self.app.set_discoverable(not d),
-                          check=bool(st.get("discoverable", st.get("receiving"))), enabled=on)]
+                 MenuItem("AWDL", lambda: self.app.set_enabled(not on), check=on, enabled=bool(usable))]
+        if set_mode is not None:
+            items += [
+                MenuItem("Receiving: Off", lambda: set_mode("off"), check=(mode == "off"), enabled=on),
+                MenuItem("Receiving: Known Devices Only", lambda: set_mode("contacts"), check=(mode == "contacts"), enabled=on),
+                MenuItem("Receiving: Everyone", lambda: set_mode("everyone"), check=(mode == "everyone"), enabled=on),
+            ]
+        else:
+            items.append(MenuItem("Discoverable", lambda d=bool(st.get("discoverable", st.get("receiving"))):
+                                  self.app.set_discoverable(not d),
+                                  check=bool(st.get("discoverable", st.get("receiving"))), enabled=on))
         offers = list(self.app.offers.values())
         if offers:
             items.append(MenuItem(separator=True))
@@ -239,7 +354,7 @@ class Tray:
         if self.conn is None:
             return
         self._emit_menu("LayoutUpdated", GLib.Variant("(ui)", (self.revision, 0)))
-        status, _icon, _tip = self._status()
+        status, _icon, _visual, _tip = self._status()
         for sig in ("NewIcon", "NewAttentionIcon", "NewToolTip"):
             self._emit_item(sig, None)
         self._emit_item("NewStatus", GLib.Variant("(s)", (status,)))
@@ -259,16 +374,20 @@ class Tray:
     # --------------------------------------------------------- the item
 
     def _item_prop(self, _c, _s, _p, _i, name):
-        status, icon, tip = self._status()
+        status, icon, visual, tip = self._status()
+        pix = [(32, 32, render_status_icon_argb(visual, 32))]
+        att_pix = [(32, 32, render_status_icon_argb("attention", 32))]
         v = {
             "Category": GLib.Variant("s", "Communications"),
             "Id": GLib.Variant("s", "aurora-awdl"),
             "Title": GLib.Variant("s", "AWDL"),
             "Status": GLib.Variant("s", status),
             "WindowId": GLib.Variant("i", 0),
-            "IconName": GLib.Variant("s", icon),
+            "IconName": GLib.Variant("s", ""),
+            "IconPixmap": GLib.Variant("a(iiay)", pix),
             "IconThemePath": GLib.Variant("s", self.icon_dir),
-            "AttentionIconName": GLib.Variant("s", ICON_ATTENTION),
+            "AttentionIconName": GLib.Variant("s", ""),
+            "AttentionIconPixmap": GLib.Variant("a(iiay)", att_pix),
             "OverlayIconName": GLib.Variant("s", ""),
             "ToolTip": GLib.Variant("(sa(iiay)ss)", (icon, [], "AWDL", tip)),
             "ItemIsMenu": GLib.Variant("b", False),

@@ -139,57 +139,95 @@ class Backend:
 
 
 class ProgressRing(Gtk.Widget):
-    """A thin ring around the avatar that fills clockwise from the top, in the accent colour."""
+    """Concentric progress ring(s) around the avatar (outer blue = sending, inner green = receiving)."""
 
     WIDTH = 3.0
 
     def __init__(self) -> None:
         super().__init__(visible=False, can_target=False)
         self.add_css_class("awdl-ring")
-        self.fraction = 0.0
+        self.send_active = False
+        self.send_fraction = 0.0
+        self.recv_active = False
+        self.recv_fraction = 0.0
 
-    def set_fraction(self, fraction: float) -> None:
-        fraction = min(max(fraction, 0.0), 1.0)
-        if fraction != self.fraction:
-            self.fraction = fraction
+    def set_progress(
+        self,
+        *,
+        send_active: bool = False,
+        send_fraction: float = 0.0,
+        recv_active: bool = False,
+        recv_fraction: float = 0.0,
+    ) -> None:
+        sf = min(max(send_fraction, 0.0), 1.0)
+        rf = min(max(recv_fraction, 0.0), 1.0)
+        changed = (
+            send_active != self.send_active
+            or recv_active != self.recv_active
+            or sf != self.send_fraction
+            or rf != self.recv_fraction
+        )
+        self.send_active = send_active
+        self.send_fraction = sf
+        self.recv_active = recv_active
+        self.recv_fraction = rf
+        self.set_visible(send_active or recv_active)
+        if changed:
             self.queue_draw()
 
-    def do_snapshot(self, snapshot) -> None:
-        w, h = self.get_width(), self.get_height()
-        r = min(w, h) / 2 - self.WIDTH / 2
-        cx, cy = w / 2, h / 2
-        color = self.get_color()
+    @staticmethod
+    def _draw_ring(snapshot, cx: float, cy: float, r: float, width: float, fraction: float, color: Gdk.RGBA) -> None:
+        if r <= 2.0:
+            return
         track = color.copy()
-        track.alpha *= 0.2
-        stroke = Gsk.Stroke.new(self.WIDTH)
+        track.alpha *= 0.22
+        stroke = Gsk.Stroke.new(width)
         stroke.set_line_cap(Gsk.LineCap.ROUND)
         circle = Gsk.PathBuilder.new()
         circle.add_circle(Graphene.Point().init(cx, cy), r)
         snapshot.append_stroke(circle.to_path(), stroke, track)
-        if self.fraction <= 0:
+        if fraction <= 0.0:
             return
         arc = Gsk.PathBuilder.new()
-        if self.fraction >= 0.999:
+        if fraction >= 0.999:
             arc.add_circle(Graphene.Point().init(cx, cy), r)
         else:
-            end = -math.pi / 2 + 2 * math.pi * self.fraction
+            end = -math.pi / 2 + 2 * math.pi * fraction
             arc.move_to(cx, cy - r)
-            arc.svg_arc_to(r, r, 0, self.fraction > 0.5, True, cx + r * math.cos(end), cy + r * math.sin(end))
+            arc.svg_arc_to(r, r, 0, fraction > 0.5, True, cx + r * math.cos(end), cy + r * math.sin(end))
         snapshot.append_stroke(arc.to_path(), stroke, color)
+
+    def do_snapshot(self, snapshot) -> None:
+        w, h = self.get_width(), self.get_height()
+        cx, cy = w / 2, h / 2
+        blue = Gdk.RGBA()
+        blue.parse("#3584e4")
+        green = Gdk.RGBA()
+        green.parse("#2ec27e")
+        both = self.send_active and self.recv_active
+        outer_w = 2.8 if both else self.WIDTH
+        r_outer = min(w, h) / 2 - outer_w / 2
+        if both:
+            self._draw_ring(snapshot, cx, cy, r_outer, outer_w, self.send_fraction, blue)
+            self._draw_ring(snapshot, cx, cy, r_outer - 4.4, 2.4, self.recv_fraction, green)
+        elif self.send_active:
+            self._draw_ring(snapshot, cx, cy, r_outer, outer_w, self.send_fraction, blue)
+        elif self.recv_active:
+            self._draw_ring(snapshot, cx, cy, r_outer, outer_w, self.recv_fraction, green)
 
 
 class DeviceTile(Gtk.Box):
     """One nearby device: avatar, name, state. Click to send, or drop files on it."""
 
     def __init__(self, win: "AwdlWindow", peer: dict) -> None:
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6, valign=Gtk.Align.START)
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=4, valign=Gtk.Align.START)
         self.win, self.peer = win, peer
         self.add_css_class("awdl-tile")
-        self.set_size_request(112, -1)
+        self.set_size_request(118, -1)
         self.overlay = Gtk.Overlay()
-        # The ring sits in a 4 px margin around the 64 px avatar, so the layout never shifts.
+        # 8 px margin around the 64 px avatar gives room for two concentric rings without shifting layout.
         self.avatar = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER,
-                              margin_top=4, margin_bottom=4, margin_start=4, margin_end=4)
+                              margin_top=8, margin_bottom=8, margin_start=8, margin_end=8)
         self.avatar.add_css_class("awdl-avatar")
         self.icon = Gtk.Image(pixel_size=32, hexpand=True,
                               halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
@@ -201,10 +239,14 @@ class DeviceTile(Gtk.Box):
         self.append(self.overlay)
         self.name = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, max_width_chars=14, justify=Gtk.Justification.CENTER)
         self.append(self.name)
-        self.state = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, max_width_chars=16)
+        self.state = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, max_width_chars=18)
         self.state.add_css_class("dim-label")
         self.state.add_css_class("awdl-tile-state")
         self.append(self.state)
+        self.state_second = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, max_width_chars=18, visible=False)
+        self.state_second.add_css_class("dim-label")
+        self.state_second.add_css_class("awdl-tile-state")
+        self.append(self.state_second)
         click = Gtk.GestureClick()
         click.connect("released", lambda *_: self.win.pick_and_send(self.peer))
         self.add_controller(click)
@@ -216,41 +258,79 @@ class DeviceTile(Gtk.Box):
         self.set_cursor(Gdk.Cursor.new_from_name("pointer"))
         self.update(peer)
 
-    def update(self, peer: dict, transfer: Optional[dict] = None) -> None:
+    @staticmethod
+    def _format_one(t: dict, compact: bool = False) -> tuple[bool, float, str]:
+        st = t.get("state")
+        total = int(t.get("total") or 0)
+        done = int(t.get("done") or 0)
+        is_in = t.get("direction") == "in"
+        arrow = "↓ " if is_in else "↑ "
+        if st == "waiting":
+            return True, 0.0, (f"{arrow}Waiting…" if compact else "Waiting…")
+        if st == "sending":
+            frac = min(1.0, done / total) if total else 0.0
+            lbl = f"{arrow}{int(frac * 100)} %" if compact else (f"Sending {int(frac * 100)} %" if total else "Sending…")
+            return True, frac, lbl
+        if st == "receiving":
+            frac = min(1.0, done / total) if total else 0.0
+            if total:
+                lbl = f"{arrow}{int(frac * 100)} %" if compact else f"Receiving {int(frac * 100)} %"
+            else:
+                lbl = f"{arrow}{human_size(done)}" if (compact and done) else (f"Receiving {human_size(done)}" if done else "Receiving…")
+            return True, frac, lbl
+        if st == "done":
+            return False, 1.0, (f"{arrow}Received" if (compact and is_in) else (f"{arrow}Sent" if compact else ("Received" if is_in else "Sent")))
+        if st == "declined":
+            return False, 0.0, "Declined"
+        if st == "cancelled":
+            return False, 0.0, "Cancelled"
+        return False, 0.0, "Failed"
+
+    def update(self, peer: dict, transfers: Optional[dict] = None) -> None:
         self.peer = peer
         self.icon.set_from_gicon(Gio.ThemedIcon.new_from_names(KIND_ICONS.get(peer.get("kind"), KIND_ICONS["computer"])))
         self.name.set_label(peer.get("name") or "Apple device")
         self.set_tooltip_text(f"{peer.get('name')}  ·  {peer.get('model') or 'Apple device'}")
-        busy = transfer is not None and transfer.get("state") in ("waiting", "sending", "receiving")
-        self.avatar.set_css_classes(["awdl-avatar"] + (["busy"] if busy else []))
-        st = transfer.get("state") if transfer else None
-        total = int(transfer.get("total") or 0) if transfer else 0
-        done = int(transfer.get("done") or 0) if transfer else 0
-        self.ring.set_visible(bool(transfer and st in ("sending", "receiving") and total > 0))
-        if transfer is None:
-            self.state.set_label(peer.get("model") or ("" if peer.get("resolved") else "…"))
-            return
-        if st == "waiting":
-            self.state.set_label("Waiting…")
-        elif st == "sending":
-            frac = done / total if total else 0.0
-            self.ring.set_fraction(frac)
-            self.state.set_label(f"Sending {int(frac * 100)} %")
-        elif st == "receiving":
-            if total:
-                frac = min(1.0, done / total)
-                self.ring.set_fraction(frac)
-                self.state.set_label(f"Receiving {int(frac * 100)} %")
-            else:
-                self.state.set_label(f"Receiving {human_size(done)}" if done else "Receiving…")
-        elif st == "done":
-            self.state.set_label("Received" if transfer.get("direction") == "in" else "Sent")
-        elif st == "declined":
-            self.state.set_label("Declined")
-        elif st == "cancelled":
-            self.state.set_label("Cancelled")
+        t_out = (transfers or {}).get("out")
+        t_in = (transfers or {}).get("in")
+        out_busy = bool(t_out and t_out.get("state") in ("waiting", "sending"))
+        in_busy = bool(t_in and t_in.get("state") in ("receiving",))
+        self.avatar.set_css_classes(["awdl-avatar"] + (["busy"] if (out_busy or in_busy) else []))
+
+        send_active, send_frac, send_lbl = (False, 0.0, "")
+        recv_active, recv_frac, recv_lbl = (False, 0.0, "")
+        both_active = out_busy and in_busy
+        if t_out:
+            send_active, send_frac, send_lbl = self._format_one(t_out, compact=both_active)
+        if t_in:
+            recv_active, recv_frac, recv_lbl = self._format_one(t_in, compact=both_active)
+
+        self.ring.set_progress(
+            send_active=out_busy,
+            send_fraction=send_frac,
+            recv_active=in_busy,
+            recv_fraction=recv_frac,
+        )
+
+        if both_active:
+            self.state.set_label(send_lbl)
+            self.state_second.set_label(recv_lbl)
+            self.state_second.set_visible(True)
+        elif out_busy:
+            self.state.set_label(send_lbl)
+            self.state_second.set_visible(False)
+        elif in_busy:
+            self.state.set_label(recv_lbl)
+            self.state_second.set_visible(False)
         else:
-            self.state.set_label("Failed")
+            # Show whichever finished most recently (or model when idle).
+            latest = (transfers or {}).get("latest")
+            if latest:
+                _a, _f, lbl = self._format_one(latest, compact=False)
+                self.state.set_label(lbl)
+            else:
+                self.state.set_label(peer.get("model") or ("" if peer.get("resolved") else "…"))
+            self.state_second.set_visible(False)
 
     def _on_drop(self, _target, value, _x, _y) -> bool:
         self.remove_css_class("drop-hover")
@@ -265,7 +345,8 @@ class AwdlWindow(Adw.ApplicationWindow):
         super().__init__(application=app, title="AWDL", default_width=560, default_height=680)
         self.app = app
         self.tiles: dict[str, DeviceTile] = {}
-        self.peer_transfer: dict[str, dict] = {}  # peer name -> latest transfer
+        self.peer_transfers: dict[str, dict[str, dict]] = {}  # peer name -> {"out": ..., "in": ..., "latest": ...}
+        self.active_transfers: dict[str, dict] = {}  # transfer id -> transfer dict
         self.transfer_rows: dict[str, Adw.ActionRow] = {}
         self.trusted_rows: dict[str, Adw.ActionRow] = {}
         self.pending_send: list[Gio.File] = []
@@ -473,7 +554,7 @@ class AwdlWindow(Adw.ApplicationWindow):
                 tile = DeviceTile(self, p)
                 self.tiles[p["id"]] = tile
                 self.flow.append(tile)
-            tile.update(p, self.peer_transfer.get(p.get("name")))
+            tile.update(p, self.peer_transfers.get(p.get("name")))
         for pid in list(self.tiles):
             if pid not in seen:
                 tile = self.tiles.pop(pid)
@@ -482,10 +563,24 @@ class AwdlWindow(Adw.ApplicationWindow):
         self.nearby_hint.set_visible(not peers)
 
     def apply_transfer(self, t: dict) -> None:
-        self.peer_transfer[t.get("peer")] = t
-        for tile in self.tiles.values():
-            if tile.peer.get("name") == t.get("peer"):
-                tile.update(tile.peer, t)
+        tid = str(t.get("id") or "")
+        st = t.get("state")
+        if st in ("waiting", "sending", "receiving"):
+            self.active_transfers[tid] = t
+        else:
+            self.active_transfers.pop(tid, None)
+        pname = t.get("peer") or ""
+        if pname:
+            bucket = self.peer_transfers.setdefault(pname, {})
+            direction = "in" if t.get("direction") == "in" else "out"
+            cur = bucket.get(direction)
+            # Don't let an older finished transfer overwrite a newer active one in the same direction.
+            if cur is None or cur.get("id") == tid or st in ("waiting", "sending", "receiving") or cur.get("state") not in ("waiting", "sending", "receiving"):
+                bucket[direction] = t
+            bucket["latest"] = t
+            for tile in self.tiles.values():
+                if tile.peer.get("name") == pname:
+                    tile.update(tile.peer, bucket)
         row = self.transfer_rows.get(t["id"])
         if row is None:
             row = Adw.ActionRow()
@@ -860,6 +955,10 @@ class AwdlApp(Adw.Application):
         self._auto_copied: set[str] = set()
         self.add_main_option("send", 0, GLib.OptionFlags.NONE, GLib.OptionArg.NONE,
                              "Pick a device for the files given", None)
+        self.add_main_option("send-clipboard", 0, GLib.OptionFlags.NONE, GLib.OptionArg.NONE,
+                             "Queue current clipboard (files, photo, URL, or text) to send", None)
+        self.add_main_option("send-to", 0, GLib.OptionFlags.NONE, GLib.OptionArg.STRING,
+                             "Pick files to send directly to a peer ID", "PEER_ID")
         self.add_main_option("background", 0, GLib.OptionFlags.NONE, GLib.OptionArg.NONE,
                              "Keep running without a window, for incoming requests", None)
         for name, accept in (("accept", True), ("decline", False)):
@@ -882,7 +981,8 @@ class AwdlApp(Adw.Application):
                                                   Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         self.backend = Backend(self.on_signal)
         self.win = AwdlWindow(self)
-        if os.environ.get("AURORA_AWDL_TRAY", "1") != "0":
+        tray_env = os.environ.get("AURORA_AWDL_TRAY", "auto")
+        if tray_env != "0" and (tray_env == "force" or not self._plasma_applet_active()):
             from .tray import Tray
             self.tray = Tray(self)
             if not self.tray.start():
@@ -894,6 +994,9 @@ class AwdlApp(Adw.Application):
 
     def tray_state(self) -> dict:
         return getattr(self.win, "state", None) or {}
+
+    def tray_active_transfers(self) -> list[dict]:
+        return list(getattr(self.win, "active_transfers", {}).values())
 
     def tray_peers(self) -> list[dict]:
         return [p for p in self.peers if p.get("resolved")]
@@ -911,8 +1014,24 @@ class AwdlApp(Adw.Application):
     def set_enabled(self, on: bool) -> None:
         self.backend.call("SetEnabled", GLib.Variant("(b)", (on,)), done=self.win._toast_error)
 
+    @staticmethod
+    def _plasma_applet_active() -> bool:
+        """Return True when the native KDE Plasma 6 system tray popup org.aurora.awdl is enabled."""
+        if "KDE" not in os.environ.get("XDG_CURRENT_DESKTOP", "").upper():
+            return False
+        if not Path("/usr/share/plasma/plasmoids/org.aurora.awdl/metadata.json").is_file():
+            return False
+        rc = Path.home() / ".config" / "plasma-org.kde.plasma.desktop-appletsrc"
+        try:
+            return "org.aurora.awdl" in rc.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return False
+
     def set_discoverable(self, on: bool) -> None:
         self.backend.call("SetReceiving", GLib.Variant("(i)", (0 if on else -1,)), done=self.win._toast_error)
+
+    def set_receive_mode(self, mode: str) -> None:
+        self.backend.call("SetReceiveMode", GLib.Variant("(si)", (mode, 0)), done=self.win._toast_error)
 
     def quit_tray(self) -> None:
         if self.tray is not None:
@@ -960,6 +1079,17 @@ class AwdlApp(Adw.Application):
             files = [cmdline.create_file_for_arg(a) for a in args]
             self.win._set_pending([f for f in files if f.get_path()])
         self.show_window()
+        if opts.get("send-clipboard"):
+            GLib.idle_add(lambda: (self.win._on_send_clipboard(None), False)[1])
+        send_to = opts.get("send-to")
+        if send_to:
+            def _open_for_peer() -> bool:
+                for p in self.peers:
+                    if p.get("id") == send_to:
+                        self.win.pick_and_send(p)
+                        return False
+                return False
+            GLib.idle_add(_open_for_peer)
         return 0
 
     def show_window(self) -> None:

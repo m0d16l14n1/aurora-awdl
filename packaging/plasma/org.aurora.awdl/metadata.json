@@ -1,0 +1,23 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Email": "nekreshen@yandex.ru",
+                "Name": "Nick"
+            }
+        ],
+        "Category": "Online Services",
+        "Description": "Share files, clipboard, and wireless display over AWDL",
+        "Icon": "org.aurora.Awdl-symbolic",
+        "Id": "org.aurora.awdl",
+        "License": "GPL-2.0-only",
+        "Name": "AWDL",
+        "Version": "1.0"
+    },
+    "X-Plasma-API": "declarativeappletscript",
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-MainScript": "ui/main.qml",
+    "X-Plasma-NotificationArea": "true",
+    "X-Plasma-NotificationAreaCategory": "Communications"
+}
