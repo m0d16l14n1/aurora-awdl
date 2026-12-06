@@ -113,11 +113,23 @@ P=$SRC/packaging
 say "Installing into $LIB"
 rm -rf "$LIB"; install -d "$LIB"
 cp -r "$SRC/aurora_awdl" "$LIB/"
+PY_TAG=$(python3 -c 'import sys; print(f"site-cp{sys.version_info.major}{sys.version_info.minor}")' 2>/dev/null || echo "")
+VENDOR_SRC=""
+for cand in "$SRC/vendor" "$SRC/../out/pyvendor-quic/$PY_TAG"; do
+  if [ -n "$PY_TAG" ] && [ -d "$cand/aioquic" ]; then
+    VENDOR_SRC="$cand"
+    break
+  fi
+done
+if [ -n "$VENDOR_SRC" ]; then
+  say "Installing vendored HTTP/3 (QUIC) runtime from $VENDOR_SRC"
+  cp -r "$VENDOR_SRC" "$LIB/vendor"
+fi
 find "$LIB" -name '__pycache__' -prune -exec rm -rf {} + ; find "$LIB" -name '._*' -delete
 chmod -R a+rX "$LIB"
 for pair in aurora-awdl:cli aurora-awdld:daemon aurora-awdl-gtk:gtk_app; do
-  printf '#!/bin/sh\nexec env PYTHONPATH=%s${PYTHONPATH:+:$PYTHONPATH} python3 -m aurora_awdl.%s "$@"\n' \
-    "$LIB" "${pair#*:}" > "/usr/bin/${pair%%:*}"
+  printf '#!/bin/sh\nexec env PYTHONPATH=%s:%s/vendor${PYTHONPATH:+:$PYTHONPATH} python3 -m aurora_awdl.%s "$@"\n' \
+    "$LIB" "$LIB" "${pair#*:}" > "/usr/bin/${pair%%:*}"
   chmod 755 "/usr/bin/${pair%%:*}"
 done
 

@@ -16,17 +16,22 @@ from __future__ import annotations
 
 import gzip
 import io
+import os
 import re
+import threading
 import zlib
 from pathlib import Path, PurePosixPath
 import stat
-from typing import Optional, Sequence
+from typing import Callable, Iterator, Optional, Sequence
+
+_EXTRACT_LOCK = threading.Lock()
 
 CPIO_ODC_MAGIC = b"070707"
 CPIO_ODC_HEADER_LEN = 76
 CPIO_NEWC_MAGICS = (b"070701", b"070702")
 CPIO_NEWC_HEADER_LEN = 110
 CPIO_TRAILER_NAME = "TRAILER!!!"
+DEFAULT_MAX_EXTRACT_BYTES = 64 * 1024 * 1024 * 1024  # 64 GiB
 # Top-level folder an iPhone wraps some shared files in (seen in the Ask's FileBomPath:
 # "./NSIRD_AirDrop_<6 chars>/<file>"). The files are kept, the folder is not.
 SENDER_WRAPPER_DIR = re.compile(r"NSIRD_[A-Za-z0-9_]+")
@@ -181,6 +186,110 @@ def pack_share_archive(paths: Sequence[Path]) -> bytes:
                 ino += 1
         _write_odc_entry(gz, CPIO_TRAILER_NAME, 0, 0, 0, b"")
     return buf.getvalue()
+
+
+def iter_cpio_odc_chunks(paths: Sequence[Path], read_size: int = 0x20000) -> Iterator[bytes]:
+    """Stream POSIX odc (070707) CPIO archive bytes directly from disk in O(1) memory."""
+    ino = 1
+    for raw_path in paths:
+        path = Path(raw_path)
+        if not path.exists():
+            raise FileNotFoundError(str(path))
+        st = path.stat()
+        if path.is_dir():
+            root_name = path.name
+            name_bytes = f"./{root_name}".encode("utf-8") + b"\x00"
+            yield _encode_odc_header(
+                ino=ino, mode=stat.S_IFDIR | 0o755, uid=0, gid=0,
+                nlink=2, mtime=int(st.st_mtime), filesize=0, namesize=len(name_bytes),
+            ) + name_bytes
+            ino += 1
+            for sub in sorted(path.rglob("*")):
+                if sub.is_symlink():
+                    continue
+                rel = sub.relative_to(path.parent).as_posix()
+                sub_st = sub.stat()
+                sub_name = f"./{rel}".encode("utf-8") + b"\x00"
+                if sub.is_dir():
+                    yield _encode_odc_header(
+                        ino=ino, mode=stat.S_IFDIR | 0o755, uid=0, gid=0,
+                        nlink=2, mtime=int(sub_st.st_mtime), filesize=0, namesize=len(sub_name),
+                    ) + sub_name
+                elif sub.is_file():
+                    yield _encode_odc_header(
+                        ino=ino, mode=stat.S_IFREG | (sub_st.st_mode & 0o777 or 0o644),
+                        uid=0, gid=0, nlink=1, mtime=int(sub_st.st_mtime),
+                        filesize=sub_st.st_size, namesize=len(sub_name),
+                    ) + sub_name
+                    with sub.open("rb") as fh:
+                        rem = sub_st.st_size
+                        while rem > 0:
+                            chunk = fh.read(min(read_size, rem))
+                            if not chunk:
+                                raise EOFError(f"file truncated while reading: {sub}")
+                            rem -= len(chunk)
+                            yield chunk
+                ino += 1
+        elif path.is_file():
+            name_bytes = f"./{path.name}".encode("utf-8") + b"\x00"
+            yield _encode_odc_header(
+                ino=ino, mode=stat.S_IFREG | (st.st_mode & 0o777 or 0o644),
+                uid=0, gid=0, nlink=1, mtime=int(st.st_mtime),
+                filesize=st.st_size, namesize=len(name_bytes),
+            ) + name_bytes
+            with path.open("rb") as fh:
+                rem = st.st_size
+                while rem > 0:
+                    chunk = fh.read(min(read_size, rem))
+                    if not chunk:
+                        raise EOFError(f"file truncated while reading: {path}")
+                    rem -= len(chunk)
+                    yield chunk
+            ino += 1
+    trailer_name = CPIO_TRAILER_NAME.encode("utf-8") + b"\x00"
+    yield _encode_odc_header(
+        ino=0, mode=0, uid=0, gid=0, nlink=1, mtime=0, filesize=0, namesize=len(trailer_name),
+    ) + trailer_name
+
+
+def iter_share_archive_frames(paths: Sequence[Path], chunk: int = 0x20000) -> Iterator[bytes]:
+    """Stream DVZip frames directly from files on disk (O(1) RAM for multi-GB sends).
+
+    Each frame is a 4-byte big-endian length word + zlib-compressed or stored (bit 31 set)
+    128 KiB block of the POSIX odc CPIO stream.
+    """
+    buf = bytearray()
+    for piece in iter_cpio_odc_chunks(paths, read_size=chunk):
+        buf.extend(piece)
+        while len(buf) >= chunk:
+            part = bytes(buf[:chunk])
+            del buf[:chunk]
+            z = zlib.compress(part)
+            if len(z) < len(part):
+                yield len(z).to_bytes(4, "big") + z
+            else:
+                yield (len(part) | DVZIP_STORED).to_bytes(4, "big") + part
+    if buf:
+        part = bytes(buf)
+        z = zlib.compress(part)
+        if len(z) < len(part):
+            yield len(z).to_bytes(4, "big") + z
+        else:
+            yield (len(part) | DVZIP_STORED).to_bytes(4, "big") + part
+
+
+def total_paths_size(paths: Sequence[Path]) -> int:
+    """Total byte size of all regular files in paths (including directory contents)."""
+    total = 0
+    for raw in paths:
+        p = Path(raw)
+        if p.is_file():
+            total += p.stat().st_size
+        elif p.is_dir():
+            for sub in p.rglob("*"):
+                if not sub.is_symlink() and sub.is_file():
+                    total += sub.stat().st_size
+    return total
 
 
 def frame_zlib(data: bytes, chunk: int = 0x20000) -> bytes:
@@ -381,64 +490,445 @@ def upload_archive_complete(body: bytes, content_encoding: str = "") -> bool:
 def extract_share_archive(
     archive_bytes: bytes,
     dest_dir: Path,
-    max_total_bytes: int = 2 * 1024 * 1024 * 1024,
+    max_total_bytes: int = DEFAULT_MAX_EXTRACT_BYTES,
 ) -> list[Path]:
-    """Extract a gzipped (or plain) POSIX odc CPIO archive safely into dest_dir."""
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    raw = decode_upload_body(archive_bytes)
-    stream = io.BytesIO(raw)
-    extracted: list[Path] = []
-    total_written = 0
-    top_dir_remap: dict[str, Path] = {}
+    """Extract a gzipped, DVZip-framed, or plain POSIX odc/newc CPIO archive safely into dest_dir."""
+    ext = StreamingArchiveExtractor(dest_dir, max_total_bytes=max_total_bytes)
+    try:
+        ext.feed(archive_bytes)
+        return ext.finish()
+    except Exception:
+        ext.abort()
+        raise
 
-    for mode, name_raw, filesize, pad_data in _cpio_entries(stream):
-        if total_written + filesize > max_total_bytes:
-            raise ValueError("archive exceeds maximum allowed extraction size")
-        data = _read_exact(stream, filesize) if filesize else b""
-        _read_exact(stream, pad_data)
+
+class StreamingArchiveExtractor:
+    """Incremental O(1)-RAM decoder & extractor for gzip / DVZip / zlib / raw CPIO uploads.
+
+    Detects the CPIO ``TRAILER!!!`` entry the instant its bytes arrive on the wire,
+    avoiding full-body buffering and repeated decompression scans on large files.
+    """
+
+    def __init__(
+        self,
+        dest_dir: Path,
+        content_encoding: str = "",
+        max_total_bytes: int = DEFAULT_MAX_EXTRACT_BYTES,
+        on_progress: Optional[Callable[[int], None]] = None,
+    ) -> None:
+        self.dest_dir = Path(dest_dir)
+        self.dest_dir.mkdir(parents=True, exist_ok=True)
+        self._dest_resolved = self.dest_dir.resolve()
+        self.content_encoding = content_encoding.strip().lower()
+        self.max_total_bytes = max_total_bytes
+        self.on_progress = on_progress
+
+        self.wire_bytes = 0
+        self.extracted_bytes = 0
+        self.extracted: list[Path] = []
+        self.complete = False
+        self._top_dir_remap: dict[str, Path] = {}
+
+        # Outer HTTP Content-Encoding decompressor (if header specifies gzip/deflate).
+        self._outer_dec = None
+        if self.content_encoding in ("gzip", "x-gzip"):
+            self._outer_dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        elif self.content_encoding == "deflate":
+            self._outer_dec = "detect_deflate"
+
+        # Inner archive transport format detector: None | "gzip" | "dvzip" | "zlib" | "raw"
+        self._mode: Optional[str] = None
+        self._probe_buf = bytearray()
+        self._inner_dec = None
+        self._dv_buf = bytearray()
+        self._dv_remaining = 0
+        self._dv_stored = False
+        self._dv_zlib = None
+        self._dv_zlib_pend = bytearray()
+        self._dv_done = False
+
+        # Incremental CPIO parser state.
+        self._cpio_buf = bytearray()
+        self._cpio_state = "magic"  # magic | hdr | name | pad_name | data | pad_data | done
+        self._cpio_magic = b""
+        self._cpio_mode = 0
+        self._cpio_namesize = 0
+        self._cpio_filesize = 0
+        self._cpio_pad_name = 0
+        self._cpio_pad_data = 0
+        self._cpio_data_rem = 0
+        self._cur_fh: Optional[io.BufferedWriter] = None
+        self._cur_target: Optional[Path] = None
+        self._cur_skip = False
+        self._aborted = False
+
+    def feed(self, data: bytes) -> bool:
+        """Feed a chunk of raw HTTP/H3 body bytes. Returns True once TRAILER!!! is reached."""
+        if not data or self.complete or self._aborted:
+            return self.complete
+        self.wire_bytes += len(data)
+        if self._outer_dec == "detect_deflate":
+            self._probe_buf.extend(data)
+            if len(self._probe_buf) < 2:
+                return self.complete
+            raw_probe = bytes(self._probe_buf)
+            self._probe_buf.clear()
+            wbits = zlib.MAX_WBITS if _is_zlib_header(raw_probe) else -zlib.MAX_WBITS
+            self._outer_dec = zlib.decompressobj(wbits)
+            data = self._outer_dec.decompress(raw_probe)
+        elif self._outer_dec is not None:
+            data = self._outer_dec.decompress(data)
+        if data:
+            self._feed_inner(data)
+        if self.on_progress is not None:
+            self.on_progress(self.wire_bytes)
+        return self.complete
+
+    def _feed_inner(self, data: bytes) -> None:
+        if self._mode is None:
+            self._probe_buf.extend(data)
+            if len(self._probe_buf) < 6:
+                return
+            head = bytes(self._probe_buf)
+            self._probe_buf.clear()
+            if head[:2] == b"\x1f\x8b":
+                self._mode = "gzip"
+                self._inner_dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            elif head[:6] in (CPIO_ODC_MAGIC,) + CPIO_NEWC_MAGICS:
+                self._mode = "raw"
+            elif self._looks_dvzip_head(head):
+                self._mode = "dvzip"
+            elif _is_zlib_header(head):
+                self._mode = "zlib"
+                self._inner_dec = zlib.decompressobj()
+            else:
+                self._mode = "raw"
+            data = head
+
+        if self._mode == "raw":
+            self._feed_cpio(data)
+        elif self._mode == "gzip":
+            assert self._inner_dec is not None
+            out = self._inner_dec.decompress(data)
+            if out:
+                self._feed_cpio(out)
+        elif self._mode == "zlib":
+            self._feed_zlib_streams(data)
+        elif self._mode == "dvzip":
+            self._feed_dvzip(data)
+
+    @staticmethod
+    def _looks_dvzip_head(head: bytes) -> bool:
+        if len(head) < 6:
+            return False
+        word = int.from_bytes(head[:4], "big")
+        n = word & ~DVZIP_STORED
+        if n == 0 or n > 64 * 1024 * 1024:
+            return False
+        return bool(word & DVZIP_STORED) or _is_zlib_header(head[4:6])
+
+    def _feed_zlib_streams(self, data: bytes) -> None:
+        if self._probe_buf:
+            cur = bytes(self._probe_buf) + data
+            self._probe_buf.clear()
+        else:
+            cur = data
+        while cur and not self.complete:
+            if self._inner_dec is None or self._inner_dec.eof:
+                if len(cur) < 2:
+                    self._probe_buf.extend(cur)
+                    return
+                if not _is_zlib_header(cur):
+                    raise ValueError(f"no zlib header where a stream starts: {cur[:4].hex()}")
+                self._inner_dec = zlib.decompressobj()
+            out = self._inner_dec.decompress(cur)
+            if out:
+                self._feed_cpio(out)
+            cur = self._inner_dec.unused_data if self._inner_dec.eof else b""
+
+    def _feed_dvzip(self, data: bytes) -> None:
+        if self._dv_done:
+            return
+        self._dv_buf.extend(data)
+        while not self.complete and not self._dv_done:
+            if self._dv_remaining == 0:
+                if len(self._dv_buf) < 4:
+                    return
+                word = int.from_bytes(self._dv_buf[:4], "big")
+                del self._dv_buf[:4]
+                stored = bool(word & DVZIP_STORED)
+                n = word & ~DVZIP_STORED
+                if n == 0:
+                    self._flush_dv_zlib()
+                    self._dv_done = True
+                    return
+                if stored:
+                    self._flush_dv_zlib()
+                self._dv_stored = stored
+                self._dv_remaining = n
+            if not self._dv_buf:
+                return
+            take = min(self._dv_remaining, len(self._dv_buf))
+            piece = bytes(self._dv_buf[:take])
+            del self._dv_buf[:take]
+            self._dv_remaining -= take
+            if self._dv_stored:
+                self._feed_cpio(piece)
+            else:
+                self._feed_dv_zlib(piece)
+
+    def _feed_dv_zlib(self, data: bytes) -> None:
+        if self._dv_zlib_pend:
+            cur = bytes(self._dv_zlib_pend) + data
+            self._dv_zlib_pend.clear()
+        else:
+            cur = data
+        while cur and not self.complete:
+            if self._dv_zlib is None or self._dv_zlib.eof:
+                if len(cur) < 2:
+                    self._dv_zlib_pend.extend(cur)
+                    return
+                if not _is_zlib_header(cur):
+                    raise ValueError(f"no zlib header in DVZip frame: {cur[:4].hex()}")
+                self._dv_zlib = zlib.decompressobj()
+            out = self._dv_zlib.decompress(cur)
+            if out:
+                self._feed_cpio(out)
+            cur = self._dv_zlib.unused_data if self._dv_zlib.eof else b""
+
+    def _flush_dv_zlib(self) -> None:
+        self._dv_zlib_pend.clear()
+        if self._dv_zlib is not None:
+            if not self._dv_zlib.eof:
+                tail = self._dv_zlib.flush()
+                if tail and not self.complete:
+                    self._feed_cpio(tail)
+            self._dv_zlib = None
+
+    def _feed_cpio(self, data: bytes) -> None:
+        if not data or self.complete:
+            return
+        # Fast path: while streaming file data, write directly to disk without copying through _cpio_buf.
+        mv = memoryview(data)
+        pos = 0
+        total = len(data)
+        while pos < total and not self.complete:
+            if self._cpio_state == "data":
+                take = min(self._cpio_data_rem, total - pos)
+                chunk = mv[pos : pos + take]
+                pos += take
+                self._cpio_data_rem -= take
+                if not self._cur_skip and self._cur_fh is not None:
+                    self._cur_fh.write(chunk)
+                    self.extracted_bytes += take
+                if self._cpio_data_rem == 0:
+                    if self._cur_fh is not None:
+                        self._cur_fh.close()
+                        self._cur_fh = None
+                        if self._cur_target is not None:
+                            self.extracted.append(self._cur_target)
+                            self._cur_target = None
+                    self._cpio_state = "pad_data" if self._cpio_pad_data else "magic"
+                continue
+
+            if self._cpio_state == "pad_data":
+                take = min(self._cpio_pad_data, total - pos)
+                pos += take
+                self._cpio_pad_data -= take
+                if self._cpio_pad_data == 0:
+                    self._cpio_state = "magic"
+                continue
+
+            if self._cpio_state == "pad_name":
+                take = min(self._cpio_pad_name, total - pos)
+                pos += take
+                self._cpio_pad_name -= take
+                if self._cpio_pad_name == 0:
+                    self._begin_entry_data()
+                continue
+
+            # Header / magic / name states need contiguous bytes in _cpio_buf.
+            if self._cpio_state == "magic":
+                need = 6 - len(self._cpio_buf)
+                take = min(need, total - pos)
+                self._cpio_buf.extend(mv[pos : pos + take])
+                pos += take
+                if len(self._cpio_buf) < 6:
+                    return
+                magic = bytes(self._cpio_buf)
+                self._cpio_buf.clear()
+                if magic != CPIO_ODC_MAGIC and magic not in CPIO_NEWC_MAGICS:
+                    raise ValueError(f"unsupported CPIO magic: {magic!r}")
+                self._cpio_magic = magic
+                self._cpio_state = "hdr"
+                continue
+
+            if self._cpio_state == "hdr":
+                hdr_rest = (CPIO_ODC_HEADER_LEN if self._cpio_magic == CPIO_ODC_MAGIC
+                            else CPIO_NEWC_HEADER_LEN) - 6
+                need = hdr_rest - len(self._cpio_buf)
+                take = min(need, total - pos)
+                self._cpio_buf.extend(mv[pos : pos + take])
+                pos += take
+                if len(self._cpio_buf) < hdr_rest:
+                    return
+                hdr = self._cpio_magic + bytes(self._cpio_buf)
+                self._cpio_buf.clear()
+                if self._cpio_magic == CPIO_ODC_MAGIC:
+                    self._cpio_mode = int(hdr[18:24].decode("ascii"), 8)
+                    self._cpio_namesize = int(hdr[59:65].decode("ascii"), 8)
+                    self._cpio_filesize = int(hdr[65:76].decode("ascii"), 8)
+                    self._cpio_pad_name = 0
+                    self._cpio_pad_data = 0
+                else:
+                    self._cpio_mode = int(hdr[14:22].decode("ascii"), 16)
+                    self._cpio_filesize = int(hdr[54:62].decode("ascii"), 16)
+                    self._cpio_namesize = int(hdr[94:102].decode("ascii"), 16)
+                    self._cpio_pad_name = (4 - (CPIO_NEWC_HEADER_LEN + self._cpio_namesize) % 4) % 4
+                    self._cpio_pad_data = (4 - self._cpio_filesize % 4) % 4
+                if self._cpio_namesize == 0 or self._cpio_namesize > 4096:
+                    raise ValueError(f"invalid CPIO filename length: {self._cpio_namesize}")
+                if self.extracted_bytes + self._cpio_filesize > self.max_total_bytes:
+                    raise ValueError("archive exceeds maximum allowed extraction size")
+                self._cpio_state = "name"
+                continue
+
+            if self._cpio_state == "name":
+                need = self._cpio_namesize - len(self._cpio_buf)
+                take = min(need, total - pos)
+                self._cpio_buf.extend(mv[pos : pos + take])
+                pos += take
+                if len(self._cpio_buf) < self._cpio_namesize:
+                    return
+                name_raw = bytes(self._cpio_buf).rstrip(b"\x00").decode("utf-8", errors="strict")
+                self._cpio_buf.clear()
+                self._prepare_entry(name_raw)
+                if self.complete:
+                    return
+                if self._cpio_pad_name:
+                    self._cpio_state = "pad_name"
+                else:
+                    self._begin_entry_data()
+                continue
+
+    def _prepare_entry(self, name_raw: str) -> None:
+        self._cur_skip = True
+        self._cur_target = None
         if name_raw == CPIO_TRAILER_NAME:
-            break
+            self.complete = True
+            self._cpio_state = "done"
+            return
 
         rel = _sanitize_archive_path(name_raw)
         if rel is None:
-            continue
+            return
         if rel.name.startswith("._"):
-            # AppleDouble companion (resource fork, extended attributes) of the file before it
-            continue
+            # AppleDouble companion (resource fork, extended attributes)
+            return
         if SENDER_WRAPPER_DIR.fullmatch(rel.parts[0]):
             if len(rel.parts) == 1:
-                continue
+                return
             rel = PurePosixPath(*rel.parts[1:])
 
+        mode = self._cpio_mode
         if stat.S_ISLNK(mode) or stat.S_ISFIFO(mode) or stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
             raise ValueError(f"special file type rejected: {name_raw!r}")
 
         top = rel.parts[0]
         if stat.S_ISDIR(mode):
             if len(rel.parts) == 1:
-                dir_path = _unique_target(dest_dir, rel)
-                dir_path.mkdir(parents=True, exist_ok=True)
-                top_dir_remap[top] = dir_path
+                with _EXTRACT_LOCK:
+                    dir_path = _unique_target(self.dest_dir, rel)
+                    dir_path.mkdir(parents=True, exist_ok=True)
+                self._top_dir_remap[top] = dir_path
             else:
-                root = top_dir_remap.get(top, dest_dir / top)
+                root = self._top_dir_remap.get(top, self.dest_dir / top)
                 sub_path = (root / Path(*rel.parts[1:])).resolve()
-                if dest_dir.resolve() not in sub_path.parents:
+                if self._dest_resolved not in sub_path.parents:
                     raise ValueError(f"directory escapes destination: {rel}")
                 sub_path.mkdir(parents=True, exist_ok=True)
-        elif stat.S_ISREG(mode) or mode == 0:
-            if len(rel.parts) > 1 and top in top_dir_remap:
-                target = (top_dir_remap[top] / Path(*rel.parts[1:])).resolve()
-                if dest_dir.resolve() not in target.parents:
-                    raise ValueError(f"file escapes destination: {rel}")
-            elif len(rel.parts) == 1:
-                target = _unique_target(dest_dir, rel)
-            else:
-                target = (dest_dir / Path(*rel.parts)).resolve()
-                if dest_dir.resolve() not in target.parents:
-                    raise ValueError(f"file escapes destination: {rel}")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
-            total_written += len(data)
-            extracted.append(target)
+            return
 
-    return extracted
+        if stat.S_ISREG(mode) or mode == 0:
+            if len(rel.parts) > 1 and top in self._top_dir_remap:
+                target = (self._top_dir_remap[top] / Path(*rel.parts[1:])).resolve()
+                if self._dest_resolved not in target.parents:
+                    raise ValueError(f"file escapes destination: {rel}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                self._cur_fh = target.open("wb")
+            elif len(rel.parts) == 1:
+                with _EXTRACT_LOCK:
+                    target = _unique_target(self.dest_dir, rel)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+                    self._cur_fh = os.fdopen(fd, "wb")
+            else:
+                target = (self.dest_dir / Path(*rel.parts)).resolve()
+                if self._dest_resolved not in target.parents:
+                    raise ValueError(f"file escapes destination: {rel}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                self._cur_fh = target.open("wb")
+            self._cur_target = target
+            self._cur_skip = False
+
+    def _begin_entry_data(self) -> None:
+        self._cpio_data_rem = self._cpio_filesize
+        if not self._cur_skip and self._cur_target is not None:
+            if self._cur_fh is None:
+                self._cur_fh = self._cur_target.open("wb")
+            if self._cpio_data_rem == 0:
+                self._cur_fh.close()
+                self._cur_fh = None
+                self.extracted.append(self._cur_target)
+                self._cur_target = None
+                self._cpio_state = "pad_data" if self._cpio_pad_data else "magic"
+                return
+        if self._cpio_data_rem > 0:
+            self._cpio_state = "data"
+        else:
+            self._cpio_state = "pad_data" if self._cpio_pad_data else "magic"
+
+    def finish(self) -> list[Path]:
+        """Flush decompressors and return extracted paths; raises if archive is incomplete."""
+        if not self.complete:
+            if self._outer_dec is not None and self._outer_dec != "detect_deflate":
+                tail = self._outer_dec.flush()
+                if tail:
+                    self._feed_inner(tail)
+            if self._probe_buf and self._mode is None:
+                # Tiny archive < 6 bytes
+                head = bytes(self._probe_buf)
+                self._probe_buf.clear()
+                self._mode = "raw"
+                self._feed_cpio(head)
+            if self._mode == "gzip" and self._inner_dec is not None and not self._inner_dec.eof:
+                tail = self._inner_dec.flush()
+                if tail:
+                    self._feed_cpio(tail)
+            elif self._mode == "zlib" and self._inner_dec is not None and not self._inner_dec.eof:
+                tail = self._inner_dec.flush()
+                if tail:
+                    self._feed_cpio(tail)
+            elif self._mode == "dvzip":
+                if self._dv_remaining > 0:
+                    raise ValueError(f"truncated DVZip frame ({self._dv_remaining} bytes left)")
+                self._flush_dv_zlib()
+        if not self.complete:
+            raise ValueError("unexpected EOF in CPIO archive (missing TRAILER!!!)")
+        return list(self.extracted)
+
+    def abort(self) -> None:
+        """Close and remove any partial file being written on failure/cancel."""
+        self._aborted = True
+        if self._cur_fh is not None:
+            try:
+                self._cur_fh.close()
+            except OSError:
+                pass
+            self._cur_fh = None
+        if self._cur_target is not None:
+            try:
+                self._cur_target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._cur_target = None

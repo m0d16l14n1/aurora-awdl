@@ -25,14 +25,18 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Callable, Optional, Sequence
+from typing import Callable, Iterable, Optional, Sequence
 
 from .names import dns_label
 from .archive import (
+    DEFAULT_MAX_EXTRACT_BYTES,
+    StreamingArchiveExtractor,
     decode_upload_body,
     extract_share_archive,
     frame_zlib,
+    iter_share_archive_frames,
     pack_share_archive,
+    total_paths_size,
     upload_archive_complete,
     uti_for_path,
 )
@@ -56,6 +60,9 @@ class IncomingOffer:
     items: list[dict] = field(default_factory=list)
     # The preview the sender attached (FileIcon: a JPEG or JPEG 2000 thumbnail), or b""
     icon: bytes = b""
+    transfer_id: str = ""
+    total_bytes: int = 0
+    sender_id: str = ""
 
 
 def generate_self_signed_cert(cert_dir: Path, common_name: str = "aurora-awdl") -> tuple[Path, Path]:
@@ -117,6 +124,7 @@ def generate_self_signed_cert(cert_dir: Path, common_name: str = "aurora-awdl") 
 class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
     address_family = socket.AF_INET6
     allow_reuse_address = True
+    daemon_threads = True
 
     def handle_error(self, request, client_address) -> None:
         """A sender that drops its connection (it does after a failed upload) is not a server error."""
@@ -141,6 +149,10 @@ class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
         on_peer_addr: Optional[Callable[[str], None]] = None,
         ssl_context: Optional[ssl.SSLContext] = None,
         keep_failed_dir: Optional[Path] = None,
+        on_upload_progress: Optional[Callable[[str, str, int, int], None]] = None,
+        on_upload_start: Optional[Callable[[str, str, int, Callable[[], None]], None]] = None,
+        on_upload_end: Optional[Callable[[str, str, bool, str], None]] = None,
+        on_received_upload: Optional[Callable[[str, list[Path], str], None]] = None,
     ) -> None:
         self.keep_failed_dir = keep_failed_dir
         self.computer_name = computer_name
@@ -149,6 +161,11 @@ class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
         self.ask_callback = ask_callback
         self.on_received = on_received
         self.on_peer_addr = on_peer_addr
+        self.on_upload_progress = on_upload_progress
+        self.on_upload_start = on_upload_start
+        self.on_upload_end = on_upload_end
+        self.on_received_upload = on_received_upload
+        self.on_received_from: Optional[Callable[[list[Path], str], None]] = None
         super().__init__(server_address, handler_cls, bind_and_activate=False)
         if hasattr(socket, "IPV6_FREEBIND"):
             try:
@@ -177,6 +194,7 @@ class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
         if self.ssl_context is None:
             super().finish_request(request, client_address)
             return
+        _tune_tcp_socket(request)
         request.settimeout(TLS_HANDSHAKE_TIMEOUT)
         try:
             tls = self.ssl_context.wrap_socket(request, server_side=True)
@@ -197,8 +215,23 @@ TLS_HANDSHAKE_TIMEOUT = 20.0
 # The body stops arriving this long before the receiver checks whether the archive is whole.
 UPLOAD_STALL_CHECK = 1.5
 # After answering an upload early, how long the end of its body may still take to arrive.
-UPLOAD_TAIL_WAIT = 20.0
-MAX_BODY = 2 * 1024 * 1024 * 1024
+UPLOAD_TAIL_WAIT = 5.0
+MAX_BODY = DEFAULT_MAX_EXTRACT_BYTES
+MAX_META_BODY = 32 * 1024 * 1024  # 32 MiB cap for /Discover and /Ask plists
+_TCP_BUF_SIZE = 1024 * 1024
+
+
+def _tune_tcp_socket(sock: socket.socket) -> None:
+    """Low-latency, high-throughput TCP tuning for AWDL's variable-RTT link."""
+    for level, opt, val in (
+        (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
+        (socket.SOL_SOCKET, socket.SO_RCVBUF, _TCP_BUF_SIZE),
+        (socket.SOL_SOCKET, socket.SO_SNDBUF, _TCP_BUF_SIZE),
+    ):
+        try:
+            sock.setsockopt(level, opt, val)
+        except OSError:
+            pass
 
 
 class _BodyReader:
@@ -334,6 +367,130 @@ class _BodyReader:
                 self._parse()
                 return self._state == "done"
 
+    def stream_exact(
+        self,
+        n: int,
+        on_data: Callable[[bytes], bool],
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> str:
+        """Stream exactly n bytes directly to on_data(chunk) without buffering the whole body."""
+        rem = n
+        while rem > 0:
+            if cancel_check is not None and cancel_check():
+                return "cancelled"
+            if not self.buf:
+                how = self.fill(1.0)
+                if how == "eof":
+                    return "eof"
+                if how == "idle":
+                    continue
+            take = min(rem, len(self.buf))
+            piece = bytes(self.buf[:take])
+            del self.buf[:take]
+            rem -= take
+            self.size += take
+            if on_data(piece):
+                if rem == 0:
+                    return "end"
+                return "complete"
+        return "end"
+
+    def stream_chunked(
+        self,
+        on_data: Callable[[bytes], bool],
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> str:
+        """Stream an HTTP/1.1 chunked body directly to on_data(chunk) in O(1) memory.
+
+        Returns "end" when the zero-length terminator chunk arrived, "complete" when
+        on_data() reported that the archive trailer arrived before the end chunk,
+        "cancelled" if cancelled, or "eof" on premature EOF.
+        """
+        while True:
+            if cancel_check is not None and cancel_check():
+                return "cancelled"
+            # Parse all available framing and emit payload slices immediately.
+            while True:
+                if self._state in ("size", "trailer", "crlf"):
+                    nl = self.buf.find(b"\n")
+                    if nl < 0:
+                        break
+                    line = bytes(self.buf[: nl + 1])
+                    del self.buf[: nl + 1]
+                    if self._state == "crlf":
+                        self._state = "size"
+                        if line.strip():
+                            raise ValueError(f"no CRLF after a chunk: {line[:16]!r}")
+                        continue
+                    if self._state == "trailer":
+                        if line in (b"\r\n", b"\n"):
+                            self._state = "done"
+                            return "end"
+                        continue
+                    size_str = line.split(b";", 1)[0].strip()
+                    if not size_str:
+                        continue
+                    n = int(size_str, 16)
+                    if n == 0:
+                        self._state = "trailer"
+                        continue
+                    if self.size + n > MAX_BODY:
+                        raise ValueError("chunked body too large")
+                    self._remaining = n
+                    self._state = "data"
+                elif self._state == "data":
+                    if not self.buf:
+                        break
+                    take = min(self._remaining, len(self.buf))
+                    piece = bytes(self.buf[:take])
+                    del self.buf[:take]
+                    self._remaining -= take
+                    self.size += take
+                    if self._remaining == 0:
+                        self._state = "crlf"
+                    if on_data(piece):
+                        # Drain any immediately-buffered end chunk (0\r\n\r\n) before deciding.
+                        self._parse_non_data_end()
+                        return "end" if self._state == "done" else "complete"
+                else:
+                    return "end"
+
+            how = self.fill(1.0)
+            if how == "eof":
+                self._parse_non_data_end()
+                return "end" if self._state == "done" else "eof"
+
+    def _parse_non_data_end(self) -> None:
+        """Consume already-buffered CRLF + 0\\r\\n\\r\\n terminator if present."""
+        while self._state in ("crlf", "size", "trailer"):
+            nl = self.buf.find(b"\n")
+            if nl < 0:
+                return
+            line = bytes(self.buf[: nl + 1])
+            del self.buf[: nl + 1]
+            if self._state == "crlf":
+                self._state = "size"
+                if line.strip():
+                    return
+            elif self._state == "size":
+                size_str = line.split(b";", 1)[0].strip()
+                if not size_str:
+                    continue
+                try:
+                    n = int(size_str, 16)
+                except ValueError:
+                    return
+                if n == 0:
+                    self._state = "trailer"
+                else:
+                    # Restore unconsumed data chunk header; stop peeking.
+                    self.buf[:0] = line
+                    return
+            elif self._state == "trailer":
+                if line in (b"\r\n", b"\n"):
+                    self._state = "done"
+                    return
+
 
 class _ReaderIO(io.RawIOBase):
     """The handler's rfile: the request line and headers come out of the body reader's buffer
@@ -421,6 +578,9 @@ class _ShareRequestHandler(BaseHTTPRequestHandler):
             if time.monotonic() - t0 > 0.5:
                 LOG.warning("%s from %s: the peer hook took %.1f s before the body was read",
                             self.path, self.client_address[0], time.monotonic() - t0)
+        if self.path == "/Upload":
+            self._handle_streaming_upload(server, t0)
+            return
         try:
             body = self._read_body()
         except Exception as exc:
@@ -428,9 +588,6 @@ class _ShareRequestHandler(BaseHTTPRequestHandler):
             self._send_empty(400)
             return
 
-        if self.path == "/Upload" and self._body_how == "complete":
-            self._upload_answered_early(server, body, self.headers.get("Content-Encoding", ""))
-            return
         status, payload = share_response(server, self.path, self.headers, body,
                                            self.client_address[0], how=self._body_how,
                                            took=time.monotonic() - t0)
@@ -438,6 +595,143 @@ class _ShareRequestHandler(BaseHTTPRequestHandler):
             self._send_empty(status)
         else:
             self._send_plist(status, payload)
+
+    def _handle_streaming_upload(self, server: _IPv6ThreadingHTTPServer, t0: float) -> None:
+        """Stream POST /Upload directly to disk in O(1) RAM and answer as soon as TRAILER!!! arrives."""
+        remote_addr = self.client_address[0]
+        enc = self.headers.get("Content-Encoding", "") or ""
+        cl = self.headers.get("Content-Length")
+        te = self.headers.get("Transfer-Encoding", "").lower()
+        total_hdr = 0
+        try:
+            total_hdr = int(self.headers.get("TotalBytes") or 0)
+        except ValueError:
+            total_hdr = 0
+
+        self._reader.reset()
+        if cl is None and "chunked" not in te:
+            LOG.info("Upload: 0 bytes (no body) from %s", remote_addr)
+            self._send_empty(200)
+            return
+        if cl is not None:
+            try:
+                content_length = int(cl)
+            except ValueError:
+                self._send_empty(400)
+                return
+            if content_length < 0 or content_length > MAX_BODY:
+                self._send_empty(400)
+                return
+            if content_length == 0:
+                self._send_empty(200)
+                return
+        else:
+            content_length = None
+
+        upload_id = secrets.token_hex(6)
+        cancelled = threading.Event()
+
+        def _cancel() -> None:
+            cancelled.set()
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        if server.on_upload_start is not None:
+            try:
+                server.on_upload_start(upload_id, remote_addr, total_hdr, _cancel)
+            except Exception as exc:
+                LOG.debug("on_upload_start error: %s", exc)
+
+        last_prog = [0.0]
+
+        def _on_prog(wire_bytes: int) -> None:
+            if server.on_upload_progress is None:
+                return
+            now = time.monotonic()
+            if now - last_prog[0] >= 0.2:
+                last_prog[0] = now
+                try:
+                    server.on_upload_progress(upload_id, remote_addr, wire_bytes, total_hdr)
+                except Exception as exc:
+                    LOG.debug("on_upload_progress error: %s", exc)
+
+        sample = bytearray()
+        sample_limit = 256 * 1024 if server.keep_failed_dir is not None else 32
+        extractor = StreamingArchiveExtractor(
+            server.receive_dir,
+            content_encoding=enc,
+            max_total_bytes=MAX_BODY,
+            on_progress=_on_prog,
+        )
+
+        def _feed(chunk: bytes) -> bool:
+            if len(sample) < sample_limit:
+                sample.extend(chunk[: sample_limit - len(sample)])
+            return extractor.feed(chunk)
+
+        try:
+            if content_length is not None:
+                how = self._reader.stream_exact(content_length, _feed, cancelled.is_set)
+            else:
+                how = self._reader.stream_chunked(_feed, cancelled.is_set)
+            if how == "cancelled":
+                extractor.abort()
+                self.close_connection = True
+                if server.on_upload_end is not None:
+                    server.on_upload_end(upload_id, remote_addr, False, "cancelled")
+                return
+            extracted = extractor.finish()
+        except Exception as exc:
+            extractor.abort()
+            LOG.warning("Upload extraction rejected from %s after %d bytes: %s",
+                        remote_addr, extractor.wire_bytes, exc)
+            if server.keep_failed_dir is not None and sample:
+                _keep_failed_upload(server.keep_failed_dir, self.headers, bytes(sample))
+            self._send_empty(400)
+            self.close_connection = True
+            if server.on_upload_end is not None:
+                server.on_upload_end(upload_id, remote_addr, False, str(exc))
+            return
+
+        took = time.monotonic() - t0
+        LOG.info(
+            "Upload: %d bytes (%d extracted), Content-Type %r, Content-Encoding %r, "
+            "Transfer-Encoding %r, TotalBytes %r, body ended by %s after %.1f s, first bytes %s",
+            extractor.wire_bytes, extractor.extracted_bytes,
+            self.headers.get("Content-Type", ""), enc, self.headers.get("Transfer-Encoding", ""),
+            self.headers.get("TotalBytes"), how, took, bytes(sample[:16]).hex(),
+        )
+        if server.on_upload_progress is not None:
+            try:
+                server.on_upload_progress(upload_id, remote_addr, extractor.wire_bytes,
+                                          total_hdr or extractor.wire_bytes)
+            except Exception:
+                pass
+        LOG.info("Received %d file(s) into %s", len(extracted), server.receive_dir)
+        # Answer 200 immediately once the archive is safely flushed on disk so the sender
+        # does not block while files are moved into the user's Downloads folder.
+        self._send_empty(200)
+        self.wfile.flush()
+        if server.on_received:
+            server.on_received(extracted)
+        if server.on_received_upload:
+            server.on_received_upload(upload_id, extracted, remote_addr)
+        elif server.on_received_from:
+            server.on_received_from(extracted, remote_addr)
+        if server.on_upload_end is not None:
+            server.on_upload_end(upload_id, remote_addr, True, "")
+
+        if how == "complete" and content_length is None:
+            t1 = time.monotonic()
+            ended = self._reader.drain_chunked(UPLOAD_TAIL_WAIT)
+            LOG.info("Upload body %s %.1f s after the answer",
+                     "ended" if ended else "still open (closing the connection)", time.monotonic() - t1)
+            if not ended:
+                self.close_connection = True
+        elif how == "complete":
+            self.close_connection = True
 
     def _upload_answered_early(self, server, body: bytes, enc: str) -> None:
         """The archive came whole but the body did not end: keep the files, answer 200 now,
@@ -473,6 +767,7 @@ def share_response(ctx, path: str, headers, body: bytes, remote_addr: str,
     keep_failed_dir. Returns the status and a plist payload (None: an empty body).
     """
     if path == "/Discover":
+        LOG.info("Incoming /Discover from %s", remote_addr)
         return 200, {
             "ReceiverMediaCapabilities": MEDIA_CAPABILITIES_JSON,
             "ReceiverComputerName": ctx.computer_name,
@@ -484,13 +779,18 @@ def share_response(ctx, path: str, headers, body: bytes, remote_addr: str,
         except Exception:
             return 400, None
         _log_ask(req)
+        files_list = list(req.get("Files", []))
+        total_bytes = sum(int(f.get("FileSize", 0) or 0) for f in files_list if isinstance(f, dict))
         offer = IncomingOffer(
             sender_name=str(req.get("SenderComputerName", "Unknown")),
             sender_model=str(req.get("SenderModelName", "Unknown")),
-            files=list(req.get("Files", [])),
+            files=files_list,
             remote_addr=remote_addr,
             items=list(req.get("Items", [])),
             icon=_ask_icon(req),
+            transfer_id=str(req.get("TransferID", "")),
+            total_bytes=total_bytes,
+            sender_id=str(req.get("SenderID", "")),
         )
         accepted = False
         try:
@@ -586,9 +886,17 @@ class ShareServer:
         cert_dir: Optional[Path] = None,
         keep_failed_dir: Optional[Path] = None,
         on_received_from: Optional[Callable[[list[Path], str], None]] = None,
+        on_received_upload: Optional[Callable[[str, list[Path], str], None]] = None,
+        on_upload_progress: Optional[Callable[[str, str, int, int], None]] = None,
+        on_upload_start: Optional[Callable[[str, str, int, Callable[[], None]], None]] = None,
+        on_upload_end: Optional[Callable[[str, str, bool, str], None]] = None,
     ) -> None:
         self.keep_failed_dir = keep_failed_dir
         self.on_received_from = on_received_from
+        self.on_received_upload = on_received_upload
+        self.on_upload_progress = on_upload_progress
+        self.on_upload_start = on_upload_start
+        self.on_upload_end = on_upload_end
         self.bind_ipv6 = bind_ipv6
         self.port = port
         self.ifindex = ifindex
@@ -628,6 +936,10 @@ class ShareServer:
             on_peer_addr=self.on_peer_addr,
             ssl_context=ctx,
             keep_failed_dir=self.keep_failed_dir,
+            on_upload_progress=self.on_upload_progress,
+            on_upload_start=self.on_upload_start,
+            on_upload_end=self.on_upload_end,
+            on_received_upload=self.on_received_upload,
         )
         self._httpd.on_received_from = self.on_received_from
         self._thread = threading.Thread(
@@ -671,6 +983,7 @@ class _ScopedHTTPSConnection(http.client.HTTPSConnection):
         # handshake that does is the peer refusing us.
         t0 = time.monotonic()
         sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        _tune_tcp_socket(sock)
         sock.settimeout(self.timeout)
         try:
             sock.connect((self._raw_ipv6, self.port, 0, self._ifindex))
@@ -814,57 +1127,81 @@ class ShareClient:
                progress: Optional[Callable[[int, int], None]] = None) -> None:
         """Pack files as odc CPIO and send via POST /Upload.
 
-        fmt "framed": the iPhone's own upload (2026-11-27): length-prefixed zlib or stored frames,
-        application/x-dvzip, chunked, with TotalBytes; an iPhone took this one and closed the
-        connection on the gzip upload. "gzip": one gzip stream (older senders' format).
+        fmt "framed": length-prefixed zlib or stored frames (application/x-dvzip, chunked,
+        with TotalBytes), streamed directly from disk in O(1) memory.
+        fmt "gzip": one gzip stream (older senders' format).
         """
-        archive = pack_share_archive(paths)
         if fmt == "gzip":
+            archive = pack_share_archive(paths)
             status, _data = self._post("/Upload", archive, "application/x-cpio",
                                        timeout=max(self.timeout, 120.0))
+            sent_bytes = len(archive)
         elif fmt == "framed":
-            body = frame_zlib(gzip.decompress(archive))
-            total = sum(Path(p).stat().st_size for p in paths if Path(p).is_file())
-            status = self._post_chunked("/Upload", body, {
-                "User-Agent": "AirDrop/1.0",
-                "TotalBytes": str(total),
-                "Content-Type": "application/x-dvzip",
-                "Connection": "keep-alive",
-            }, timeout=max(self.timeout, 120.0), progress=progress)
-            archive = body
+            total = total_paths_size(paths)
+            frames = iter_share_archive_frames(paths)
+            status, sent_bytes = self._post_chunked_stream(
+                "/Upload",
+                frames,
+                {
+                    "User-Agent": "AirDrop/1.0",
+                    "TotalBytes": str(total),
+                    "Content-Type": "application/x-dvzip",
+                    "Connection": "keep-alive",
+                },
+                timeout=max(self.timeout, 300.0),
+                total_hint=total,
+                progress=progress,
+            )
         else:
             raise ValueError(f"unknown upload format {fmt!r}")
-        LOG.info("/Upload (%s, %d bytes): HTTP %d", fmt, len(archive), status)
+        LOG.info("/Upload (%s, %d bytes): HTTP %d", fmt, sent_bytes, status)
         if status != 200:
             raise RuntimeError(f"/Upload failed with HTTP {status}")
 
-    def _post_chunked(self, path: str, body: bytes, headers: dict, timeout: float,
-                      progress: Optional[Callable[[int, int], None]] = None) -> int:
-        """POST `body` with Transfer-Encoding: chunked (64 KiB chunks), as the iPhone does.
-
-        progress(sent, total) is called after each chunk is handed to the socket."""
+    def _post_chunked_stream(
+        self,
+        path: str,
+        chunks: Iterable[bytes],
+        headers: dict,
+        timeout: float,
+        total_hint: int = 0,
+        progress: Optional[Callable[[int, int], None]] = None,
+    ) -> tuple[int, int]:
+        """Stream an iterable of chunks with Transfer-Encoding: chunked (64 KiB slices)."""
         conn = self._get_conn()
         conn.timeout = timeout
         if conn.sock is not None:
             conn.sock.settimeout(timeout)
+        sent = 0
         try:
-            def _chunks():
-                for i in range(0, len(body), 0x10000):
-                    yield body[i:i + 0x10000]
-                    if progress is not None:
-                        progress(min(i + 0x10000, len(body)), len(body))
-            chunks = _chunks()
-            conn.request("POST", path, body=chunks, headers=headers, encode_chunked=True)
+            def _iter():
+                nonlocal sent
+                for frame in chunks:
+                    for off in range(0, len(frame), 0x10000):
+                        part = frame[off : off + 0x10000]
+                        yield part
+                        sent += len(part)
+                        if progress is not None:
+                            progress(sent, max(total_hint, sent))
+            conn.request("POST", path, body=_iter(), headers=headers, encode_chunked=True)
             resp = conn.getresponse()
             data = resp.read()
             LOG.debug("%s: HTTP %d, %d bytes, headers %s", path, resp.status, len(data),
                       dict(resp.getheaders()))
             if resp.will_close:
                 self.close()
-            return resp.status
+            return resp.status, sent
         except (http.client.HTTPException, OSError):
             self.close()
             raise
+
+    def _post_chunked(self, path: str, body: bytes, headers: dict, timeout: float,
+                      progress: Optional[Callable[[int, int], None]] = None) -> int:
+        """POST `body` with Transfer-Encoding: chunked (64 KiB chunks)."""
+        status, _sent = self._post_chunked_stream(
+            path, [body], headers, timeout, total_hint=len(body), progress=progress
+        )
+        return status
 
     def send_files(self, paths: Sequence[Path], fmt: str = "framed",
                    on_asking: Optional[Callable[[dict], None]] = None,

@@ -21,6 +21,11 @@ MDNS_IPV6_GROUP = "ff02::fb"
 MDNS_PORT = 5353
 SHARE_SERVICE = "_airdrop._tcp.local."
 ASQUIC_SERVICE = "_asquic._udp.local."
+AIRPLAY_SERVICE = "_airplay._tcp.local."
+RAOP_SERVICE = "_raop._tcp.local."
+COMPANION_SERVICE = "_companion-link._tcp.local."
+HANDOFF_SERVICE = "_aurora-handoff._tcp.local."
+DISPLAY_SERVICE = "_aurora-display._tcp.local."
 
 # DNS record types & classes
 TYPE_A = 1
@@ -49,6 +54,72 @@ class SharePeer:
     flags: int = 0
     ifname: str = "awdl0"
     last_seen: float = field(default_factory=time.monotonic)
+
+
+@dataclass
+class ServiceRecord:
+    """A generic DNS-SD service discovered over link-local mDNS."""
+
+    service_type: str
+    instance: str
+    full_name: str
+    host_name: str
+    port: int
+    ipv6: str = ""
+    ipv4: str = ""
+    txt: dict[str, str] = field(default_factory=dict)
+    ifname: str = "awdl0"
+    last_seen: float = field(default_factory=time.monotonic)
+
+
+def encode_txt_record(entries: dict[str, str]) -> bytes:
+    """Encode RFC 6763 key=value TXT strings (single 0x00 byte if empty)."""
+    if not entries:
+        return b"\x00"
+    out = bytearray()
+    for k, v in entries.items():
+        raw = f"{k}={v}".encode("utf-8") if v != "" else k.encode("utf-8")
+        if len(raw) > 255:
+            raw = raw[:255]
+        out.append(len(raw))
+        out.extend(raw)
+    return bytes(out)
+
+
+def build_generic_service_announcement(
+    service_type: str,
+    instance_name: str,
+    host_label: str,
+    ipv6: str,
+    port: int,
+    txt: Optional[dict[str, str]] = None,
+    ttl: int = 120,
+    ipv4: Optional[str] = None,
+) -> bytes:
+    """Build an mDNS response advertising any DNS-SD service (PTR+SRV+TXT+AAAA[+A]+NSEC)."""
+    svc = service_type if service_type.endswith(".") else service_type + "."
+    full_instance = f"{instance_name}.{svc}"
+    host_fqdn = f"{host_label}.local."
+    txt_rdata = encode_txt_record(txt or {})
+    srv_rdata = struct.pack("!HHH", 0, 0, port) + encode_dns_name(host_fqdn)
+    aaaa_rdata = socket.inet_pton(socket.AF_INET6, ipv6)
+    answers_list = [
+        _pack_rr(svc, TYPE_PTR, CLASS_IN, ttl, encode_dns_name(full_instance)),
+        _pack_rr(full_instance, TYPE_SRV, CLASS_IN_FLUSH, ttl, srv_rdata),
+        _pack_rr(full_instance, TYPE_TXT, CLASS_IN_FLUSH, ttl, txt_rdata),
+        _pack_rr(host_fqdn, TYPE_AAAA, CLASS_IN_FLUSH, ttl, aaaa_rdata),
+    ]
+    host_types: tuple[int, ...] = (TYPE_AAAA,)
+    if ipv4:
+        answers_list.append(_pack_rr(host_fqdn, TYPE_A, CLASS_IN_FLUSH, ttl, socket.inet_aton(ipv4)))
+        host_types = (TYPE_A, TYPE_AAAA)
+    additional_list = [
+        _pack_rr(host_fqdn, TYPE_NSEC, CLASS_IN_FLUSH, ttl, _nsec_rdata(host_fqdn, host_types)),
+        _pack_rr(full_instance, TYPE_NSEC, CLASS_IN_FLUSH, ttl,
+                 _nsec_rdata(full_instance, (TYPE_TXT, TYPE_SRV))),
+    ]
+    header = struct.pack("!HHHHHH", 0, 0x8400, 0, len(answers_list), 0, len(additional_list))
+    return header + b"".join(answers_list) + b"".join(additional_list)
 
 
 def encode_dns_name(name: str) -> bytes:
@@ -217,6 +288,7 @@ class ParsedMdnsPacket:
     aaaas: dict[str, tuple[str, int]]
     unicast_questions: list[tuple[str, int]] = field(default_factory=list)
     nsecs: dict[str, set[int]] = field(default_factory=dict)
+    as_records: dict[str, tuple[str, int]] = field(default_factory=dict)
 
 
 def parse_mdns_packet(packet: bytes) -> Optional[ParsedMdnsPacket]:
@@ -232,6 +304,7 @@ def parse_mdns_packet(packet: bytes) -> Optional[ParsedMdnsPacket]:
     srvs: dict[str, tuple[str, int, int]] = {}
     txts: dict[str, tuple[dict[str, str], int]] = {}
     aaaas: dict[str, tuple[str, int]] = {}
+    as_records: dict[str, tuple[str, int]] = {}
     nsecs: dict[str, set[int]] = {}
 
     try:
@@ -269,6 +342,8 @@ def parse_mdns_packet(packet: bytes) -> Optional[ParsedMdnsPacket]:
                 txts[lname] = (parse_txt_record(rdata), ttl)
             elif rtype == TYPE_AAAA and rdlen == 16:
                 aaaas[lname] = (socket.inet_ntop(socket.AF_INET6, rdata), ttl)
+            elif rtype == TYPE_A and rdlen == 4:
+                as_records[lname] = (socket.inet_ntop(socket.AF_INET, rdata), ttl)
             elif rtype == TYPE_NSEC:
                 _next, bm = decode_dns_name(packet, rdata_start)
                 present: set[int] = set()
@@ -292,7 +367,74 @@ def parse_mdns_packet(packet: bytes) -> Optional[ParsedMdnsPacket]:
         aaaas=aaaas,
         unicast_questions=unicast_questions,
         nsecs=nsecs,
+        as_records=as_records,
     )
+
+
+def extract_service_records(
+    parsed: ParsedMdnsPacket,
+    service_type: str,
+    ifname: str = "awdl0",
+    known_hosts: Optional[dict[str, str]] = None,
+    known_ipv4: Optional[dict[str, str]] = None,
+    known_srvs: Optional[dict[str, tuple[str, int]]] = None,
+    known_txts: Optional[dict[str, dict[str, str]]] = None,
+) -> list[ServiceRecord]:
+    """Assemble generic ServiceRecord objects for `service_type` from a packet + cache."""
+    svc = service_type.lower()
+    if not svc.endswith("."):
+        svc += "."
+    host_v6 = dict(known_hosts or {})
+    for host, (ip, ttl) in parsed.aaaas.items():
+        if ttl > 0:
+            host_v6[host] = ip
+    host_v4 = dict(known_ipv4 or {})
+    for host, (ip, ttl) in parsed.as_records.items():
+        if ttl > 0:
+            host_v4[host] = ip
+    srv_map: dict[str, tuple[str, int]] = dict(known_srvs or {})
+    for svc_name, (host_name, port, ttl) in parsed.srvs.items():
+        if ttl > 0 and port > 0:
+            srv_map[svc_name] = (host_name, port)
+        elif ttl == 0:
+            srv_map.pop(svc_name, None)
+    txt_cache: dict[str, dict[str, str]] = dict(known_txts or {})
+    for svc_name, (txt_map, ttl) in parsed.txts.items():
+        if ttl > 0:
+            txt_cache[svc_name] = txt_map
+
+    instances: set[str] = set()
+    for target, ttl in parsed.ptrs.get(svc, []):
+        if ttl > 0:
+            instances.add(target)
+    suffix = "." + svc
+    for svc_name in srv_map:
+        if svc_name.endswith(suffix):
+            instances.add(svc_name)
+
+    records: list[ServiceRecord] = []
+    for full_name in instances:
+        srv = srv_map.get(full_name)
+        if not srv:
+            continue
+        host_name, port = srv
+        ipv6 = host_v6.get(host_name, "")
+        ipv4 = host_v4.get(host_name, "")
+        if not ipv6 and not ipv4:
+            continue
+        inst = full_name.removesuffix(suffix)
+        records.append(ServiceRecord(
+            service_type=svc,
+            instance=inst,
+            full_name=full_name,
+            host_name=host_name,
+            port=port,
+            ipv6=ipv6,
+            ipv4=ipv4,
+            txt=dict(txt_cache.get(full_name, {})),
+            ifname=ifname,
+        ))
+    return records
 
 
 def extract_share_peers(
@@ -373,9 +515,13 @@ class LinkLocalMdns:
         on_source: Optional[Callable[[str], None]] = None,
         quic_instance: Optional[str] = None,
         quic_port: int = 0,
+        browse_services: tuple[str, ...] = (),
+        on_service: Optional[Callable[[ServiceRecord], None]] = None,
     ) -> None:
         self.quic_instance = quic_instance
         self.quic_port = quic_port
+        self.browse_services = tuple(s.lower() if s.endswith(".") else f"{s.lower()}." for s in browse_services)
+        self.on_service = on_service
         self.ifname = ifname
         self.ifindex = socket.if_nametoindex(ifname)
         self.instance_id = instance_id
@@ -392,9 +538,12 @@ class LinkLocalMdns:
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._hosts: dict[str, str] = {}
+        self._hosts_v4: dict[str, str] = {}
         self._srvs: dict[str, tuple[str, int]] = {}
         self._txts: dict[str, dict[str, str]] = {}
         self._peers: dict[str, SharePeer] = {}
+        self._services: dict[str, ServiceRecord] = {}
+        self._extra_announcements: list[tuple[str, str, bytes]] = []  # (svc_type, full_inst, packet)
         self._last_announce = 0.0
         self._pktinfo_enabled = False
 
@@ -443,17 +592,58 @@ class LinkLocalMdns:
             quic_port=self.quic_port,
         )
 
+    def register_service(
+        self,
+        service_type: str,
+        instance_name: str,
+        port: int,
+        txt: Optional[dict[str, str]] = None,
+        ipv4: Optional[str] = None,
+    ) -> None:
+        """Register an additional DNS-SD service to advertise on this link."""
+        svc = service_type.lower() if service_type.endswith(".") else f"{service_type.lower()}."
+        full_inst = f"{instance_name}.{svc}".lower()
+        pkt = build_generic_service_announcement(
+            service_type=svc, instance_name=instance_name,
+            host_label=self.host_label or socket.gethostname(),
+            ipv6=self.ipv6 or "::1", port=port, txt=txt, ipv4=ipv4,
+        )
+        with self._lock:
+            self._extra_announcements = [e for e in self._extra_announcements if e[1] != full_inst]
+            self._extra_announcements.append((svc, full_inst, pkt))
+        if self._sock is not None:
+            self._send_multicast(pkt)
+
+    def services(self, service_type: Optional[str] = None) -> list[ServiceRecord]:
+        """Return currently discovered generic DNS-SD service records."""
+        with self._lock:
+            vals = list(self._services.values())
+        if service_type is None:
+            return vals
+        want = service_type.lower() if service_type.endswith(".") else f"{service_type.lower()}."
+        return [r for r in vals if r.service_type == want]
+
     def announce(self, ttl: int = 120, unicast_to: Optional[tuple] = None) -> None:
         """Broadcast (or unicast-reply) our _airdrop._tcp.local. service announcement."""
-        if not self._sock or not self._can_advertise():
+        if not self._sock:
             return
-        pkt = self._build_announcement(ttl=ttl)
-        if unicast_to is not None:
-            try:
-                self._sock.sendto(pkt, (unicast_to[0], unicast_to[1], 0, self.ifindex))
-            except OSError as exc:
-                LOG.debug("mDNS unicast reply failed on %s: %s", self.ifname, exc)
-        self._send_multicast(pkt)
+        if self._can_advertise():
+            pkt = self._build_announcement(ttl=ttl)
+            if unicast_to is not None:
+                try:
+                    self._sock.sendto(pkt, (unicast_to[0], unicast_to[1], 0, self.ifindex))
+                except OSError as exc:
+                    LOG.debug("mDNS unicast reply failed on %s: %s", self.ifname, exc)
+            self._send_multicast(pkt)
+        with self._lock:
+            extras = [pkt for _, _, pkt in self._extra_announcements]
+        for epkt in extras:
+            if unicast_to is not None:
+                try:
+                    self._sock.sendto(epkt, (unicast_to[0], unicast_to[1], 0, self.ifindex))
+                except OSError:
+                    pass
+            self._send_multicast(epkt)
         self._last_announce = time.monotonic()
 
     def announce_burst(self, count: int = 3, interval: float = 0.25) -> None:
@@ -563,12 +753,19 @@ class LinkLocalMdns:
             parsed = parse_mdns_packet(data)
             if not parsed:
                 continue
-            if self._can_advertise():
-                full_inst = f"{self.instance_id}.{SHARE_SERVICE}".lower()
-                host_fqdn = f"{self.host_label}.local.".lower()
-                wanted_names: tuple[str, ...] = (SHARE_SERVICE, full_inst, host_fqdn)
-                if self.quic_instance and self.quic_port:
-                    wanted_names += (ASQUIC_SERVICE, f"{self.quic_instance}.{ASQUIC_SERVICE}".lower())
+            with self._lock:
+                extra_snap = list(self._extra_announcements)
+            if self._can_advertise() or extra_snap:
+                wanted_names_list: list[str] = []
+                if self._can_advertise():
+                    full_inst = f"{self.instance_id}.{SHARE_SERVICE}".lower()
+                    host_fqdn = f"{self.host_label}.local.".lower()
+                    wanted_names_list.extend((SHARE_SERVICE, full_inst, host_fqdn))
+                    if self.quic_instance and self.quic_port:
+                        wanted_names_list.extend((ASQUIC_SERVICE, f"{self.quic_instance}.{ASQUIC_SERVICE}".lower()))
+                for svc_t, full_i, _ in extra_snap:
+                    wanted_names_list.extend((svc_t, full_i))
+                wanted_names = tuple(wanted_names_list)
                 # A and NSEC too: the answer carries the NSEC that says there is no A record
                 wanted_types = (TYPE_PTR, TYPE_SRV, TYPE_TXT, TYPE_AAAA, TYPE_A, TYPE_NSEC, TYPE_ANY)
                 wants_reply = any(
@@ -582,29 +779,37 @@ class LinkLocalMdns:
                     )
                     self.announce(unicast_to=src_addr if wants_qu else None)
             followup_queries: list[bytes] = []
+            found_services: list[ServiceRecord] = []
             with self._lock:
                 for host, (ip, ttl) in parsed.aaaas.items():
                     if ttl > 0:
                         self._hosts[host] = ip
                     elif ttl == 0:
                         self._hosts.pop(host, None)
+                for host, (ip, ttl) in parsed.as_records.items():
+                    if ttl > 0:
+                        self._hosts_v4[host] = ip
+                    elif ttl == 0:
+                        self._hosts_v4.pop(host, None)
                 for svc_name, (host_name, port, ttl) in parsed.srvs.items():
                     if ttl > 0 and port > 0:
                         self._srvs[svc_name] = (host_name, port)
-                        if host_name not in self._hosts:
+                        if host_name not in self._hosts and host_name not in self._hosts_v4:
                             followup_queries.append(build_record_query(host_name, TYPE_AAAA))
                     elif ttl == 0:
                         self._srvs.pop(svc_name, None)
                         inst = svc_name.removesuffix("." + SHARE_SERVICE)
                         self._peers.pop(inst, None)
+                        self._services.pop(svc_name, None)
                 for svc_name, (txt_map, ttl) in parsed.txts.items():
                     if ttl > 0:
                         self._txts[svc_name] = txt_map
-                for target, ttl in (parsed.ptrs.get(SHARE_SERVICE, [])
-                                    + parsed.ptrs.get(ASQUIC_SERVICE, [])):
-                    if ttl > 0 and target not in self._srvs:
-                        followup_queries.append(build_record_query(target, TYPE_SRV))
-                        followup_queries.append(build_record_query(target, TYPE_TXT))
+                ptr_services = (SHARE_SERVICE, ASQUIC_SERVICE) + self.browse_services
+                for svc_t in ptr_services:
+                    for target, ttl in parsed.ptrs.get(svc_t, []):
+                        if ttl > 0 and target not in self._srvs:
+                            followup_queries.append(build_record_query(target, TYPE_SRV))
+                            followup_queries.append(build_record_query(target, TYPE_TXT))
                 found = extract_share_peers(
                     parsed,
                     ifname=self.ifname,
@@ -616,9 +821,25 @@ class LinkLocalMdns:
                     if peer.instance_id == self.instance_id:
                         continue
                     self._peers[peer.instance_id] = peer
+                for svc_t in self.browse_services:
+                    recs = extract_service_records(
+                        parsed,
+                        service_type=svc_t,
+                        ifname=self.ifname,
+                        known_hosts=self._hosts,
+                        known_ipv4=self._hosts_v4,
+                        known_srvs=self._srvs,
+                        known_txts=self._txts,
+                    )
+                    for rec in recs:
+                        self._services[rec.full_name] = rec
+                        found_services.append(rec)
             for q in followup_queries:
                 self._send_multicast(q)
             if self.on_peer:
                 for peer in found:
                     if peer.instance_id != self.instance_id:
                         self.on_peer(peer)
+            if self.on_service:
+                for rec in found_services:
+                    self.on_service(rec)

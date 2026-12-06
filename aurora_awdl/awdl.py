@@ -11,8 +11,91 @@ import socket
 import re
 import struct
 import subprocess
+import threading
 import time
 from typing import Optional
+
+_LEARNED_MACS: dict[str, str] = {}  # normalized link-local IPv6 -> MAC
+_LEARNED_LOCK = threading.Lock()
+
+
+def remember_peer_mac(ipv6: str, mac: str) -> None:
+    """Record a learned (link-local IPv6 -> MAC) mapping (covers non-EUI-64 / RFC 7217 peers)."""
+    addr = ipv6.split("%", 1)[0].strip().lower()
+    if addr.startswith("fe80:") and len(mac.split(":")) == 6:
+        with _LEARNED_LOCK:
+            _LEARNED_MACS[addr] = mac.lower()
+
+
+def lookup_learned_mac(ipv6: str) -> Optional[str]:
+    addr = ipv6.split("%", 1)[0].strip().lower()
+    with _LEARNED_LOCK:
+        return _LEARNED_MACS.get(addr)
+
+
+class NeighborLearner:
+    """Passively learns exact (IPv6 -> MAC) pairs on awdl0 so non-EUI-64 peers get permanent neighbors."""
+
+    def __init__(self, ifname: str, local_mac: str = "") -> None:
+        self.ifname = ifname
+        self.local_mac = local_mac.lower()
+        self._stop = threading.Event()
+        self._sock: Optional[socket.socket] = None
+        self._thread: Optional[threading.Thread] = None
+        self._seen: dict[str, str] = {}
+
+    def start(self) -> bool:
+        try:
+            sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x86DD))
+            sock.bind((self.ifname, 0))
+            sock.settimeout(0.5)
+        except OSError as exc:
+            LOG.debug("NeighborLearner on %s unavailable: %s", self.ifname, exc)
+            return False
+        self._sock = sock
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name=f"awdl-neigh-{self.ifname}", daemon=True)
+        self._thread.start()
+        return True
+
+    def _loop(self) -> None:
+        assert self._sock is not None
+        while not self._stop.is_set():
+            try:
+                pkt = self._sock.recv(128)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if len(pkt) < 54:
+                continue
+            src_mac = ":".join(f"{b:02x}" for b in pkt[6:12])
+            if src_mac == self.local_mac or src_mac == "00:00:00:00:00:00":
+                continue
+            raw_ip = pkt[22:38]
+            if raw_ip[0] != 0xFE or (raw_ip[1] & 0xC0) != 0x80:
+                continue
+            src_ip = socket.inet_ntop(socket.AF_INET6, raw_ip).lower()
+            if self._seen.get(src_ip) == src_mac:
+                continue
+            self._seen[src_ip] = src_mac
+            remember_peer_mac(src_ip, src_mac)
+            # Only install permanent neighbor proactively when EUI-64 inversion would miss it.
+            if ipv6_eui64_to_mac(src_ip) != src_mac:
+                LOG.info("Learned non-EUI-64 AWDL peer neighbor %s -> %s", src_ip, src_mac)
+                ensure_peer_neighbor(self.ifname, src_ip, mac=src_mac, register=False)
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
 
 from .names import dns_label
 
@@ -137,20 +220,42 @@ def get_interface_info(ifname: str = "awdl0") -> Optional[InterfaceInfo]:
     )
 
 
+def _bring_link_up_retry(ifname: str, retries: int = 15, delay: float = 1.0) -> bool:
+    """Run `ip link set dev <ifname> up`, retrying cleanly if a Wi-Fi scan holds the radio (-EBUSY)."""
+    for attempt in range(max(1, retries)):
+        try:
+            res = subprocess.run(
+                ["ip", "link", "set", "dev", ifname, "up"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            LOG.warning("Failed to bring %s up via ip(8): %s", ifname, exc)
+            return False
+        if res is None or res.returncode == 0:
+            return True
+        err = res.stderr.strip()
+        if "busy" in err.lower() and attempt + 1 < retries:
+            LOG.info("%s busy (Wi-Fi scan in progress); retrying in %.1f s (%d/%d)",
+                     ifname, delay, attempt + 1, retries)
+            time.sleep(delay)
+            continue
+        LOG.warning("ip link set %s up failed: %s", ifname, err)
+        return False
+    return False
+
+
 def ensure_interface_up(ifname: str = "awdl0") -> Optional[InterfaceInfo]:
     """Bring the AWDL interface up and ensure its EUI-64 IPv6 link-local address exists."""
     info = get_interface_info(ifname)
     if info is None:
         LOG.warning("Interface %s not present", ifname)
         return None
+    if not _bring_link_up_retry(ifname):
+        return None
     try:
-        subprocess.run(
-            ["ip", "link", "set", "dev", ifname, "up"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
         subprocess.run(
             [
                 "ip",
@@ -224,11 +329,7 @@ def quiet_start(ifname: str = "awdl0", seconds: float = 20.0,
     clear_awdl_service_tlvs(debugfs_root=debugfs_root)
     set_awdl_arpa("aurora", debugfs_root=debugfs_root)
     _set_ipv6_disabled(ifname, True)
-    try:
-        subprocess.run(["ip", "link", "set", "dev", ifname, "up"],
-                       capture_output=True, text=True, timeout=5, check=False)
-    except (OSError, subprocess.SubprocessError) as exc:
-        LOG.warning("Failed to bring %s up: %s", ifname, exc)
+    if not _bring_link_up_retry(ifname):
         _set_ipv6_disabled(ifname, False)
         return False
     LOG.info("Quiet AWDL start: nothing published for %.0f s", seconds)
@@ -671,9 +772,10 @@ def ensure_peer_neighbor(
     permanent, so it does not age back into solicitations; it maps the EUI-64 address
     Apple peers use on AWDL to its MAC.
     """
-    resolved_mac = mac.lower() if mac else ipv6_eui64_to_mac(ipv6)
+    resolved_mac = mac.lower() if mac else (lookup_learned_mac(ipv6) or ipv6_eui64_to_mac(ipv6))
     if not resolved_mac:
         return None
+    remember_peer_mac(ipv6, resolved_mac)
     if register:
         add_awdl_peer(resolved_mac, debugfs_root=debugfs_root)
     addr = ipv6.split("%", 1)[0].strip()
