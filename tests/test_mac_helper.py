@@ -178,17 +178,18 @@ class BoardTests(unittest.TestCase):
 class InstallTests(unittest.TestCase):
     SCRIPT = ROOT / "mac" / "install.sh"
 
-    def run_it(self, tmp, *args, uname="Darwin"):
-        """With stand-ins for what only a Mac has."""
+    def run_it(self, tmp, *args, uname="Darwin", curl=None):
+        """With stand-ins for what only a Mac has. curl: as if the script came through a pipe."""
         home, tools = Path(tmp) / "home", Path(tmp) / "bin"
         for d in (home, tools):
             d.mkdir(exist_ok=True)
-        for name, text in {"uname": f"echo {uname}", "xcode-select": "exit 0",
+        for name, text in {"curl": curl or "exit 1", "sleep": "exit 0", "uname": f"echo {uname}", "xcode-select": "exit 0",
                            "launchctl": f'if [ "$1" = print ]; then [ ! -e {tmp}/asked ] && touch {tmp}/asked; exit; fi\n'
                                         f'echo "$@" >> {tmp}/launchctl'}.items():
             (tools / name).write_text(f"#!/bin/sh\n{text}\n")
             (tools / name).chmod(0o755)
-        return subprocess.run(["bash", str(self.SCRIPT), *args], capture_output=True, text=True, timeout=30,
+        return subprocess.run(["bash", *(["-s", "--"] if curl else [str(self.SCRIPT)]), *args], capture_output=True,
+                              text=True, timeout=30, input=self.SCRIPT.read_text() if curl else "", cwd=tmp,
                               env={"HOME": str(home), "PATH": f"{tools}:/usr/bin:/bin"}), home
 
     def test_install_and_remove(self):
@@ -208,6 +209,27 @@ class InstallTests(unittest.TestCase):
             res, home = self.run_it(tmp, "--uninstall")
             self.assertEqual(res.returncode, 0)
             self.assertEqual([p for p in home.rglob("*") if p.is_file()], [])
+
+    def test_a_bad_connection(self):
+        """Every file comes at the second attempt."""
+        get = (f'for a; do case "$a" in https:*) url=$a;; esac; out=$a; done; n=$(basename "$out")\n'
+               f'echo "$url" >> {{tmp}}/urls; [ $(grep -c "/$n$" {{tmp}}/urls) = 2 ] || exit 35\n'
+               f'cp "{ROOT}/${{{{url#*/main/}}}}" "$out"')
+        with tempfile.TemporaryDirectory() as tmp:
+            res, home = self.run_it(tmp, "--no-pair", curl=get.format(tmp=tmp))
+            self.assertEqual((res.returncode, res.stderr), (0, ""))
+            lib = home / ".local/share/aurora-clip"
+            for f in ("aurora_awdl/cliplink.py", "mac/aurora-clip.py"):
+                self.assertEqual((lib / f).read_bytes(), (ROOT / f).read_bytes())
+
+    def test_no_connection(self):
+        """What is installed already goes on running."""
+        with tempfile.TemporaryDirectory() as tmp:
+            res, home = self.run_it(tmp, "--no-pair", curl="exit 35")
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("Nothing was changed", res.stderr)
+            self.assertEqual(list(home.iterdir()), [])
+            self.assertFalse((Path(tmp) / "launchctl").exists())
 
     def test_not_a_mac(self):
         with tempfile.TemporaryDirectory() as tmp:
