@@ -17,6 +17,7 @@ Needs aioquic (system package or vendored under aurora_awdl/vendor).
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import CancelledError as FutureCancelled, ThreadPoolExecutor
 import errno
 import json
 import logging
@@ -26,9 +27,10 @@ import secrets
 import sys
 import threading
 import time
-from typing import Callable, Iterable, Optional
+from typing import Callable, Iterable, Iterator, Optional
 
-from .archive import DEFAULT_MAX_EXTRACT_BYTES, StreamingArchiveExtractor
+from .sockopts import grow_buffer
+from .upload import IncomingUpload, UploadCancelled, UploadGrants
 
 LOG = logging.getLogger(__name__)
 
@@ -36,9 +38,17 @@ ASQUIC_SERVICE = "_asquic._udp.local."
 
 # QUIC transport parameters tuned for peer-to-peer AWDL transfers.
 QUIC_IDLE_TIMEOUT = 300.0
-QUIC_MAX_DATA = 16 * 1024 * 1024
-QUIC_MAX_STREAM_DATA = 2 * 1024 * 1024
+QUIC_MAX_DATA = 32 * 1024 * 1024
+QUIC_MAX_STREAM_DATA = 16 * 1024 * 1024
 QUIC_MAX_DATAGRAM_FRAME = 65536
+# UDP payload: what fits awdl0's 1484-byte MTU after the IPv6 and UDP headers. Every packet costs
+# the same Python time whatever its size.
+QUIC_DATAGRAM_SIZE = 1484 - 40 - 8
+QUIC_BATCH = 64
+# A send holds this much ready for the connection, not the whole file
+QUIC_SEND_AHEAD = 4 * 1024 * 1024
+# No acknowledgement for this long: the peer is gone
+QUIC_STALL_TIMEOUT = 60.0
 QUIC_CONGESTION_CONTROL = "cubic"
 _META_BODY_LIMIT = 32 * 1024 * 1024
 
@@ -64,7 +74,7 @@ _probe_vendor_paths()
 
 try:  # optional dependency
     from aioquic.asyncio import connect as _quic_connect
-    from aioquic.asyncio import serve as _quic_serve
+    from aioquic.asyncio.server import QuicServer
     from aioquic.asyncio.protocol import QuicConnectionProtocol
     from aioquic.h3.connection import H3_ALPN, H3Connection
     from aioquic.h3.events import DataReceived, H3Event, HeadersReceived
@@ -74,11 +84,12 @@ try:  # optional dependency
         HandshakeCompleted,
         ProtocolNegotiated,
         QuicEvent,
+        StreamReset,
     )
     HAVE_AIOQUIC = True
 except ImportError:  # pragma: no cover - depends on the system
     HAVE_AIOQUIC = False
-    QuicConnectionProtocol = object  # type: ignore[assignment,misc]
+    QuicConnectionProtocol = QuicServer = object  # type: ignore[assignment,misc]
 
 
 def quic_available() -> bool:
@@ -95,6 +106,7 @@ def _make_config(is_client: bool, cert_path: Optional[Path] = None,
         max_data=QUIC_MAX_DATA,
         max_stream_data=QUIC_MAX_STREAM_DATA,
         max_datagram_frame_size=QUIC_MAX_DATAGRAM_FRAME,
+        max_datagram_size=QUIC_DATAGRAM_SIZE,
         verify_mode=0 if is_client else None,
     )
     if is_client:
@@ -118,28 +130,75 @@ def _safe(name: str) -> str:
 class _Request:
     def __init__(self) -> None:
         self.headers: list[tuple[bytes, bytes]] = []
-        self.hdrs: Optional[_Headers] = None
         self.body = bytearray()
         self.started = time.monotonic()
-        self.extractor: Optional[StreamingArchiveExtractor] = None
-        self.sample = bytearray()
-        self.total_hdr = 0
-        self.answered = False
-        self.cancelled = False
-        self.last_prog = 0.0
-        self.upload_started = False
-        self.upload_id = ""
+        self.is_upload = False
+        self.upload: Optional[IncomingUpload] = None
+        self.gone = False  # the sender reset the stream or the connection closed
+
+    @property
+    def hdrs(self) -> _Headers:
+        return _Headers((k.decode("latin-1").lower(), v.decode("latin-1")) for k, v in self.headers)
 
 
-class _ShareH3Server(QuicConnectionProtocol):  # type: ignore[misc,valid-type]
+def _big_buffers(transport) -> None:
+    """The socket has to hold what arrives while this process is busy with the last batch; the
+    default (208 KiB) overflows within a few milliseconds, and each overflow looks like loss."""
+    sock = transport.get_extra_info("socket")
+    grow_buffer(sock, receive=True)
+    grow_buffer(sock, receive=False)
+
+
+def _more_datagrams(transport, limit: int = QUIC_BATCH) -> Iterator[tuple[bytes, tuple]]:
+    """What else is waiting in a datagram transport's socket. asyncio itself reads one datagram per
+    turn of its loop."""
+    sock = getattr(transport, "_sock", None)  # not public; without it there is just no batching
+    if sock is None or transport.is_closing():
+        return
+    for _ in range(limit):
+        try:
+            yield sock.recvfrom(65536)
+        except OSError:  # nothing more, or an error the transport will see itself
+            return
+
+
+class _BatchedProtocol(QuicConnectionProtocol):  # type: ignore[misc,valid-type]
+    """aioquic's connection protocol, answering a burst of datagrams once instead of each one.
+
+    Building a flight after every packet (an ACK each time, or a look at everything unsent) was
+    most of the work of a transfer."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._flush_pending = False
+
+    def receive(self, data: bytes, addr) -> None:
+        self._quic.receive_datagram(data, addr, now=self._loop.time())
+        self._process_events()
+        if not self._flush_pending:
+            self._flush_pending = True
+            self._loop.call_soon(self._flush)
+
+    def datagram_received(self, data: bytes, addr) -> None:
+        self.receive(data, addr)
+
+    def _flush(self) -> None:
+        self._flush_pending = False
+        self.transmit()
+
+
+class _ShareH3Server(_BatchedProtocol):  # type: ignore[misc,valid-type]
     ctx = None  # set on a subclass: the receiver context (see share_response)
     log_dir: Optional[Path] = None
+    ask_pool: Optional[ThreadPoolExecutor] = None
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._http: Optional["H3Connection"] = None
         self._requests: dict[int, _Request] = {}
+        self._asking: dict[int, _Request] = {}  # stream -> a request share_response is answering
         self._done_streams: set[int] = set()
+        self._tasks: set[asyncio.Task] = set()
         self._peer = "?"
 
     def quic_event_received(self, event: "QuicEvent") -> None:
@@ -154,6 +213,12 @@ class _ShareH3Server(QuicConnectionProtocol):  # type: ignore[misc,valid-type]
             LOG.info("QUIC from %s: closed, error %s frame %s %r", self._peer_addr(), event.error_code,
                      event.frame_type, event.reason_phrase)
             self.keep_partial("the connection closed")
+        elif isinstance(event, StreamReset):
+            req = self._requests.get(event.stream_id) or self._asking.get(event.stream_id)
+            if req is not None:
+                req.gone = True
+                if req.upload is not None:
+                    self._drop_upload(event.stream_id, req, ConnectionError("the sender stopped it"))
         if self._http is not None:
             for h3_event in self._http.handle_event(event):
                 self._h3_event(h3_event)
@@ -168,224 +233,157 @@ class _ShareH3Server(QuicConnectionProtocol):  # type: ignore[misc,valid-type]
         except Exception:
             return self._peer
 
-    def _begin_streaming_upload(self, stream_id: int, req: _Request, hdrs: _Headers) -> None:
-        if self.ctx is None or req.extractor is not None:
-            return
+    def _begin_upload(self, stream_id: int, req: _Request, hdrs: _Headers) -> None:
+        """Headers of a POST /Upload: its body goes to disk as it comes, if the sender may upload."""
         peer = self._peer_addr()
-        req.upload_id = f"h3-{secrets.token_hex(6)}"
-        enc = hdrs.get("content-encoding", "") or ""
-        try:
-            req.total_hdr = int(hdrs.get("totalbytes") or 0)
-        except ValueError:
-            req.total_hdr = 0
+        grant = self.ctx.uploads.take(peer)
+        if grant is None:
+            LOG.warning("HTTP/3 upload from %s refused: it has no accepted request", peer)
+            self._close_request(stream_id)
+            self._send_reply(stream_id, "/Upload", 401, None)
+            return
+        loop = asyncio.get_running_loop()
 
-        on_start = getattr(self.ctx, "on_upload_start", None)
-        if on_start is not None:
-            loop = asyncio.get_running_loop()
-
-            def _reset_on_loop() -> None:
-                try:
-                    self._quic.reset_stream(stream_id, 0x010c)  # H3_REQUEST_CANCELLED
-                    self.transmit()
-                except Exception:
-                    pass
-
-            def _cancel() -> None:
-                req.cancelled = True
-                try:
-                    loop.call_soon_threadsafe(_reset_on_loop)
-                except Exception:
-                    pass
-
-            try:
-                on_start(req.upload_id, peer, req.total_hdr, _cancel)
-                req.upload_started = True
-            except Exception as exc:
-                LOG.debug("HTTP/3 on_upload_start error: %s", exc)
-
-        on_prog = getattr(self.ctx, "on_upload_progress", None)
-
-        def _prog(wire_bytes: int) -> None:
-            if on_prog is None:
+        def _reset_on_loop() -> None:
+            if stream_id not in self._requests:
                 return
-            now = time.monotonic()
-            if now - req.last_prog >= 0.2:
-                req.last_prog = now
-                try:
-                    on_prog(req.upload_id, peer, wire_bytes, req.total_hdr)
-                except Exception:
-                    pass
+            self._drop_upload(stream_id, req, UploadCancelled())
+            try:
+                self._quic.stop_stream(stream_id, 0x010c)  # H3_REQUEST_CANCELLED
+                self._quic.reset_stream(stream_id, 0x010c)
+                self.transmit()
+            except Exception as exc:
+                LOG.debug("HTTP/3 stream reset: %s", exc)
 
-        req.extractor = StreamingArchiveExtractor(
-            self.ctx.receive_dir,
-            content_encoding=enc,
-            max_total_bytes=DEFAULT_MAX_EXTRACT_BYTES,
-            on_progress=_prog,
-        )
+        def _cancel() -> None:  # from any thread
+            try:
+                loop.call_soon_threadsafe(_reset_on_loop)
+            except RuntimeError:  # the loop is closed: nothing left to cancel
+                pass
+
+        try:
+            req.upload = IncomingUpload(self.ctx, peer, hdrs, cancel=_cancel, id_prefix="h3-", grant=grant,
+                                        sample_bytes=65536 if self.log_dir is not None else 32)
+        except OSError as exc:
+            LOG.warning("HTTP/3 upload from %s: no place for it: %s", peer, exc)
+            self.ctx.uploads.put_back(peer, grant)
+            self._close_request(stream_id)
+            self._send_reply(stream_id, "/Upload", 507, None)
 
     def _h3_event(self, event: "H3Event") -> None:
-        if isinstance(event, HeadersReceived):
-            if event.stream_id in self._done_streams:
-                return
-            req = self._requests.setdefault(event.stream_id, _Request())
-            req.headers.extend(event.headers)
-            hdrs = _Headers((k.decode("latin-1").lower(), v.decode("latin-1")) for k, v in req.headers)
-            req.hdrs = hdrs
-            if hdrs.get(":method") == "POST" and hdrs.get(":path") == "/Upload" and self.ctx is not None:
-                self._begin_streaming_upload(event.stream_id, req, hdrs)
-            if event.stream_ended:
-                self._finish_stream(event.stream_id)
-        elif isinstance(event, DataReceived):
-            if event.stream_id in self._done_streams:
-                return
-            req = self._requests.setdefault(event.stream_id, _Request())
-            if req.answered:
-                return
-            if req.extractor is not None:
-                if req.cancelled:
-                    self._abort_upload(event.stream_id, req, "cancelled")
-                    return
-                if len(req.sample) < 65536:
-                    req.sample.extend(event.data[: 65536 - len(req.sample)])
-                try:
-                    done = req.extractor.feed(event.data)
-                except Exception as exc:
-                    self._fail_upload(event.stream_id, req, exc, stream_ended=event.stream_ended)
-                    return
-                if done:
-                    self._complete_upload(event.stream_id, req, stream_ended=event.stream_ended)
-                    return
-            else:
-                if len(req.body) + len(event.data) <= _META_BODY_LIMIT:
-                    req.body += event.data
-            if event.stream_ended:
-                self._finish_stream(event.stream_id)
-
-    def _complete_upload(self, stream_id: int, req: _Request, stream_ended: bool) -> None:
-        assert req.extractor is not None
-        peer = self._peer_addr()
-        hdrs = req.hdrs or _Headers()
-        try:
-            extracted = req.extractor.finish()
-        except Exception as exc:
-            self._fail_upload(stream_id, req, exc, stream_ended=stream_ended)
+        if not isinstance(event, (HeadersReceived, DataReceived)):
             return
-        req.answered = True
-        self._done_streams.add(stream_id)
-        self._requests.pop(stream_id, None)
-        took = time.monotonic() - req.started
-        LOG.info("HTTP/3 /Upload from %s: %d bytes (%d extracted), ended=%s after %.1f s",
-                 peer, req.extractor.wire_bytes, req.extractor.extracted_bytes, stream_ended, took)
-        self._keep(stream_id, hdrs, bytes(req.sample), body_len_override=req.extractor.wire_bytes)
-        self._send_reply(stream_id, "/Upload", 200, None)
-        on_prog = getattr(self.ctx, "on_upload_progress", None)
-        if on_prog is not None:
+        stream_id = event.stream_id
+        if stream_id in self._done_streams:
+            return
+        req = self._requests.setdefault(stream_id, _Request())
+        if isinstance(event, HeadersReceived):
+            req.headers.extend(event.headers)
+            hdrs = req.hdrs
+            if (hdrs.get(":method") == "POST" and hdrs.get(":path") == "/Upload"
+                    and self.ctx is not None and req.upload is None):
+                req.is_upload = True  # begins with its first byte: an empty one is none, as over HTTPS
+        elif req.is_upload:
+            if req.upload is None and event.data:
+                self._begin_upload(stream_id, req, req.hdrs)
+                if req.upload is None:
+                    return
             try:
-                on_prog(req.upload_id, peer, req.extractor.wire_bytes, req.total_hdr or req.extractor.wire_bytes)
-            except Exception:
-                pass
-        if getattr(self.ctx, "on_received", None):
-            self.ctx.on_received(extracted)
-        if getattr(self.ctx, "on_received_upload", None):
-            self.ctx.on_received_upload(req.upload_id, extracted, peer)
-        elif getattr(self.ctx, "on_received_from", None):
-            self.ctx.on_received_from(extracted, peer)
-        if req.upload_started and getattr(self.ctx, "on_upload_end", None):
-            self.ctx.on_upload_end(req.upload_id, peer, True, "")
+                if req.upload is not None and req.upload.feed(event.data):
+                    self._complete_upload(stream_id, req, "its end" if event.stream_ended
+                                          else "the complete archive")
+                    return
+            except Exception as exc:
+                self._fail_upload(stream_id, req, exc)
+                return
+        elif len(req.body) + len(event.data) <= _META_BODY_LIMIT:
+            req.body += event.data
+        else:
+            self._close_request(stream_id)
+            self._send_reply(stream_id, req.hdrs.get(":path", "?"), 413, None)
+            return
+        if event.stream_ended:
+            self._finish_stream(stream_id, req)
 
-    def _fail_upload(self, stream_id: int, req: _Request, exc: Exception, stream_ended: bool = True) -> None:
-        peer = self._peer_addr()
-        hdrs = req.hdrs or _Headers()
-        assert req.extractor is not None
-        wire = req.extractor.wire_bytes
-        req.extractor.abort()
-        req.answered = True
+    def _close_request(self, stream_id: int) -> None:
         self._done_streams.add(stream_id)
         self._requests.pop(stream_id, None)
-        LOG.warning("HTTP/3 /Upload rejected from %s after %d bytes: %s", peer, wire, exc)
-        self._keep(stream_id, hdrs, bytes(req.sample), partial=not stream_ended, body_len_override=wire)
-        if self.ctx is not None and getattr(self.ctx, "keep_failed_dir", None) is not None and req.sample:
-            from .http_proto import _keep_failed_upload
-            _keep_failed_upload(self.ctx.keep_failed_dir, hdrs, bytes(req.sample))
-        if req.upload_started and getattr(self.ctx, "on_upload_end", None):
-            self.ctx.on_upload_end(req.upload_id, peer, False, str(exc))
-        self._send_reply(stream_id, "/Upload", 400, None)
 
-    def _abort_upload(self, stream_id: int, req: _Request, why: str) -> None:
-        if req.extractor is not None:
-            req.extractor.abort()
-        req.answered = True
-        self._done_streams.add(stream_id)
-        self._requests.pop(stream_id, None)
-        if req.upload_started and getattr(self.ctx, "on_upload_end", None):
-            self.ctx.on_upload_end(req.upload_id, self._peer_addr(), False, why)
+    def _complete_upload(self, stream_id: int, req: _Request, how: str) -> None:
+        self._close_request(stream_id)
+        self._keep(stream_id, req.hdrs, bytes(req.upload.sample), body_len_override=req.upload.wire_bytes)
+        self._send_reply(stream_id, "/Upload", 200, None)
+        req.upload.deliver(how)
+
+    def _fail_upload(self, stream_id: int, req: _Request, exc: Exception) -> None:
+        self._drop_upload(stream_id, req, exc)
+        self._send_reply(stream_id, "/Upload",
+                         507 if getattr(exc, "errno", None) == errno.ENOSPC else 400, None)
+
+    def _drop_upload(self, stream_id: int, req: _Request, exc: BaseException) -> None:
+        self._close_request(stream_id)
+        self._keep(stream_id, req.hdrs, bytes(req.upload.sample), partial=True,
+                   body_len_override=req.upload.wire_bytes)
+        req.upload.failed(exc)
 
     def keep_partial(self, why: str) -> None:
         """Requests whose stream never ended: kept too (a sender may hold back the end, as over TCP)."""
         for sid, req in list(self._requests.items()):
-            hdrs = req.hdrs or _Headers((k.decode("latin-1").lower(), v.decode("latin-1")) for k, v in req.headers)
-            if req.extractor is not None:
-                body_len = req.extractor.wire_bytes
-                body_bytes = bytes(req.sample)
-                req.extractor.abort()
-                if req.upload_started and getattr(self.ctx, "on_upload_end", None):
-                    self.ctx.on_upload_end(req.upload_id, self._peer_addr(), False, why)
+            hdrs = req.hdrs
+            LOG.info("HTTP/3 %s %s from %s: stream not ended when %s, after %.1f s", hdrs.get(":method", "?"),
+                     hdrs.get(":path", "?"), self._peer_addr(), why, time.monotonic() - req.started)
+            req.gone = True
+            if req.upload is not None:
+                self._drop_upload(sid, req, ConnectionError(why))
             else:
-                body_len = len(req.body)
-                body_bytes = bytes(req.body)
-            LOG.info("HTTP/3 %s %s from %s: %d bytes, stream not ended when %s, after %.1f s",
-                     hdrs.get(":method", "?"), hdrs.get(":path", "?"), self._peer_addr(), body_len,
-                     why, time.monotonic() - req.started)
-            self._keep(sid, hdrs, body_bytes, partial=True, body_len_override=body_len)
+                self._keep(sid, hdrs, bytes(req.body), partial=True)
         self._requests.clear()
+        for req in self._asking.values():
+            req.gone = True
 
-    def _finish_stream(self, stream_id: int) -> None:
-        if stream_id in self._done_streams:
+    def _finish_stream(self, stream_id: int, req: _Request) -> None:
+        """The request is all here."""
+        if req.is_upload and req.upload is None:
+            LOG.info("HTTP/3 upload: 0 bytes (no body) from %s", self._peer_addr())
+            self._close_request(stream_id)
+            self._send_reply(stream_id, "/Upload", 200, None)
             return
-        req = self._requests.get(stream_id)
-        if req is None or req.answered:
-            return
-        if req.extractor is not None:
-            if req.extractor.wire_bytes == 0:
-                req.answered = True
-                self._done_streams.add(stream_id)
-                self._requests.pop(stream_id, None)
-                if req.upload_started and getattr(self.ctx, "on_upload_end", None):
-                    self.ctx.on_upload_end(req.upload_id, self._peer_addr(), True, "")
-                self._send_reply(stream_id, "/Upload", 200, None)
+        if req.upload is not None:
+            try:
+                req.upload.finish()  # raises unless the archive is whole
+            except Exception as exc:
+                self._fail_upload(stream_id, req, exc)
                 return
-            self._complete_upload(stream_id, req, stream_ended=True)
+            self._complete_upload(stream_id, req, "its end")
             return
-        self._done_streams.add(stream_id)
-        self._requests.pop(stream_id, None)
-        hdrs = req.hdrs or _Headers((k.decode("latin-1").lower(), v.decode("latin-1")) for k, v in req.headers)
+        self._close_request(stream_id)
+        hdrs = req.hdrs
         method, path = hdrs.get(":method", "?"), hdrs.get(":path", "?")
         body = bytes(req.body)
-        peer = self._peer_addr()
-        took = time.monotonic() - req.started
-        LOG.info("HTTP/3 %s %s from %s: %d bytes, headers %s", method, path, peer,
+        LOG.info("HTTP/3 %s %s from %s: %d bytes, headers %s", method, path, self._peer_addr(),
                  len(body), {k: v for k, v in hdrs.items() if not k.startswith(":")})
         self._keep(stream_id, hdrs, body)
         if method != "POST" or self.ctx is None:
             self._send_reply(stream_id, path, 404, None)
             return
-        # Run share_response off the event loop so blocking /Ask user prompts never stall QUIC ACKs
-        # or other concurrent peers.
-        loop = asyncio.get_running_loop()
-        loop.create_task(self._dispatch_post(stream_id, path, hdrs, body, peer, took))
+        # Off the event loop: /Ask blocks until the user answers, and meanwhile QUIC's ACKs and the
+        # other peers must go on.
+        self._asking[stream_id] = req
+        task = asyncio.get_running_loop().create_task(self._dispatch_post(stream_id, req, path, hdrs, body))
+        self._tasks.add(task)  # the loop itself keeps only a weak reference
+        task.add_done_callback(self._tasks.discard)
 
-    async def _dispatch_post(self, stream_id: int, path: str, hdrs: _Headers,
-                             body: bytes, peer: str, took: float) -> None:
+    async def _dispatch_post(self, stream_id: int, req: _Request, path: str, hdrs: _Headers,
+                             body: bytes) -> None:
         from .http_proto import share_response
-        loop = asyncio.get_running_loop()
-        status, payload = 500, None
         try:
-            status, payload = await loop.run_in_executor(
-                None, lambda: share_response(self.ctx, path, hdrs, body, peer, how="h3", took=took)
-            )
+            status, payload = await asyncio.get_running_loop().run_in_executor(
+                self.ask_pool, lambda: share_response(self.ctx, path, hdrs, body, self._peer_addr(),
+                                                      gone=lambda: req.gone))
         except Exception as exc:
             LOG.warning("HTTP/3 %s failed: %s", path, exc)
             status, payload = 500, None
+        self._asking.pop(stream_id, None)
         self._send_reply(stream_id, path, status, payload)
 
     def _send_reply(self, stream_id: int, path: str, status: int, payload: Optional[dict]) -> None:
@@ -423,6 +421,19 @@ class _ShareH3Server(QuicConnectionProtocol):  # type: ignore[misc,valid-type]
             LOG.debug("could not keep the HTTP/3 request: %s", exc)
 
 
+class _BatchedServer(QuicServer):  # type: ignore[misc,valid-type]
+    """aioquic's server, reading all the datagrams that are waiting in one go."""
+
+    def connection_made(self, transport) -> None:
+        super().connection_made(transport)
+        _big_buffers(transport)
+
+    def datagram_received(self, data, addr) -> None:
+        super().datagram_received(data, addr)
+        for more, src in _more_datagrams(self._transport):
+            super().datagram_received(more, src)
+
+
 class ShareQuicServer:
     """HTTP/3 AWDL receiver on its own thread and asyncio loop."""
 
@@ -434,6 +445,8 @@ class ShareQuicServer:
         self.port = port
         self.cert_path, self.key_path = cert_path, key_path
         self.ctx, self.log_dir = ctx, log_dir
+        if getattr(ctx, "uploads", None) is None:  # normally the HTTPS server's: see UploadGrants
+            ctx.uploads = UploadGrants()
         self.actual_port = port
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
@@ -444,58 +457,71 @@ class ShareQuicServer:
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name="awdl-h3", daemon=True)
         self._thread.start()
-        self._ready.wait(10)
+        if not self._ready.wait(10) and self._error is None:
+            self._error = TimeoutError("not listening after 10 s")
         if self._error is not None:
+            self.stop()
             raise RuntimeError(f"HTTP/3 server did not start: {self._error}")
 
     def _run(self) -> None:
+        # One thread per request waiting for the user, so that a few held /Asks cannot keep the
+        # next peer's /Discover waiting
+        pool = ThreadPoolExecutor(max_workers=32, thread_name_prefix="awdl-h3-ask")
         loop = asyncio.new_event_loop()
         self._loop = loop
-        asyncio.set_event_loop(loop)
-        proto = type("_Bound", (_ShareH3Server,), {"ctx": self.ctx, "log_dir": self.log_dir})
         try:
-            config = _make_config(is_client=False, cert_path=self.cert_path, key_path=self.key_path)
-            if self.log_dir is not None:  # frames per connection (no payloads): close reasons, stream ends
-                from aioquic.quic.logger import QuicFileLogger
-                qlog = self.log_dir / "qlog"
-                qlog.mkdir(parents=True, exist_ok=True)
-                config.quic_logger = QuicFileLogger(str(qlog))
-            deadline = time.monotonic() + 5.0
-            while True:  # a link-local address is not bindable until duplicate address detection ends
-                try:
-                    self._server = loop.run_until_complete(
-                        _quic_serve(self.bind, self.port, configuration=config, create_protocol=proto))
-                    break
-                except OSError as exc:
-                    if exc.errno != errno.EADDRNOTAVAIL or time.monotonic() > deadline:
-                        raise
-                    LOG.info("HTTP/3: [%s] not usable yet (tentative?), again in 0.5 s", self.bind)
-                    time.sleep(0.5)
-            sock = self._server._transport.get_extra_info("socket")  # type: ignore[attr-defined]
-            self.actual_port = sock.getsockname()[1]
+            asyncio.set_event_loop(loop)
+            loop.run_until_complete(self._listen(pool))
         except BaseException as exc:  # noqa: BLE001 - reported to start()
             LOG.warning("HTTP/3 server on [%s]:%d did not start: %r", self.bind, self.port, exc)
             self._error = exc
+        else:
+            LOG.info("HTTP/3 listening on [%s]:%d (UDP)", self.bind, self.actual_port)
             self._ready.set()
-            return
-        LOG.info("HTTP/3 listening on [%s]:%d (UDP)", self.bind, self.actual_port)
-        self._ready.set()
-        loop.run_forever()
-        for proto_obj in list(getattr(self._server, "_protocols", {}).values()):
-            if hasattr(proto_obj, "keep_partial"):
+            loop.run_forever()
+            for proto_obj in set(self._server._protocols.values()):
                 proto_obj.keep_partial("the receiver stopped")
-        self._server.close()
-        loop.run_until_complete(asyncio.sleep(0.05))  # let the transport close
-        loop.close()
+            self._server.close()
+            loop.run_until_complete(asyncio.sleep(0.05))  # let the transport close
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+            loop.close()
+            self._ready.set()
+
+    async def _listen(self, pool: ThreadPoolExecutor) -> None:
+        proto = type("_Bound", (_ShareH3Server,),
+                     {"ctx": self.ctx, "log_dir": self.log_dir, "ask_pool": pool})
+        config = _make_config(is_client=False, cert_path=self.cert_path, key_path=self.key_path)
+        if self.log_dir is not None:  # frames per connection (no payloads): close reasons, stream ends
+            from aioquic.quic.logger import QuicFileLogger
+            qlog = self.log_dir / "qlog"
+            qlog.mkdir(parents=True, exist_ok=True)
+            config.quic_logger = QuicFileLogger(str(qlog))
+        deadline = time.monotonic() + 5.0
+        while True:  # a link-local address is not bindable until duplicate address detection ends
+            try:
+                transport, self._server = await asyncio.get_running_loop().create_datagram_endpoint(
+                    lambda: _BatchedServer(configuration=config, create_protocol=proto),
+                    local_addr=(self.bind, self.port))
+                break
+            except OSError as exc:
+                if exc.errno != errno.EADDRNOTAVAIL or time.monotonic() > deadline:
+                    raise
+                LOG.info("HTTP/3: [%s] not usable yet (tentative?), again in 0.5 s", self.bind)
+                await asyncio.sleep(0.5)
+        self.actual_port = transport.get_extra_info("socket").getsockname()[1]
 
     def stop(self) -> None:
         if self._loop is not None:
-            self._loop.call_soon_threadsafe(self._loop.stop)
+            try:
+                self._loop.call_soon_threadsafe(self._loop.stop)
+            except RuntimeError:  # it never started, or stopped by itself
+                pass
         if self._thread is not None:
             self._thread.join(timeout=3.0)
 
 
-class _H3Client(QuicConnectionProtocol):  # type: ignore[misc,valid-type]
+class _H3Client(_BatchedProtocol):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._http = H3Connection(self._quic)
@@ -504,6 +530,17 @@ class _H3Client(QuicConnectionProtocol):  # type: ignore[misc,valid-type]
         self._h3_closed = False
         self._close_code: Optional[int] = None
         self._close_reason: str = ""
+        self._room = asyncio.Event()  # something was acknowledged, or the connection closed
+
+    def connection_made(self, transport) -> None:
+        super().connection_made(transport)
+        _big_buffers(transport)
+
+    def datagram_received(self, data, addr) -> None:
+        self.receive(data, addr)
+        for more, src in _more_datagrams(self._transport):
+            self.receive(more, src)
+        self._room.set()
 
     def quic_event_received(self, event: "QuicEvent") -> None:
         if isinstance(event, ProtocolNegotiated):
@@ -521,6 +558,7 @@ class _H3Client(QuicConnectionProtocol):  # type: ignore[misc,valid-type]
             for fut in self._waiters.values():
                 if not fut.done():
                     fut.set_exception(err)
+            self._room.set()
         for h3_event in self._http.handle_event(event):
             sid = getattr(h3_event, "stream_id", None)
             if sid not in self._waiters:
@@ -549,16 +587,14 @@ class _H3Client(QuicConnectionProtocol):  # type: ignore[misc,valid-type]
         d = {k.decode("latin-1"): v.decode("latin-1") for k, v in raw_hdrs}
         return int(d.get(":status", "0")), d, bytes(data)
 
-    async def request_stream(
-        self,
-        path: str,
-        chunks: Iterable[bytes],
-        headers: dict,
-        authority: str,
-        total_hint: int = 0,
-        progress: Optional[Callable[[int, int], None]] = None,
-    ) -> tuple[int, dict, bytes, int]:
-        """Stream an upload over HTTP/3 DATA frames with flow-control pacing."""
+    async def request_stream(self, path: str, chunks: Iterable[bytes], headers: dict, authority: str,
+                             timeout: float) -> tuple[int, dict, bytes, int]:
+        """Stream an upload over HTTP/3 DATA frames, no faster than the connection takes it.
+
+        A long upload is fine as long as it moves: QUIC_STALL_TIMEOUT bounds a stall, timeout the
+        wait for the answer after the last byte."""
+        if self._h3_closed:
+            raise ConnectionError(f"QUIC already closed (0x{self._close_code or 0:x}): {self._close_reason!r}")
         sid = self._quic.get_next_available_stream_id()
         fut = asyncio.get_running_loop().create_future()
         self._waiters[sid] = fut
@@ -568,33 +604,33 @@ class _H3Client(QuicConnectionProtocol):  # type: ignore[misc,valid-type]
                  if k.lower() not in ("connection", "transfer-encoding")]
         self._http.send_headers(sid, hdrs)
         self.transmit()
+        sender = self._quic._streams[sid].sender  # type: ignore[attr-defined]
         sent = 0
         for frame in chunks:
-            if self._h3_closed or fut.done():
+            await self._wait_room(sender, QUIC_SEND_AHEAD, fut)
+            if self._h3_closed or fut.done():  # refused, or the connection is gone
                 break
-            for off in range(0, len(frame), 0x10000):
-                if self._h3_closed or fut.done():
-                    break
-                part = frame[off : off + 0x10000]
-                # Pace stream buffer so we don't queue gigabytes ahead of QUIC flow control.
-                stream = self._quic._streams.get(sid)  # type: ignore[attr-defined]
-                while stream is not None and len(stream.sender._buffer) > QUIC_MAX_STREAM_DATA:  # type: ignore[attr-defined]
-                    if self._h3_closed or fut.done():
-                        break
-                    self.transmit()
-                    await asyncio.sleep(0.005)
-                self._http.send_data(sid, part, end_stream=False)
-                self.transmit()
-                sent += len(part)
-                if progress is not None:
-                    progress(sent, max(total_hint, sent))
-                await asyncio.sleep(0)
-        if not self._h3_closed:
+            self._http.send_data(sid, frame, end_stream=False)
+            self.transmit()
+            sent += len(frame)
+        else:
             self._http.send_data(sid, b"", end_stream=True)
             self.transmit()
-        raw_hdrs, data = await fut
+            await self._wait_room(sender, 0, fut)
+        raw_hdrs, data = await asyncio.wait_for(fut, timeout)
         d = {k.decode("latin-1"): v.decode("latin-1") for k, v in raw_hdrs}
         return int(d.get(":status", "0")), d, bytes(data), sent
+
+    async def _wait_room(self, sender, limit: int, fut: asyncio.Future) -> None:
+        """Until at most limit bytes of the stream are unacknowledged, or the request is over."""
+        while len(sender._buffer) > limit and not self._h3_closed and not fut.done():
+            before = sender._buffer_start
+            self._room.clear()
+            try:
+                await asyncio.wait_for(self._room.wait(), QUIC_STALL_TIMEOUT)
+            except TimeoutError:
+                if sender._buffer_start == before:
+                    raise TimeoutError(f"no answer from the other device for {QUIC_STALL_TIMEOUT:.0f} s") from None
 
 
 def quic_post_sync(ipv6: str, ifname: str, port: int, requests: list[tuple[str, bytes, dict]],
@@ -626,7 +662,9 @@ def quic_post_sync(ipv6: str, ifname: str, port: int, requests: list[tuple[str, 
 class H3Session:
     """One HTTP/3 connection kept open on its own loop thread, usable from synchronous code."""
 
-    def __init__(self, ipv6: str, ifname: str, port: int, connect_timeout: float = 10.0) -> None:
+    def __init__(self, ipv6: str, ifname: str, port: int, connect_timeout: float = 10.0,
+                 on_session: Optional[Callable[["H3Session"], None]] = None) -> None:
+        """on_session(self) comes before connecting, so another thread can abort() that too."""
         if not HAVE_AIOQUIC:
             raise RuntimeError("aioquic is not installed")
         self.ipv6, self.port = ipv6, port
@@ -637,14 +675,39 @@ class H3Session:
         self._thread.start()
         self._client: Optional[_H3Client] = None
         self._cm = None
+        self._lock = threading.Lock()
+        self._running = None
+        self._aborted = False
+        if on_session is not None:
+            on_session(self)
         try:
             self._call(self._open(), connect_timeout)
         except BaseException:
             self.close()
             raise
 
-    def _call(self, coro, timeout: float):
-        return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout)
+    def _call(self, coro, timeout: Optional[float], closing: bool = False):
+        """Run coro on the loop thread and wait. timeout None: the coroutine watches itself."""
+        with self._lock:
+            if self._aborted and not closing:
+                coro.close()
+                raise ConnectionAbortedError("cancelled")
+            fut = self._running = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        try:
+            return fut.result(timeout)
+        except FutureCancelled:
+            raise ConnectionAbortedError("cancelled") from None
+        except TimeoutError:
+            fut.cancel()
+            raise
+
+    def abort(self) -> None:
+        """From another thread: end the call in progress and allow no further one."""
+        with self._lock:
+            self._aborted = True
+            fut = self._running
+        if fut is not None:
+            fut.cancel()
 
     async def _open(self) -> None:
         config = _make_config(is_client=True)
@@ -666,23 +729,11 @@ class H3Session:
                  {k: v for k, v in hdrs.items() if not k.startswith(":")}, data[:48].hex())
         return status, hdrs, data
 
-    def post_stream(
-        self,
-        path: str,
-        chunks: Iterable[bytes],
-        headers: dict,
-        timeout: float,
-        total_hint: int = 0,
-        progress: Optional[Callable[[int, int], None]] = None,
-    ) -> tuple[int, dict, bytes, int]:
+    def post_stream(self, path: str, chunks: Iterable[bytes], headers: dict,
+                    timeout: float) -> tuple[int, dict, bytes, int]:
         assert self._client is not None
         status, hdrs, data, sent = self._call(
-            self._client.request_stream(
-                path, chunks, headers, authority=f"[{self.ipv6}]:{self.port}",
-                total_hint=total_hint, progress=progress,
-            ),
-            timeout,
-        )
+            self._client.request_stream(path, chunks, headers, f"[{self.ipv6}]:{self.port}", timeout), None)
         LOG.info("HTTP/3 %s (stream, %d bytes): %d, %d bytes reply", path, sent, status, len(data))
         return status, hdrs, data, sent
 
@@ -694,7 +745,7 @@ class H3Session:
     def close(self) -> None:
         if self._cm is not None:
             try:
-                self._call(self._close_cm(), 5.0)
+                self._call(self._close_cm(), 5.0, closing=True)
             except Exception as exc:
                 LOG.debug("HTTP/3 close: %s", exc)
             self._cm = None
@@ -710,18 +761,26 @@ def make_quic_client(base_cls, ifname: str):
     """A ShareClient subclass whose requests go over HTTP/3 instead of HTTPS."""
 
     class QuicShareClient(base_cls):
+        _h3: Optional[H3Session] = None
+
         def _session(self) -> H3Session:
-            sess = getattr(self, "_h3", None)
-            if sess is None:
-                sess = H3Session(self.ipv6, ifname, self.port, connect_timeout=min(self.timeout, 10.0))
-                self._h3 = sess
-            return sess
+            if self._aborted:
+                raise ConnectionAbortedError("cancelled")
+            if self._h3 is None:
+                H3Session(self.ipv6, ifname, self.port, connect_timeout=min(self.timeout, 10.0),
+                          on_session=lambda sess: setattr(self, "_h3", sess))
+            return self._h3
 
         def close(self) -> None:
-            sess = getattr(self, "_h3", None)
+            sess, self._h3 = self._h3, None
             if sess is not None:
                 sess.close()
-                self._h3 = None
+
+        def abort(self) -> None:
+            self._aborted = True
+            sess = self._h3
+            if sess is not None:
+                sess.abort()
 
         def _post(self, path: str, body: bytes, content_type: str,
                   timeout: Optional[float] = None) -> tuple[int, bytes]:
@@ -729,26 +788,9 @@ def make_quic_client(base_cls, ifname: str):
                 "content-type": content_type, "user-agent": "AirDrop/1.0"}, timeout or self.timeout)
             return status, data
 
-        def _post_chunked_stream(
-            self,
-            path: str,
-            chunks: Iterable[bytes],
-            headers: dict,
-            timeout: float,
-            total_hint: int = 0,
-            progress: Optional[Callable[[int, int], None]] = None,
-        ) -> tuple[int, int]:
-            hdrs = {k: v for k, v in headers.items() if k.lower() != "connection"}
-            status, _h, _d, sent = self._session().post_stream(
-                path, chunks, hdrs, timeout, total_hint=total_hint, progress=progress
-            )
+        def _post_chunked_stream(self, path: str, chunks: Iterable[bytes], headers: dict,
+                                 timeout: float) -> tuple[int, int]:
+            status, _h, _d, sent = self._session().post_stream(path, chunks, headers, timeout)
             return status, sent
-
-        def _post_chunked(self, path: str, body: bytes, headers: dict, timeout: float,
-                          progress: Optional[Callable[[int, int], None]] = None) -> int:
-            status, _sent = self._post_chunked_stream(
-                path, [body], headers, timeout, total_hint=len(body), progress=progress
-            )
-            return status
 
     return QuicShareClient

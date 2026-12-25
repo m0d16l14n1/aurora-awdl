@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import faulthandler
 import hashlib
+import http.client
 import logging
 from pathlib import Path
 import secrets
@@ -38,6 +39,7 @@ from .awdl import (
 from .ble import BlueZAdvertiser, BlueZWakeListener, build_wake_payload
 from .http_proto import ShareClient, ShareServer, IncomingOffer
 from .mdns import DEFAULT_SHARE_FLAGS, SharePeer, LinkLocalMdns
+from .trust import own_sender_id
 
 LOG = logging.getLogger("aurora-awdl")
 
@@ -207,6 +209,7 @@ def cmd_receive(args: argparse.Namespace) -> int:
             quic_instance = args.quic_instance or str(uuid.uuid4()).upper()
             ctx = SimpleNamespace(computer_name=computer_name, model_name=args.model,
                                   receive_dir=receive_dir, ask_callback=ask_cb, on_received=None,
+                                  uploads=server.uploads,
                                   keep_failed_dir=Path(args.keep_failed).expanduser() if args.keep_failed else None)
             try:
                 quic_server = ShareQuicServer(
@@ -490,20 +493,25 @@ def cmd_send(args: argparse.Namespace) -> int:
                 return 1
             peer = matched[0]
         ensure_peer_neighbor(info.name, peer.ipv6)
-        if args.transport in ("quic", "auto"):
+        if args.transport != "quic":
+            asked: list[dict] = []
+            try:
+                return _send_to(args, info, paths, sender_name, peer.ipv6, peer.port, on_asking=asked.append)
+            except (OSError, http.client.HTTPException) as exc:
+                # Not once they have been asked: that would bring up a second prompt
+                quic_port = 0
+                if args.transport == "auto" and not asked:
+                    quic_port = _find_asquic_port(mdns, peer, 3.0)
+                if not quic_port:
+                    raise
+                LOG.warning("HTTPS send failed (%s); trying HTTP/3", exc)
+        else:
             quic_port = _find_asquic_port(mdns, peer, args.timeout)
-            if quic_port:
-                try:
-                    return _send_to(args, info, paths, sender_name, peer.ipv6, quic_port, quic=True)
-                except Exception as exc:
-                    if args.transport == "quic":
-                        raise
-                    LOG.warning("HTTP/3 send failed (%s); trying HTTPS", exc)
-            elif args.transport == "quic":
+            if not quic_port:
                 LOG.error("%s advertises no _asquic._udp service on host %s", peer.instance_id,
                           peer.host_name)
                 return 1
-        return _send_to(args, info, paths, sender_name, peer.ipv6, peer.port)
+        return _send_to(args, info, paths, sender_name, peer.ipv6, quic_port, quic=True)
     finally:
         mdns.stop()
         ble.stop()
@@ -525,7 +533,7 @@ def _find_asquic_port(mdns: LinkLocalMdns, peer: SharePeer, timeout: float) -> i
 
 
 def _send_to(args, info, paths, sender_name: str, target_ip: str, target_port: int,
-             quic: bool = False) -> int:
+             quic: bool = False, on_asking=None) -> int:
     cls = ShareClient
     if quic:
         from .quic import make_quic_client
@@ -537,8 +545,12 @@ def _send_to(args, info, paths, sender_name: str, target_ip: str, target_port: i
         ifindex=info.ifindex,
         sender_name=sender_name,
         sender_model=args.model,
+        sender_id=own_sender_id(),
     )
-    receiver = client.send_files(paths, args.upload_format)
+    try:
+        receiver = client.send_files(paths, args.upload_format, on_asking=on_asking)
+    finally:
+        client.close()
     LOG.info(
         "Transfer complete to %s (%s)",
         receiver.get("ReceiverComputerName", target_ip),
@@ -867,7 +879,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Send to the first peer whose /Discover model or computer name contains this "
                              "(an iPhone sends no model: give a part of its name)")
     p_send.add_argument("--transport", choices=("tcp", "quic", "auto"), default="auto",
-                        help="Transfer transport: HTTP/3 falling back to HTTPS (auto, default), "
+                        help="Transfer transport: HTTPS, or HTTP/3 where that does not connect (auto, default), "
                              "HTTPS only (tcp), or HTTP/3 only (quic)")
     p_send.add_argument("--upload-format", choices=("gzip", "framed"), default="framed",
                         help="Upload body: the iPhone's DVZip frames (default, chunked) or one gzip CPIO stream")
@@ -883,7 +895,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap_send.add_argument("media", help="Path to a local photo/video or an http(s) URL")
     ap_send.add_argument("--target", default=None, help="Target name or IP address (default: first discovered)")
     ap_send.add_argument("-t", "--timeout", type=float, default=5.0)
-    ap_send.add_argument("--wait", type=float, default=0.0, help="Keep local media server up for N seconds")
+    ap_send.add_argument("--wait", type=float, default=0.0, help="Keep serving a local video for N seconds (default: until it was played)")
     ap_send.add_argument("--awdl-only", action="store_true")
     ap_recv = ap_sub.add_parser("receive", help="Advertise an AWDL AirPlay photo/URL receiver")
     ap_recv.add_argument("-p", "--port", type=int, default=7000)
@@ -939,22 +951,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         format="%(asctime)s.%(msecs)03d %(levelname)s: %(message)s",
         datefmt="%H:%M:%S",
     )
-    if args.command == "status":
-        return cmd_status(args)
-    if args.command == "receive":
-        return cmd_receive(args)
-    if args.command == "discover":
-        return cmd_discover(args)
-    if args.command == "send":
-        return cmd_send(args)
-    if args.command == "airplay":
-        return cmd_airplay(args)
-    if args.command == "handoff":
-        return cmd_handoff(args)
-    if args.command == "display":
-        return cmd_display(args)
-    parser.error(f"unknown command: {args.command}")
-    return 2
+    run = {"status": cmd_status, "receive": cmd_receive, "discover": cmd_discover, "send": cmd_send,
+           "airplay": cmd_airplay, "handoff": cmd_handoff, "display": cmd_display}[args.command]
+    try:
+        return run(args)
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, RuntimeError, ValueError, http.client.HTTPException) as exc:
+        # The other device said no, or went away: that is no crash. -v shows where it happened.
+        LOG.error("%s", exc, exc_info=args.verbose)
+        return 1
 
 
 if __name__ == "__main__":

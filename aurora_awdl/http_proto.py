@@ -10,16 +10,18 @@ Implements the three HTTP POST endpoints:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import gzip
+import errno
 import http.client
 import io
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import logging
 from pathlib import Path
 import plistlib
+import re
 import secrets
 import select
 import socket
+import socketserver
 import ssl
 import subprocess
 import tempfile
@@ -30,16 +32,14 @@ from typing import Callable, Iterable, Optional, Sequence
 from .names import dns_label
 from .archive import (
     DEFAULT_MAX_EXTRACT_BYTES,
-    StreamingArchiveExtractor,
-    decode_upload_body,
-    extract_share_archive,
-    frame_zlib,
+    check_sendable,
     iter_share_archive_frames,
     pack_share_archive,
-    total_paths_size,
-    upload_archive_complete,
+    share_names,
     uti_for_path,
 )
+from .sockopts import tune_tcp
+from .upload import UPLOAD_IDLE_TIMEOUT, IncomingUpload, UploadCancelled, UploadGrants
 
 LOG = logging.getLogger(__name__)
 
@@ -49,7 +49,7 @@ MEDIA_CAPABILITIES_JSON = (
 )
 
 
-@dataclass(frozen=True)
+@dataclass
 class IncomingOffer:
     """Metadata presented by a remote sender during POST /Ask."""
 
@@ -63,6 +63,10 @@ class IncomingOffer:
     transfer_id: str = ""
     total_bytes: int = 0
     sender_id: str = ""
+    # True once the sender has hung up: nobody waits for the answer any more
+    gone: Callable[[], bool] = field(default=lambda: False, compare=False, repr=False)
+    # Set by an ask_callback that opened the door for the upload itself (UploadGrants.grant)
+    granted: bool = False
 
 
 def generate_self_signed_cert(cert_dir: Path, common_name: str = "aurora-awdl") -> tuple[Path, Path]:
@@ -121,10 +125,24 @@ def generate_self_signed_cert(cert_dir: Path, common_name: str = "aurora-awdl") 
     return cert_path, key_path
 
 
-class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
+class LocalHTTPServer(ThreadingHTTPServer):
+    """An HTTP server that starts at once. HTTPServer looks up the name of the address it binds, to
+    fill in server_name: for a link-local one, without a DNS server in reach (no internet, which is
+    when AWDL is of most use), that blocked every start for 7.5 seconds."""
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
+class _IPv6ThreadingHTTPServer(LocalHTTPServer):
     address_family = socket.AF_INET6
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 32
+    # Every connection is a thread; one peer must not be able to use them all up
+    max_connections = 64
+    max_per_peer = 12
 
     def handle_error(self, request, client_address) -> None:
         """A sender that drops its connection (it does after a failed upload) is not a server error."""
@@ -150,9 +168,10 @@ class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
         ssl_context: Optional[ssl.SSLContext] = None,
         keep_failed_dir: Optional[Path] = None,
         on_upload_progress: Optional[Callable[[str, str, int, int], None]] = None,
-        on_upload_start: Optional[Callable[[str, str, int, Callable[[], None]], None]] = None,
+        on_upload_start: Optional[Callable[[str, str, int, Callable[[], None], str], None]] = None,
         on_upload_end: Optional[Callable[[str, str, bool, str], None]] = None,
         on_received_upload: Optional[Callable[[str, list[Path], str], None]] = None,
+        uploads: Optional[UploadGrants] = None,
     ) -> None:
         self.keep_failed_dir = keep_failed_dir
         self.computer_name = computer_name
@@ -166,6 +185,11 @@ class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
         self.on_upload_end = on_upload_end
         self.on_received_upload = on_received_upload
         self.on_received_from: Optional[Callable[[list[Path], str], None]] = None
+        self.uploads = uploads if uploads is not None else UploadGrants()
+        self._conn_lock = threading.Lock()
+        self._conns: dict[str, int] = {}
+        self._open: set[socket.socket] = set()
+        self._closing = False
         super().__init__(server_address, handler_cls, bind_and_activate=False)
         if hasattr(socket, "IPV6_FREEBIND"):
             try:
@@ -177,6 +201,7 @@ class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
                 self.socket.setsockopt(socket.SOL_IP, socket.IP_FREEBIND, 1)
             except OSError:
                 pass
+        tune_tcp(self.socket)  # accepted connections inherit it
         try:
             self.server_bind()
             self.server_activate()
@@ -184,6 +209,37 @@ class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
             self.server_close()
             raise
         self.ssl_context = ssl_context
+
+    def process_request(self, request, client_address) -> None:
+        key = client_address[0]
+        with self._conn_lock:
+            mine, everyone = self._conns.get(key, 0), sum(self._conns.values())
+            full = mine >= self.max_per_peer or everyone >= self.max_connections
+            if not full:
+                self._conns[key] = mine + 1
+        if full:
+            LOG.warning("Refused a connection from %s: %d open from it, %d in all", key, mine, everyone)
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._connection_done(key)
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connection_done(client_address[0])
+
+    def _connection_done(self, key: str) -> None:
+        with self._conn_lock:
+            left = self._conns.get(key, 0) - 1
+            if left > 0:
+                self._conns[key] = left
+            else:
+                self._conns.pop(key, None)
 
     def finish_request(self, request, client_address) -> None:
         """TLS handshake in the connection's own thread.
@@ -194,85 +250,121 @@ class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
         if self.ssl_context is None:
             super().finish_request(request, client_address)
             return
-        _tune_tcp_socket(request)
         request.settimeout(TLS_HANDSHAKE_TIMEOUT)
         try:
-            tls = self.ssl_context.wrap_socket(request, server_side=True)
-        except (OSError, ssl.SSLError) as exc:
-            LOG.debug("TLS handshake with %s failed: %s", client_address[0], exc)
+            tls = self.ssl_context.wrap_socket(request, server_side=True, do_handshake_on_connect=False)
+        except (OSError, ssl.SSLError) as exc:  # gone already
+            LOG.debug("connection from %s: %s", client_address[0], exc)
             return
+        with self._conn_lock:
+            self._open.add(tls)
+            closing = self._closing
         try:
-            tls.settimeout(None)
+            if closing:
+                return
+            try:
+                tls.do_handshake()
+            except (OSError, ssl.SSLError) as exc:
+                LOG.debug("TLS handshake with %s failed: %s", client_address[0], exc)
+                return
+            tls.settimeout(SOCKET_TIMEOUT)
             self.RequestHandlerClass(tls, client_address, self)
         finally:
+            with self._conn_lock:
+                self._open.discard(tls)
             try:
                 tls.close()
             except OSError:
                 pass
 
+    def hang_up(self) -> None:
+        """End every open connection. A phone keeps one for minutes, and would go on talking to a
+        receiver that is off."""
+        with self._conn_lock:
+            self._closing = True
+            for sock in self._open:
+                _shut_socket(sock)
+
 
 TLS_HANDSHAKE_TIMEOUT = 20.0
-# The body stops arriving this long before the receiver checks whether the archive is whole.
-UPLOAD_STALL_CHECK = 1.5
+# One read or write on an open connection
+SOCKET_TIMEOUT = 30.0
+# How long a connection may sit there between requests. After /Ask a phone may first fetch the
+# originals from its cloud; after an upload nothing more is expected, though iPhones hold on to it.
+REQUEST_IDLE_TIMEOUT = 900.0
+AFTER_UPLOAD_IDLE_TIMEOUT = 30.0
 # After answering an upload early, how long the end of its body may still take to arrive.
 UPLOAD_TAIL_WAIT = 5.0
 MAX_BODY = DEFAULT_MAX_EXTRACT_BYTES
 MAX_META_BODY = 32 * 1024 * 1024  # 32 MiB cap for /Discover and /Ask plists
-_TCP_BUF_SIZE = 1024 * 1024
+MAX_CHUNK_LINE = 8192
 
 
-def _tune_tcp_socket(sock: socket.socket) -> None:
-    """Low-latency, high-throughput TCP tuning for AWDL's variable-RTT link."""
-    for level, opt, val in (
-        (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
-        (socket.SOL_SOCKET, socket.SO_RCVBUF, _TCP_BUF_SIZE),
-        (socket.SOL_SOCKET, socket.SO_SNDBUF, _TCP_BUF_SIZE),
-    ):
+def _shut_socket(sock: Optional[socket.socket]) -> None:
+    """Wake whatever thread is blocked on this connection; it sees the end of the stream.
+
+    Not SSLSocket.shutdown(): that drops the TLS object another thread may be reading from. Not
+    close() either: the number could be reused while that thread still holds it.
+    """
+    if sock is not None:
         try:
-            sock.setsockopt(level, opt, val)
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)
         except OSError:
             pass
+
+
+def _peer_hung_up(sock: socket.socket) -> bool:
+    poll = select.poll()
+    try:
+        poll.register(sock, select.POLLRDHUP)
+        return bool(poll.poll(0))
+    except (OSError, ValueError):
+        return True
 
 
 class _BodyReader:
     """Reads a request body straight from the (TLS) socket, without blocking past a stall.
 
     The handler's rfile is unbuffered (rbufsize 0), so nothing of the body sits in a Python
-    buffer that select() cannot see: the socket and the TLS layer's pending bytes are all of it.
+    buffer that poll() cannot see: the socket and the TLS layer's pending bytes are all of it.
     """
 
     def __init__(self, conn: socket.socket) -> None:
         self.conn = conn
         self.buf = bytearray()  # read from the socket, not consumed yet (the next request too)
         self.eof = False
-        self.reset()
+        self._poll = select.poll()  # select() cannot take a descriptor above 1023
+        self._poll.register(conn, select.POLLIN)
+        self.expect(0, 0)
 
-    def reset(self) -> None:
-        """Per request: forget the last body (bytes already read stay in buf)."""
-        self.chunks: list[bytes] = []
+    def expect(self, length: Optional[int], limit: int) -> None:
+        """A new request: its body is length bytes long, or chunked (None), and at most limit."""
         self.size = 0
-        self._state = "size"  # size | data | crlf | trailer | done
-        self._remaining = 0
-        self._partial = bytearray()
+        self._limit = limit
+        self._chunked = length is None
+        self._left = length or 0
+        # size | data | crlf | trailer | done
+        self._state = "size" if self._chunked else "data" if self._left else "done"
 
-    def _readable(self, timeout: Optional[float]) -> bool:
-        pending = getattr(self.conn, "pending", None)
-        if pending is not None and pending() > 0:
-            return True
-        ready, _w, _x = select.select([self.conn], [], [], timeout)
-        return bool(ready)
+    @property
+    def done(self) -> bool:
+        return self._state == "done"
 
     def fill(self, timeout: Optional[float]) -> str:
         """One read: "data", "idle" (nothing within timeout) or "eof"."""
         if self.eof:
             return "eof"
-        if not self._readable(timeout):
-            return "idle"
+        pending = getattr(self.conn, "pending", None)
+        if not (pending is not None and pending() > 0):
+            if not self._poll.poll(None if timeout is None else max(0, int(timeout * 1000))):
+                return "idle"
         try:
             data = self.conn.recv(65536)
         except ssl.SSLWantReadError:
             return "data"
-        except (ConnectionResetError, ssl.SSLEOFError):
+        except TimeoutError:  # part of a TLS record came, and no more
+            return "idle"
+        except (ConnectionError, ssl.SSLError):
             data = b""
         if not data:
             self.eof = True
@@ -280,216 +372,71 @@ class _BodyReader:
         self.buf += data
         return "data"
 
-    def read_exact(self, n: int) -> bytes:
-        while len(self.buf) < n:
-            if self.fill(None) == "eof":
-                break
-        out = bytes(self.buf[:n])
-        del self.buf[:n]
-        return out
-
-    def _parse(self) -> None:
-        while True:
-            if self._state in ("size", "trailer", "crlf"):
-                nl = self.buf.find(b"\n")
-                if nl < 0:
-                    return
-                line = bytes(self.buf[:nl + 1])
-                del self.buf[:nl + 1]
-                if self._state == "crlf":
-                    self._state = "size"
-                    if line.strip():
-                        raise ValueError(f"no CRLF after a chunk: {line[:16]!r}")
-                    continue
-                if self._state == "trailer":
-                    if line in (b"\r\n", b"\n"):
-                        self._state = "done"
-                        return
-                    continue
-                size_str = line.split(b";", 1)[0].strip()
-                if not size_str:
-                    continue
-                n = int(size_str, 16)
-                if n == 0:
-                    self._state = "trailer"
-                    continue
-                if self.size + n > MAX_BODY:
-                    raise ValueError("chunked body too large")
-                self._remaining = n
-                self._state = "data"
-            elif self._state == "data":
-                if not self.buf:
-                    return
-                take = min(self._remaining, len(self.buf))
-                self._partial += self.buf[:take]
-                del self.buf[:take]
-                self._remaining -= take
-                if self._remaining == 0:
-                    self.chunks.append(bytes(self._partial))
-                    self.size += len(self._partial)
-                    self._partial = bytearray()
-                    self._state = "crlf"
-            else:
-                return
-
-    def body(self) -> bytes:
-        return b"".join(self.chunks) + bytes(self._partial)
-
-    def read_chunked(self, on_stall: Optional[Callable[[bytes], bool]] = None,
-                     stall_after: float = UPLOAD_STALL_CHECK) -> str:
-        """Read chunks until the end chunk ("end"), EOF ("eof") or, when the body stalls and
-        on_stall says what came is enough, "complete" (the end chunk may still follow)."""
-        checked_at = -1
-        while True:
-            self._parse()
-            if self._state == "done":
-                return "end"
-            how = self.fill(stall_after if on_stall else None)
-            if how == "eof":
-                self._parse()
-                return "end" if self._state == "done" else "eof"
-            if how == "idle" and on_stall is not None:
-                have = self.size + len(self._partial)
-                if have != checked_at:
-                    checked_at = have
-                    if on_stall(self.body()):
-                        return "complete"
-
-    def drain_chunked(self, timeout: float) -> bool:
-        """After an early answer: consume the rest of the body; True once its end chunk came."""
-        deadline = time.monotonic() + timeout
-        while True:
-            self._parse()
-            if self._state == "done":
+    def _framing(self) -> bool:
+        """Consume one line around the chunks; False if it has not all come yet."""
+        nl = self.buf.find(b"\n", 0, MAX_CHUNK_LINE)
+        if nl < 0:
+            if len(self.buf) >= MAX_CHUNK_LINE:
+                raise ValueError("endless line in a chunked body")
+            return False
+        line = bytes(self.buf[:nl]).strip()
+        del self.buf[:nl + 1]
+        if self._state == "crlf":
+            if line:
+                raise ValueError(f"no CRLF after a chunk: {line[:16]!r}")
+            self._state = "size"
+        elif self._state == "trailer":
+            if not line:
+                self._state = "done"
+        else:
+            digits = line.split(b";", 1)[0].strip()
+            if not digits:
                 return True
-            left = deadline - time.monotonic()
-            if left <= 0 or self.fill(left) == "eof":
-                self._parse()
-                return self._state == "done"
+            if not re.fullmatch(rb"[0-9A-Fa-f]{1,16}", digits):
+                raise ValueError(f"bad chunk size: {digits[:16]!r}")
+            self._left = int(digits, 16)
+            if self.size + self._left > self._limit:
+                raise ValueError("chunked body too large")
+            self._state = "data" if self._left else "trailer"
+        return True
 
-    def stream_exact(
-        self,
-        n: int,
-        on_data: Callable[[bytes], bool],
-        cancel_check: Optional[Callable[[], bool]] = None,
-    ) -> str:
-        """Stream exactly n bytes directly to on_data(chunk) without buffering the whole body."""
-        rem = n
-        while rem > 0:
-            if cancel_check is not None and cancel_check():
-                return "cancelled"
-            if not self.buf:
-                how = self.fill(1.0)
-                if how == "eof":
-                    return "eof"
-                if how == "idle":
-                    continue
-            take = min(rem, len(self.buf))
-            piece = bytes(self.buf[:take])
-            del self.buf[:take]
-            rem -= take
-            self.size += take
-            if on_data(piece):
-                if rem == 0:
-                    return "end"
-                return "complete"
-        return "end"
-
-    def stream_chunked(
-        self,
-        on_data: Callable[[bytes], bool],
-        cancel_check: Optional[Callable[[], bool]] = None,
-    ) -> str:
-        """Stream an HTTP/1.1 chunked body directly to on_data(chunk) in O(1) memory.
-
-        Returns "end" when the zero-length terminator chunk arrived, "complete" when
-        on_data() reported that the archive trailer arrived before the end chunk,
-        "cancelled" if cancelled, or "eof" on premature EOF.
-        """
+    def next(self, timeout: Optional[float]) -> tuple[str, bytes]:
+        """The next piece of the body: ("data", piece), or with b"" "end" (the body is over),
+        "eof" (the connection ended first) or "idle" (nothing came within timeout)."""
         while True:
-            if cancel_check is not None and cancel_check():
-                return "cancelled"
-            # Parse all available framing and emit payload slices immediately.
+            if self._state == "done":
+                return "end", b""
+            if self._state == "data":
+                if self.buf:
+                    if len(self.buf) <= self._left:
+                        piece = bytes(self.buf)
+                        self.buf.clear()
+                    else:
+                        piece = bytes(memoryview(self.buf)[:self._left])
+                        del self.buf[:self._left]
+                    self._left -= len(piece)
+                    self.size += len(piece)
+                    if self._left == 0:
+                        self._state = "crlf" if self._chunked else "done"
+                    return "data", piece
+            elif self._framing():
+                continue
+            how = self.fill(timeout)
+            if how != "data":
+                return how, b""
+
+    def drain(self, timeout: float) -> bool:
+        """Read past what is left of the body; True once its end came."""
+        deadline = time.monotonic() + timeout
+        try:
             while True:
-                if self._state in ("size", "trailer", "crlf"):
-                    nl = self.buf.find(b"\n")
-                    if nl < 0:
-                        break
-                    line = bytes(self.buf[: nl + 1])
-                    del self.buf[: nl + 1]
-                    if self._state == "crlf":
-                        self._state = "size"
-                        if line.strip():
-                            raise ValueError(f"no CRLF after a chunk: {line[:16]!r}")
-                        continue
-                    if self._state == "trailer":
-                        if line in (b"\r\n", b"\n"):
-                            self._state = "done"
-                            return "end"
-                        continue
-                    size_str = line.split(b";", 1)[0].strip()
-                    if not size_str:
-                        continue
-                    n = int(size_str, 16)
-                    if n == 0:
-                        self._state = "trailer"
-                        continue
-                    if self.size + n > MAX_BODY:
-                        raise ValueError("chunked body too large")
-                    self._remaining = n
-                    self._state = "data"
-                elif self._state == "data":
-                    if not self.buf:
-                        break
-                    take = min(self._remaining, len(self.buf))
-                    piece = bytes(self.buf[:take])
-                    del self.buf[:take]
-                    self._remaining -= take
-                    self.size += take
-                    if self._remaining == 0:
-                        self._state = "crlf"
-                    if on_data(piece):
-                        # Drain any immediately-buffered end chunk (0\r\n\r\n) before deciding.
-                        self._parse_non_data_end()
-                        return "end" if self._state == "done" else "complete"
-                else:
-                    return "end"
-
-            how = self.fill(1.0)
-            if how == "eof":
-                self._parse_non_data_end()
-                return "end" if self._state == "done" else "eof"
-
-    def _parse_non_data_end(self) -> None:
-        """Consume already-buffered CRLF + 0\\r\\n\\r\\n terminator if present."""
-        while self._state in ("crlf", "size", "trailer"):
-            nl = self.buf.find(b"\n")
-            if nl < 0:
-                return
-            line = bytes(self.buf[: nl + 1])
-            del self.buf[: nl + 1]
-            if self._state == "crlf":
-                self._state = "size"
-                if line.strip():
-                    return
-            elif self._state == "size":
-                size_str = line.split(b";", 1)[0].strip()
-                if not size_str:
-                    continue
-                try:
-                    n = int(size_str, 16)
-                except ValueError:
-                    return
-                if n == 0:
-                    self._state = "trailer"
-                else:
-                    # Restore unconsumed data chunk header; stop peeking.
-                    self.buf[:0] = line
-                    return
-            elif self._state == "trailer":
-                if line in (b"\r\n", b"\n"):
-                    self._state = "done"
-                    return
+                how, _piece = self.next(max(0.0, deadline - time.monotonic()))
+                if how != "data":
+                    return how == "end"
+                if time.monotonic() > deadline:
+                    return False
+        except ValueError:
+            return False
 
 
 class _ReaderIO(io.RawIOBase):
@@ -499,14 +446,18 @@ class _ReaderIO(io.RawIOBase):
     def __init__(self, reader: _BodyReader) -> None:
         super().__init__()
         self.reader = reader
+        self.idle = REQUEST_IDLE_TIMEOUT
 
     def readable(self) -> bool:
         return True
 
+    def peek(self, _n: int = 0) -> bytes:  # lets readline() take a line at a time
+        return bytes(self.reader.buf[:4096])
+
     def readinto(self, b) -> int:
         r = self.reader
-        if not r.buf and r.fill(None) == "eof":
-            return 0
+        if not r.buf and r.fill(self.idle) != "data":
+            return 0  # gone, or idle for too long: the handler closes the connection
         n = min(len(b), len(r.buf))
         b[:n] = r.buf[:n]
         del r.buf[:n]
@@ -526,50 +477,53 @@ class _ShareRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:
         LOG.debug("HTTPS %s: " + fmt, self.address_string(), *args)
 
-    def _read_body(self) -> bytes:
-        self._body_how = "length"
-        self._body_reader = self._reader
-        self._reader.reset()
-        cl = self.headers.get("Content-Length")
-        if cl is not None:
-            length = int(cl)
-            if length < 0 or length > MAX_BODY:
-                raise ValueError("invalid Content-Length")
-            return self._body_reader.read_exact(length)
+    def _expect_body(self, limit: int) -> None:
+        """Set the reader up for this request's body; ValueError if its headers make no sense."""
         if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
-            on_stall = None
-            if self.path == "/Upload":
-                enc = self.headers.get("Content-Encoding", "")
-                started = time.monotonic()
+            self._reader.expect(None, limit)
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        if not 0 <= length <= limit:
+            raise ValueError(f"unacceptable Content-Length {length}")
+        self._reader.expect(length, limit)
 
-                def on_stall(body: bytes) -> bool:
-                    whole = upload_archive_complete(body, enc)
-                    LOG.log(logging.INFO if whole else logging.DEBUG,
-                            "Upload stalled %.1f s after the start at %d bytes; archive %s",
-                            time.monotonic() - started, len(body),
-                            "complete: answering now" if whole else "not complete yet")
-                    return whole
-            self._body_how = self._body_reader.read_chunked(on_stall)
-            return self._body_reader.body()
-        self._body_how = "none"
-        return b""
+    def _read_body(self) -> bytes:
+        self._expect_body(MAX_META_BODY)
+        out = bytearray()
+        while True:
+            how, piece = self._reader.next(SOCKET_TIMEOUT)
+            if how == "end":
+                return bytes(out)
+            if how != "data":
+                raise ConnectionError(f"the body stopped after {len(out)} bytes ({how})")
+            out += piece
 
-    def _send_plist(self, status: int, payload: dict) -> None:
-        body = plistlib.dumps(payload, fmt=plistlib.FMT_BINARY)
-        self.send_response(status)
-        self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def _send_empty(self, status: int) -> None:
-        self.send_response(status)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+    def _answer(self, status: int, payload: Optional[dict] = None, close: bool = False) -> bool:
+        """Send the reply. False if the peer is not there to take it: that is never an error of
+        the request itself, which may have worked."""
+        body = plistlib.dumps(payload, fmt=plistlib.FMT_BINARY) if payload is not None else b""
+        try:
+            self.send_response(status)
+            if payload is not None:
+                self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            if close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+            return True
+        except OSError as exc:
+            self.close_connection = True
+            LOG.info("%s: %s did not take our answer (%d): %s", self.path, self.client_address[0],
+                     status, exc)
+            return False
 
     def do_POST(self) -> None:  # noqa: N802
         server: _IPv6ThreadingHTTPServer = self.server  # type: ignore[assignment]
         t0 = time.monotonic()
+        self.rfile.idle = REQUEST_IDLE_TIMEOUT
         if server.on_peer_addr:
             try:
                 server.on_peer_addr(self.client_address[0])
@@ -579,192 +533,89 @@ class _ShareRequestHandler(BaseHTTPRequestHandler):
                 LOG.warning("%s from %s: the peer hook took %.1f s before the body was read",
                             self.path, self.client_address[0], time.monotonic() - t0)
         if self.path == "/Upload":
-            self._handle_streaming_upload(server, t0)
+            self._handle_upload(server)
             return
         try:
             body = self._read_body()
-        except Exception as exc:
+        except (OSError, ValueError) as exc:
             LOG.warning("Failed to read request body for %s: %s", self.path, exc)
-            self._send_empty(400)
+            self._answer(400, close=True)
             return
+        status, payload = share_response(server, self.path, self.headers, body, self.client_address[0],
+                                         gone=lambda: _peer_hung_up(self.connection))
+        self._answer(status, payload)
 
-        status, payload = share_response(server, self.path, self.headers, body,
-                                           self.client_address[0], how=self._body_how,
-                                           took=time.monotonic() - t0)
-        if payload is None:
-            self._send_empty(status)
-        else:
-            self._send_plist(status, payload)
-
-    def _handle_streaming_upload(self, server: _IPv6ThreadingHTTPServer, t0: float) -> None:
+    def _handle_upload(self, server: _IPv6ThreadingHTTPServer) -> None:
         """Stream POST /Upload directly to disk in O(1) RAM and answer as soon as TRAILER!!! arrives."""
-        remote_addr = self.client_address[0]
-        enc = self.headers.get("Content-Encoding", "") or ""
-        cl = self.headers.get("Content-Length")
-        te = self.headers.get("Transfer-Encoding", "").lower()
-        total_hdr = 0
+        remote = self.client_address[0]
         try:
-            total_hdr = int(self.headers.get("TotalBytes") or 0)
-        except ValueError:
-            total_hdr = 0
-
-        self._reader.reset()
-        if cl is None and "chunked" not in te:
-            LOG.info("Upload: 0 bytes (no body) from %s", remote_addr)
-            self._send_empty(200)
+            self._expect_body(MAX_BODY)
+        except ValueError as exc:
+            LOG.warning("Upload from %s: %s", remote, exc)
+            self._answer(400, close=True)
             return
-        if cl is not None:
-            try:
-                content_length = int(cl)
-            except ValueError:
-                self._send_empty(400)
-                return
-            if content_length < 0 or content_length > MAX_BODY:
-                self._send_empty(400)
-                return
-            if content_length == 0:
-                self._send_empty(200)
-                return
-        else:
-            content_length = None
-
-        upload_id = secrets.token_hex(6)
-        cancelled = threading.Event()
-
-        def _cancel() -> None:
-            cancelled.set()
-            try:
-                self.connection.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-
-        if server.on_upload_start is not None:
-            try:
-                server.on_upload_start(upload_id, remote_addr, total_hdr, _cancel)
-            except Exception as exc:
-                LOG.debug("on_upload_start error: %s", exc)
-
-        last_prog = [0.0]
-
-        def _on_prog(wire_bytes: int) -> None:
-            if server.on_upload_progress is None:
-                return
-            now = time.monotonic()
-            if now - last_prog[0] >= 0.2:
-                last_prog[0] = now
-                try:
-                    server.on_upload_progress(upload_id, remote_addr, wire_bytes, total_hdr)
-                except Exception as exc:
-                    LOG.debug("on_upload_progress error: %s", exc)
-
-        sample = bytearray()
-        sample_limit = 256 * 1024 if server.keep_failed_dir is not None else 32
-        extractor = StreamingArchiveExtractor(
-            server.receive_dir,
-            content_encoding=enc,
-            max_total_bytes=MAX_BODY,
-            on_progress=_on_prog,
-        )
-
-        def _feed(chunk: bytes) -> bool:
-            if len(sample) < sample_limit:
-                sample.extend(chunk[: sample_limit - len(sample)])
-            return extractor.feed(chunk)
+        if self._reader.done:
+            LOG.info("Upload: 0 bytes (no body) from %s", remote)
+            self._answer(200)
+            return
+        grant = server.uploads.take(remote)
+        if grant is None:
+            LOG.warning("Upload from %s refused: it has no accepted request", remote)
+            self._answer(401, close=True)
+            self._reader.drain(1.0)
+            return
 
         try:
-            if content_length is not None:
-                how = self._reader.stream_exact(content_length, _feed, cancelled.is_set)
-            else:
-                how = self._reader.stream_chunked(_feed, cancelled.is_set)
-            if how == "cancelled":
-                extractor.abort()
-                self.close_connection = True
-                if server.on_upload_end is not None:
-                    server.on_upload_end(upload_id, remote_addr, False, "cancelled")
-                return
-            extracted = extractor.finish()
+            up = IncomingUpload(server, remote, self.headers, grant=grant,
+                                cancel=lambda: _shut_socket(self.connection))
+        except OSError as exc:
+            LOG.warning("Upload from %s: no place for it: %s", remote, exc)
+            server.uploads.put_back(remote, grant)
+            self._answer(507, close=True)
+            self._reader.drain(1.0)
+            return
+        try:
+            heard = time.monotonic()
+            while True:
+                how, piece = self._reader.next(1.0)
+                if how == "data":
+                    heard = time.monotonic()
+                    if up.feed(piece):
+                        break
+                elif up.cancelled:
+                    raise UploadCancelled()
+                elif how != "idle":
+                    up.finish()  # raises unless the archive is whole
+                    break
+                elif time.monotonic() - heard > UPLOAD_IDLE_TIMEOUT:
+                    raise TimeoutError(f"nothing came for {UPLOAD_IDLE_TIMEOUT:.0f} s")
         except Exception as exc:
-            extractor.abort()
-            LOG.warning("Upload extraction rejected from %s after %d bytes: %s",
-                        remote_addr, extractor.wire_bytes, exc)
-            if server.keep_failed_dir is not None and sample:
-                _keep_failed_upload(server.keep_failed_dir, self.headers, bytes(sample))
-            self._send_empty(400)
-            self.close_connection = True
-            if server.on_upload_end is not None:
-                server.on_upload_end(upload_id, remote_addr, False, str(exc))
+            up.failed(exc)
+            if self._answer(507 if getattr(exc, "errno", None) == errno.ENOSPC else 400, close=True):
+                self._reader.drain(1.0)  # closing with unread bytes would reset our answer away
             return
 
-        took = time.monotonic() - t0
-        LOG.info(
-            "Upload: %d bytes (%d extracted), Content-Type %r, Content-Encoding %r, "
-            "Transfer-Encoding %r, TotalBytes %r, body ended by %s after %.1f s, first bytes %s",
-            extractor.wire_bytes, extractor.extracted_bytes,
-            self.headers.get("Content-Type", ""), enc, self.headers.get("Transfer-Encoding", ""),
-            self.headers.get("TotalBytes"), how, took, bytes(sample[:16]).hex(),
-        )
-        if server.on_upload_progress is not None:
-            try:
-                server.on_upload_progress(upload_id, remote_addr, extractor.wire_bytes,
-                                          total_hdr or extractor.wire_bytes)
-            except Exception:
-                pass
-        LOG.info("Received %d file(s) into %s", len(extracted), server.receive_dir)
-        # Answer 200 immediately once the archive is safely flushed on disk so the sender
-        # does not block while files are moved into the user's Downloads folder.
-        self._send_empty(200)
-        self.wfile.flush()
-        if server.on_received:
-            server.on_received(extracted)
-        if server.on_received_upload:
-            server.on_received_upload(upload_id, extracted, remote_addr)
-        elif server.on_received_from:
-            server.on_received_from(extracted, remote_addr)
-        if server.on_upload_end is not None:
-            server.on_upload_end(upload_id, remote_addr, True, "")
-
-        if how == "complete" and content_length is None:
+        # Answer as soon as the files are complete: the sender does not wait for them to be moved
+        # to Downloads, nor for the end of its own body (some hold it back until they are answered).
+        ended = self._reader.drain(0)
+        self._answer(200)
+        up.deliver("its end" if ended else "the complete archive")
+        self.rfile.idle = AFTER_UPLOAD_IDLE_TIMEOUT
+        if not ended and not self.close_connection:
             t1 = time.monotonic()
-            ended = self._reader.drain_chunked(UPLOAD_TAIL_WAIT)
+            ended = self._reader.drain(UPLOAD_TAIL_WAIT)
             LOG.info("Upload body %s %.1f s after the answer",
                      "ended" if ended else "still open (closing the connection)", time.monotonic() - t1)
             if not ended:
                 self.close_connection = True
-        elif how == "complete":
-            self.close_connection = True
-
-    def _upload_answered_early(self, server, body: bytes, enc: str) -> None:
-        """The archive came whole but the body did not end: keep the files, answer 200 now,
-        then wait a while for the end chunk so the connection stays usable; else close it."""
-        LOG.info("Upload: %d bytes, TotalBytes %r, body ended by complete archive (no end chunk "
-                 "yet), first bytes %s", len(body), self.headers.get("TotalBytes"), body[:16].hex())
-        try:
-            extracted = extract_share_archive(decode_upload_body(body, enc), server.receive_dir)
-        except Exception as exc:
-            LOG.warning("Upload extraction rejected: %s", exc)
-            self._send_empty(400)
-            self.close_connection = True
-            return
-        LOG.info("Received %d file(s) into %s (answered before the end of the body)",
-                 len(extracted), server.receive_dir)
-        if server.on_received:
-            server.on_received(extracted)
-        self._send_empty(200)
-        self.wfile.flush()
-        t1 = time.monotonic()
-        ended = self._body_reader.drain_chunked(UPLOAD_TAIL_WAIT)
-        LOG.info("Upload body %s %.1f s after the answer",
-                 "ended" if ended else "still open (closing the connection)", time.monotonic() - t1)
-        if not ended:
-            self.close_connection = True
 
 
 def share_response(ctx, path: str, headers, body: bytes, remote_addr: str,
-                     how: str = "", took: float = 0.0) -> tuple[int, Optional[dict]]:
-    """The receiver's answer to one AWDL request, whatever carried it (HTTPS or HTTP/3).
+                   gone: Callable[[], bool] = lambda: False) -> tuple[int, Optional[dict]]:
+    """The receiver's answer to /Discover and /Ask, whatever carried it (HTTPS or HTTP/3).
 
-    ctx has computer_name, model_name, receive_dir, ask_callback, on_received and
-    keep_failed_dir. Returns the status and a plist payload (None: an empty body).
+    ctx has computer_name, model_name, ask_callback and uploads (the grants an accepted /Ask goes
+    into). Returns the status and a plist payload (None: an empty body).
     """
     if path == "/Discover":
         LOG.info("Incoming /Discover from %s", remote_addr)
@@ -775,56 +626,48 @@ def share_response(ctx, path: str, headers, body: bytes, remote_addr: str,
         }
     if path == "/Ask":
         try:
-            req = plistlib.loads(body) if body else {}
-        except Exception:
+            offer = _parse_ask(body, remote_addr, gone)
+        except Exception as exc:
+            LOG.warning("Unreadable /Ask from %s: %s", remote_addr, exc)
             return 400, None
-        _log_ask(req)
-        files_list = list(req.get("Files", []))
-        total_bytes = sum(int(f.get("FileSize", 0) or 0) for f in files_list if isinstance(f, dict))
-        offer = IncomingOffer(
-            sender_name=str(req.get("SenderComputerName", "Unknown")),
-            sender_model=str(req.get("SenderModelName", "Unknown")),
-            files=files_list,
-            remote_addr=remote_addr,
-            items=list(req.get("Items", [])),
-            icon=_ask_icon(req),
-            transfer_id=str(req.get("TransferID", "")),
-            total_bytes=total_bytes,
-            sender_id=str(req.get("SenderID", "")),
-        )
         accepted = False
         try:
             accepted = bool(ctx.ask_callback(offer))
-        except Exception as exc:
-            LOG.warning("Ask callback raised error: %s", exc)
+        except Exception:
+            LOG.exception("The ask callback failed")
         if not accepted:
             return 401, None
+        if not offer.granted and (offer.files or not offer.items):  # a yes to a link is not a yes to files
+            ctx.uploads.grant(remote_addr, offer.files)
         return 200, {"ReceiverModelName": ctx.model_name, "ReceiverComputerName": ctx.computer_name}
-    if path == "/Upload":
-        enc = headers.get("Content-Encoding", "") or ""
-        LOG.info(
-            "Upload: %d bytes, Content-Type %r, Content-Encoding %r, Transfer-Encoding %r, "
-            "TotalBytes %r, body ended by %s after %.1f s, first bytes %s",
-            len(body), headers.get("Content-Type", ""), enc, headers.get("Transfer-Encoding", ""),
-            headers.get("TotalBytes"), how, took, body[:16].hex(),
-        )
-        if not body:
-            return 200, None
-        try:
-            extracted = extract_share_archive(decode_upload_body(body, enc), ctx.receive_dir)
-        except Exception as exc:
-            LOG.warning("Upload extraction rejected: %s", exc)
-            if ctx.keep_failed_dir is not None:
-                _keep_failed_upload(ctx.keep_failed_dir, headers, body)
-            return 400, None
-        LOG.info("Received %d file(s) into %s", len(extracted), ctx.receive_dir)
-        if ctx.on_received:
-            ctx.on_received(extracted)
-        on_from = getattr(ctx, "on_received_from", None)
-        if on_from:
-            on_from(extracted, remote_addr)
-        return 200, None
     return 404, None
+
+
+def _parse_ask(body: bytes, remote_addr: str, gone: Callable[[], bool]) -> IncomingOffer:
+    """An /Ask as an offer. Everything in it is the sender's word: any field may be missing or of
+    the wrong type (ValueError or another error then)."""
+    req = plistlib.loads(body) if body else {}
+    if not isinstance(req, dict):
+        raise ValueError("not a dictionary")
+    _log_ask(req)
+    files = [f for f in (req.get("Files") or []) if isinstance(f, dict)]
+    total = 0
+    for f in files:
+        size = f.get("FileSize")
+        if isinstance(size, int) and size > 0:
+            total += size
+    return IncomingOffer(
+        sender_name=str(req.get("SenderComputerName") or "Unknown"),
+        sender_model=str(req.get("SenderModelName") or "Unknown"),
+        files=files,
+        remote_addr=remote_addr,
+        items=list(req.get("Items") or []),
+        icon=_ask_icon(req),
+        transfer_id=str(req.get("TransferID") or ""),
+        total_bytes=total,
+        sender_id=str(req.get("SenderID") or ""),
+        gone=gone,
+    )
 
 
 def _ask_icon(req: dict) -> bytes:
@@ -832,7 +675,7 @@ def _ask_icon(req: dict) -> bytes:
     icon = req.get("FileIcon")
     if isinstance(icon, (bytes, bytearray)) and icon:
         return bytes(icon)
-    for f in req.get("Files", []):
+    for f in req.get("Files") or []:
         if isinstance(f, dict) and isinstance(f.get("FileIcon"), (bytes, bytearray)) and f["FileIcon"]:
             return bytes(f["FileIcon"])
     return b""
@@ -844,29 +687,11 @@ def _log_ask(req: dict) -> None:
         keys = sorted(str(k) for k in req)
         files = [
             {k: v for k, v in f.items() if k != "FileIcon" and not isinstance(v, (bytes, bytearray))}
-            for f in req.get("Files", []) if isinstance(f, dict)
+            for f in req.get("Files") or [] if isinstance(f, dict)
         ]
         LOG.info("Ask keys %s; files %s; ConvertMediaFormats %r", keys, files, req.get("ConvertMediaFormats"))
     except Exception as exc:  # logging only
         LOG.debug("Ask logging failed: %s", exc)
-
-
-_KEEP_MAX = 8  # uploads kept per directory; a refusing phone retries several times a minute
-
-
-def _keep_failed_upload(keep: Path, headers, body: bytes) -> None:
-    """Keep an upload we could not unpack (it is the sender's file: results only)."""
-    try:
-        keep.mkdir(parents=True, exist_ok=True)
-        if len(list(keep.glob("upload-*.bin"))) >= _KEEP_MAX:
-            LOG.info("Not keeping another upload: %d already in %s", _KEEP_MAX, keep)
-            return
-        stem = keep / f"upload-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
-        stem.with_suffix(".bin").write_bytes(body)
-        stem.with_suffix(".headers.txt").write_text(str(headers))
-        LOG.warning("Kept the upload for analysis: %s.bin", stem)
-    except Exception as exc:
-        LOG.debug("could not keep the upload: %s", exc)
 
 
 class ShareServer:
@@ -888,8 +713,9 @@ class ShareServer:
         on_received_from: Optional[Callable[[list[Path], str], None]] = None,
         on_received_upload: Optional[Callable[[str, list[Path], str], None]] = None,
         on_upload_progress: Optional[Callable[[str, str, int, int], None]] = None,
-        on_upload_start: Optional[Callable[[str, str, int, Callable[[], None]], None]] = None,
+        on_upload_start: Optional[Callable[[str, str, int, Callable[[], None], str], None]] = None,
         on_upload_end: Optional[Callable[[str, str, bool, str], None]] = None,
+        uploads: Optional[UploadGrants] = None,
     ) -> None:
         self.keep_failed_dir = keep_failed_dir
         self.on_received_from = on_received_from
@@ -906,6 +732,7 @@ class ShareServer:
         self.ask_callback = ask_callback or (lambda _offer: True)
         self.on_received = on_received
         self.on_peer_addr = on_peer_addr
+        self.uploads = uploads if uploads is not None else UploadGrants()
         self._tmp_cert_dir: Optional[tempfile.TemporaryDirectory] = None
         if cert_dir is None:
             self._tmp_cert_dir = tempfile.TemporaryDirectory(prefix="aurora-awdl-tls-")
@@ -940,6 +767,7 @@ class ShareServer:
             on_upload_start=self.on_upload_start,
             on_upload_end=self.on_upload_end,
             on_received_upload=self.on_received_upload,
+            uploads=self.uploads,
         )
         self._httpd.on_received_from = self.on_received_from
         self._thread = threading.Thread(
@@ -953,6 +781,7 @@ class ShareServer:
     def stop(self) -> None:
         if self._httpd:
             self._httpd.shutdown()
+            self._httpd.hang_up()
             self._httpd.server_close()
             self._httpd = None
         if self._thread:
@@ -977,28 +806,48 @@ class _ScopedHTTPSConnection(http.client.HTTPSConnection):
         super().__init__(host=f"[{ipv6}]", port=port, timeout=timeout, context=context)
         self._raw_ipv6 = ipv6
         self._ifindex = ifindex
+        self._connecting: Optional[socket.socket] = None
+        self.aborted = False
+
+    def abort(self) -> None:
+        """From another thread: end whatever this connection is doing."""
+        self.aborted = True
+        _shut_socket(self._connecting)
+        _shut_socket(self.sock)
 
     def connect(self) -> None:
         # Name the stage that failed: a TCP connect that times out is the link (AWDL), a TLS
         # handshake that does is the peer refusing us.
         t0 = time.monotonic()
         sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-        _tune_tcp_socket(sock)
+        tune_tcp(sock)
         sock.settimeout(self.timeout)
+        self._connecting = sock
         try:
             sock.connect((self._raw_ipv6, self.port, 0, self._ifindex))
+            if self.aborted:
+                raise ConnectionAbortedError("cancelled")
         except OSError as exc:
+            self._connecting = None
             sock.close()
             raise OSError(f"TCP connect to port {self.port} failed after "
                           f"{time.monotonic() - t0:.1f} s: {exc}") from exc
         t1 = time.monotonic()
         LOG.debug("TCP connected to port %d in %.2f s", self.port, t1 - t0)
+        tls = sock
         try:
-            self.sock = self._context.wrap_socket(sock, server_hostname=self._raw_ipv6)
+            # wrap_socket() moves the descriptor into the new object: abort() needs that one
+            tls = self._context.wrap_socket(sock, server_hostname=self._raw_ipv6,
+                                            do_handshake_on_connect=False)
+            self._connecting = tls
+            tls.do_handshake()
+            self.sock = tls
         except OSError as exc:
-            sock.close()
+            tls.close()
             raise OSError(f"TLS handshake failed after {time.monotonic() - t1:.1f} s "
                           f"(TCP was up): {exc}") from exc
+        finally:
+            self._connecting = None
         LOG.debug("TLS up in %.2f s (%s)", time.monotonic() - t1, self.sock.version())
 
 
@@ -1023,6 +872,7 @@ class ShareClient:
         self.sender_id = sender_id or secrets.token_hex(6)
         self.timeout = timeout
         self._conn: Optional[_ScopedHTTPSConnection] = None
+        self._aborted = False
         # AWDL peers use ephemeral self-signed certs over link-local AWDL.
         self._ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         self._ssl_ctx.check_hostname = False
@@ -1037,7 +887,17 @@ class ShareClient:
                 pass
             self._conn = None
 
+    def abort(self) -> None:
+        """From another thread: stop what this client is doing, now. The call in progress raises,
+        and no further one starts."""
+        self._aborted = True
+        conn = self._conn
+        if conn is not None:
+            conn.abort()
+
     def _get_conn(self) -> _ScopedHTTPSConnection:
+        if self._aborted:
+            raise ConnectionAbortedError("cancelled")
         if self._conn is None:
             self._conn = _ScopedHTTPSConnection(
                 self.ipv6,
@@ -1076,7 +936,7 @@ class ShareClient:
                 return resp.status, data
             except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError):
                 self.close()
-                if attempt == 1 or not reused:
+                if attempt == 1 or not reused or self._aborted:
                     raise
                 LOG.debug("%s: the kept-alive connection was closed by the peer; new connection", path)
             except (http.client.HTTPException, OSError):
@@ -1097,18 +957,17 @@ class ShareClient:
 
     def ask(self, paths: Sequence[Path]) -> bool:
         """Send POST /Ask with file metadata; return True if receiver accepts."""
-        file_entries: list[dict] = []
-        for raw in paths:
-            p = Path(raw)
-            file_entries.append(
-                {
-                    "FileName": p.name,
-                    "FileType": uti_for_path(p),
-                    "FileBomPath": f"./{p.name}",
-                    "FileIsDirectory": p.is_dir(),
-                    "ConvertMediaFormats": False,
-                }
-            )
+        # No FileSize or TransferID: an iPhone drops the connection at an /Ask that has them
+        file_entries = [
+            {
+                "FileName": name,
+                "FileType": uti_for_path(Path(p)),
+                "FileBomPath": f"./{name}",
+                "FileIsDirectory": Path(p).is_dir(),
+                "ConvertMediaFormats": False,
+            }
+            for p, name in zip(paths, share_names(paths))
+        ]
         req = {
             "SenderID": self.sender_id,
             "SenderComputerName": self.sender_name,
@@ -1130,18 +989,27 @@ class ShareClient:
         fmt "framed": length-prefixed zlib or stored frames (application/x-dvzip, chunked,
         with TotalBytes), streamed directly from disk in O(1) memory.
         fmt "gzip": one gzip stream (older senders' format).
+        progress(done, total) counts bytes of the files, not of the compressed body.
         """
+        total = check_sendable(paths)
+        t0 = time.monotonic()
         if fmt == "gzip":
             archive = pack_share_archive(paths)
             status, _data = self._post("/Upload", archive, "application/x-cpio",
                                        timeout=max(self.timeout, 120.0))
             sent_bytes = len(archive)
         elif fmt == "framed":
-            total = total_paths_size(paths)
-            frames = iter_share_archive_frames(paths)
+            packed = 0
+
+            def _on_raw(n: int) -> None:
+                nonlocal packed
+                packed += n
+                if progress is not None:
+                    progress(min(packed, total), total)
+
             status, sent_bytes = self._post_chunked_stream(
                 "/Upload",
-                frames,
+                iter_share_archive_frames(paths, on_raw=_on_raw),
                 {
                     "User-Agent": "AirDrop/1.0",
                     "TotalBytes": str(total),
@@ -1149,41 +1017,38 @@ class ShareClient:
                     "Connection": "keep-alive",
                 },
                 timeout=max(self.timeout, 300.0),
-                total_hint=total,
-                progress=progress,
             )
         else:
             raise ValueError(f"unknown upload format {fmt!r}")
-        LOG.info("/Upload (%s, %d bytes): HTTP %d", fmt, sent_bytes, status)
+        took = max(time.monotonic() - t0, 1e-3)
+        LOG.info("/Upload (%s, %d bytes of files as %d): HTTP %d after %.1f s (%.1f MB/s)", fmt, total,
+                 sent_bytes, status, took, total / took / 1e6)
+        if status == 507:
+            raise RuntimeError("The other device has not enough free space")
         if status != 200:
             raise RuntimeError(f"/Upload failed with HTTP {status}")
 
-    def _post_chunked_stream(
-        self,
-        path: str,
-        chunks: Iterable[bytes],
-        headers: dict,
-        timeout: float,
-        total_hint: int = 0,
-        progress: Optional[Callable[[int, int], None]] = None,
-    ) -> tuple[int, int]:
-        """Stream an iterable of chunks with Transfer-Encoding: chunked (64 KiB slices)."""
+    def _post_chunked_stream(self, path: str, chunks: Iterable[bytes], headers: dict,
+                             timeout: float) -> tuple[int, int]:
+        """Stream an iterable of chunks with Transfer-Encoding: chunked (64 KiB slices).
+
+        Returns the status and the bytes sent. timeout bounds each stall, not the whole transfer."""
         conn = self._get_conn()
         conn.timeout = timeout
         if conn.sock is not None:
             conn.sock.settimeout(timeout)
         sent = 0
+
+        def _parts():
+            nonlocal sent
+            for frame in chunks:
+                for off in range(0, len(frame), 0x10000):
+                    part = frame[off : off + 0x10000]
+                    yield part
+                    sent += len(part)
+
         try:
-            def _iter():
-                nonlocal sent
-                for frame in chunks:
-                    for off in range(0, len(frame), 0x10000):
-                        part = frame[off : off + 0x10000]
-                        yield part
-                        sent += len(part)
-                        if progress is not None:
-                            progress(sent, max(total_hint, sent))
-            conn.request("POST", path, body=_iter(), headers=headers, encode_chunked=True)
+            conn.request("POST", path, body=_parts(), headers=headers, encode_chunked=True)
             resp = conn.getresponse()
             data = resp.read()
             LOG.debug("%s: HTTP %d, %d bytes, headers %s", path, resp.status, len(data),
@@ -1191,17 +1056,28 @@ class ShareClient:
             if resp.will_close:
                 self.close()
             return resp.status, sent
+        except (ConnectionResetError, BrokenPipeError, http.client.RemoteDisconnected) as exc:
+            status = None if self._aborted else self._early_status(conn)
+            self.close()
+            if status is not None:
+                return status, sent
+            raise ConnectionResetError(
+                f"the other device closed the connection after {sent / 1e6:.1f} MB") from exc
         except (http.client.HTTPException, OSError):
             self.close()
             raise
 
-    def _post_chunked(self, path: str, body: bytes, headers: dict, timeout: float,
-                      progress: Optional[Callable[[int, int], None]] = None) -> int:
-        """POST `body` with Transfer-Encoding: chunked (64 KiB chunks)."""
-        status, _sent = self._post_chunked_stream(
-            path, [body], headers, timeout, total_hint=len(body), progress=progress
-        )
-        return status
+    @staticmethod
+    def _early_status(conn: _ScopedHTTPSConnection) -> Optional[int]:
+        """The answer of a receiver that refused in the middle of the upload (disk full, bad
+        archive) and hung up; it may still be readable."""
+        try:
+            conn.sock.settimeout(2.0)
+            head = conn.sock.recv(4096)
+        except (OSError, AttributeError):
+            return None
+        m = re.match(rb"HTTP/1\.[01] (\d{3})", head)
+        return int(m.group(1)) if m else None
 
     def send_files(self, paths: Sequence[Path], fmt: str = "framed",
                    on_asking: Optional[Callable[[dict], None]] = None,
@@ -1209,6 +1085,7 @@ class ShareClient:
         """Execute full Discover -> Ask -> Upload flow.
 
         on_asking(discover_reply) is called before the /Ask (the receiver now shows its prompt)."""
+        check_sendable(paths)  # before anyone gets a prompt for files that cannot go
         try:
             info = self.discover()
             LOG.info("/Discover: %s", {k: v for k, v in info.items() if not isinstance(v, (bytes, bytearray))})
