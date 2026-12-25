@@ -484,7 +484,7 @@ class AwdlWindow(Adw.ApplicationWindow):
         page.add(nearby)
 
         clip_group = Adw.PreferencesGroup(title="Shared Clipboard")
-        self.clip_row = Adw.SwitchRow(title="Copy There, Paste Here")
+        self.clip_row = Adw.SwitchRow(title="Copy on One, Paste on Another")
         self.clip_handler = self.clip_row.connect(
             "notify::active", lambda row, _p: self.app.clipboard.set_on(row.get_active()))
         clip_group.add(self.clip_row)
@@ -498,6 +498,14 @@ class AwdlWindow(Adw.ApplicationWindow):
         self.clip_apple_row.add_suffix(self.clip_import)
         self.clip_apple_row.add_suffix(self.clip_forget)
         clip_group.add(self.clip_apple_row)
+        self.clip_pair_row = Adw.ActionRow(
+            title="Pair a Mac", subtitle="Both ways: text, pictures and files. Needs a small helper on the Mac.")
+        pair_btn = Gtk.Button(label="Pair…", valign=Gtk.Align.CENTER)
+        pair_btn.connect("clicked", self._on_clip_pair)
+        self.clip_pair_row.add_suffix(pair_btn)
+        clip_group.add(self.clip_pair_row)
+        self.clip_group, self.clip_devs = clip_group, {}
+        self.pair_dialog: Optional[Adw.AlertDialog] = None
         page.add(clip_group)
 
         disp_group = Adw.PreferencesGroup(title="Wireless Second Display")
@@ -887,6 +895,79 @@ class AwdlWindow(Adw.ApplicationWindow):
             "Paste what you copy on an iPhone, iPad or Mac. Needs files from a Mac of yours; see the README.")
         self.clip_import.set_visible(not st["apple"])
         self.clip_forget.set_visible(st["apple"])
+        paired = {d["id"]: d for d in st["paired"]}
+        for ident in [i for i in self.clip_devs if i not in paired]:
+            self.clip_group.remove(self.clip_devs.pop(ident))
+        for ident, dev in paired.items():
+            row = self.clip_devs.get(ident)
+            if row is None:
+                row = self.clip_devs[ident] = Adw.ActionRow(title=esc(dev["name"]))
+                remove = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER,
+                                    tooltip_text="Stop sharing the clipboard with this Mac")
+                remove.add_css_class("flat")
+                remove.connect("clicked", lambda _b, i=ident: self.app.clipboard.remove_device(i))
+                row.add_suffix(remove)
+                self.clip_group.add(row)
+            row.set_subtitle("Off" if not st["on"] else "Connected" if dev["online"] else "Not reachable")
+
+    PAIR_COMMAND = "curl -fsSL https://raw.githubusercontent.com/m0d16l14n1/aurora-awdl/main/mac/install.sh | bash"
+
+    def _show_pair_dialog(self, dlg: Optional[Adw.AlertDialog]) -> None:
+        """One at a time; None: only close it."""
+        old, self.pair_dialog = self.pair_dialog, dlg
+        if old is not None:
+            old.force_close()
+        if dlg is not None:
+            dlg.present(self)
+
+    def _on_clip_pair(self, _b) -> None:
+        dlg = Adw.AlertDialog(heading="Pair a Mac", body=(
+            "On the Mac, in the same network as this computer, open Terminal and run the command below. It is "
+            "also in the README on github.com/m0d16l14n1/aurora-awdl, to copy it there. It installs the helper "
+            "and then looks for this computer."))
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        cmd = Gtk.Label(label=self.PAIR_COMMAND, selectable=True, wrap=True, wrap_mode=Pango.WrapMode.CHAR, xalign=0)
+        cmd.add_css_class("monospace")
+        plain = Pango.AttrList()
+        plain.insert(Pango.attr_insert_hyphens_new(False))  # they would be typed as well
+        cmd.set_attributes(plain)
+        wait = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER)
+        wait.append(Adw.Spinner())
+        wait.append(Gtk.Label(label="Waiting for the Mac"))
+        box.append(cmd)
+        box.append(wait)
+        dlg.set_extra_child(box)
+        dlg.add_response("close", "Cancel")
+        dlg.set_close_response("close")
+
+        def closed(d, _r) -> None:
+            if self.pair_dialog is d:
+                self.pair_dialog = None
+                self.app.clipboard.close_pairing()
+        dlg.connect("response", closed)
+        self._show_pair_dialog(dlg)
+        self.app.clipboard.open_pairing()
+
+    def ask_pair(self, name: str, code: str) -> None:
+        dlg = Adw.AlertDialog(heading=f"Pair with “{name}”?", body="Does the Mac show the same number?")
+        digits = Gtk.Label(label=f"{code[:3]} {code[3:]}")
+        digits.add_css_class("title-1")
+        dlg.set_extra_child(digits)
+        dlg.add_response("no", "Cancel")
+        dlg.add_response("yes", "Same Number")
+        dlg.set_response_appearance("yes", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_close_response("no")
+
+        def answered(d, response: str) -> None:
+            if self.pair_dialog is d:
+                self.pair_dialog = None
+                self.app.clipboard.pair_answer(response == "yes")
+        dlg.connect("response", answered)
+        self._show_pair_dialog(dlg)
+
+    def pair_ended(self, name: str, why: str) -> None:
+        self._show_pair_dialog(None)
+        self.toasts.add_toast(Adw.Toast(title=esc(f"Paired with {name}" if name else why), timeout=5))
 
     def _on_clip_import(self, _b) -> None:
         def done(what: str, why: str) -> None:
@@ -1146,7 +1227,9 @@ class AwdlApp(Adw.Application):
         self.clipboard = ClipboardService(
             on_copy=lambda who, what: GLib.idle_add(self._on_copied, who, what),
             on_notice=lambda text: GLib.idle_add(self._on_clip_notice, text),
-            on_state=lambda: GLib.idle_add(self._on_clip_state))
+            on_state=lambda: GLib.idle_add(self._on_clip_state),
+            on_pair=lambda name, _kind, code: GLib.idle_add(lambda: self.win.ask_pair(name, code) and False),
+            on_pair_end=lambda name, why: GLib.idle_add(lambda: self.win.pair_ended(name, why) and False))
         self.win = AwdlWindow(self)
         self._on_clip_state()
         self.clipboard.start()

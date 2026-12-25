@@ -59,6 +59,9 @@ class FakeClip:
         raw = self.content.get("text/plain")
         return None if raw is None else raw.decode()
 
+    def is_secret(self, sel):
+        return False
+
     def copy_here(self, hub, text):
         self.content, self.serial = {"text/plain": text.encode()}, self.serial + 1
         hub.local_change(self.selection())

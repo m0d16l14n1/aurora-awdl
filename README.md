@@ -24,9 +24,10 @@ Wi-Fi link) and Bluetooth Low Energy.
     1-click **Copy** button on every received transfer.
   - **Send Clipboard** sends copied files (Dolphin/file manager), screenshots/images (lands in
     iOS/macOS Photos), URLs (opens in Safari), or plain text.
-- **Copy there, paste here:** what you copy on an iPhone, iPad or Mac of your own is on the clipboard
-  here a moment later: text, pictures and files, with nothing to install on them. Needs your Apple
-  account's identity files from a Mac; see [Shared clipboard](#shared-clipboard).
+- **Copy on one, paste on the other:** share the clipboard with a Mac both ways: text, pictures, files
+  and folders. Needs a small helper on the Mac and one pairing, no Apple account. What you copy on an
+  iPhone, iPad or Mac can also be pasted here with nothing installed on them, if you bring your Apple
+  account's identity files from a Mac. See [Shared clipboard](#shared-clipboard).
 - **Wireless Second Display (Sidecar-like, no Apple ID required):** creates a native KDE Plasma 6
   virtual monitor (`RemoteDesktop` + `ScreenCast` PipeWire portal) secured by a one-time 256-bit
   pairing token (`HttpOnly; SameSite=Strict` cookie), pushed to an iPad over AWDL with Direct Touch,
@@ -48,7 +49,7 @@ curl -fsSL https://raw.githubusercontent.com/m0d16l14n1/aurora-awdl/main/install
 ```
 
 It installs the dependencies (Python 3 with PyGObject, GTK 4, libadwaita, iproute2, openssl, BlueZ,
-polkit), the code into `/usr/lib/aurora-awdl` (including vendored `aioquic` when present), the
+polkit, fuse3), the code into `/usr/lib/aurora-awdl` (including vendored `aioquic` when present), the
 `aurora-awdl`, `aurora-awdld`, `aurora-awdl-gtk` and `aurora-awdl-applet-ctl` commands, the
 service, D-Bus and polkit files, the app entry, the autostart entry, the native KDE Plasma 6 system
 tray plasmoid (`/usr/share/plasma/plasmoids/org.aurora.awdl`), symbolic icons, and the udev rule
@@ -82,6 +83,10 @@ not with this script.
   `aurora_awdl/companion/`)**: the service of the session, the asking side of Apple's shared clipboard, a
   Wayland data-control client (no polling, no focus, content made when it is pasted), and the protocol
   core of [omclip](https://github.com/bydash-xyz/omclip) (MIT).
+- **Shared clipboard with a paired Mac (`aurora_awdl/clipshare.py`, `cliplink.py`, `clippair.py`,
+  `clipcopy.py`, `clipfs.py`, `mac/`)**: the Linux side, the side of the Mac (Python 3.9, standard library
+  only), pairing and pinned TLS, what a copy is made of, and a FUSE folder whose files come over the
+  network when they are read.
 - **AirPlay (`aurora_awdl/airplay.py`)**: AWDL + LAN AirPlay discovery, `/server-info`, `/photo`,
   `/play` with HTTP Range serving, and AirPlay target receiver + BLE beacon.
 - **Wireless Second Display (`aurora_awdl/sidecar.py`)**: KDE Plasma 6 `RemoteDesktop` +
@@ -111,6 +116,7 @@ aurora-awdl handoff scan --duration 15
 aurora-awdl handoff push-url https://example.com
 
 # Shared clipboard (the AWDL app does the same while it runs)
+aurora-awdl clipboard pair
 aurora-awdl clipboard import ~/from-my-mac
 aurora-awdl clipboard run
 
@@ -190,8 +196,40 @@ transfer, with MAC addresses removed. Leave out file names and device names.
 
 ## Shared clipboard
 
-Copy on your iPhone, iPad or Mac, paste here. The devices are found on the local network and over
-AWDL; both ways work with nothing installed on them. They answer only a device of their own account,
+There are two ways, and they can be used together. Both need a desktop with the data-control protocol
+(Plasma, Hyprland, Sway; not GNOME so far). What a password manager copies is not told to anybody.
+Something you copied meanwhile is not replaced by an older copy of a device that comes back.
+
+### Both ways with a Mac
+
+1. Here: **Shared Clipboard > Pair a Mac** in the AWDL window (or `aurora-awdl clipboard pair`).
+2. On the Mac, in the same network, in Terminal:
+
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/m0d16l14n1/aurora-awdl/main/mac/install.sh | bash
+   ```
+
+3. Both show a number of six digits. If it is the same one, say so on both.
+
+From then on, copy on one and paste on the other.
+
+- Text is there at once, a picture as soon as it has come over. Files and folders copied on the Mac can be
+  pasted here at any size: they come over while you paste. Finder cannot wait like that, so files copied here
+  are sent to the Mac when you copy them, up to 200 MB; for more, use AirDrop.
+- The helper needs macOS with Python 3.9 or newer; Apple's Command Line Tools have it, and the installer asks
+  for them if they are missing. It runs as you, starts at login, and is in `~/.local/share/aurora-clip`.
+  macOS may ask to let `python3` use the local network, and to let it read a folder like Documents when you
+  copy files from there. If the Mac stays "Not reachable", look for `python3` in System Settings > Privacy &
+  Security > Local Network.
+- `python3 ~/.local/share/aurora-clip/mac/aurora-clip.py status` on the Mac tells how it is going, its log is
+  `~/Library/Logs/aurora-clip.log`. To remove it, run the command above with `| bash -s -- --uninstall`.
+- The Mac calls this computer (TCP port 8774, or another one if that is taken; found over mDNS), and only
+  while there is a paired device does anything listen. All of it is TLS with the two certificates that
+  were compared when you paired. A firewall here has to let that port and mDNS (UDP 5353) in.
+
+### From an iPhone, iPad or Mac, with nothing installed there
+
+The devices are found on the local network and over AWDL. They answer only a device of their own account,
 so this needs that account's identity in files that you bring from a Mac of yours:
 
 | File | For |
@@ -209,12 +247,10 @@ like a password: whoever has them can read the clipboard of your devices.
 - A copy arrives within 2 seconds while a device is in use and within 15 after a quiet time. While
   Receiving is on, Bluetooth tells us at once.
 - Up to 200 MB is fetched when you copy, so pasting is instant. More than that: use AirDrop.
-- What a password manager copies keeps its mark, so that clipboard managers do not store it.
-- Something you copied here meanwhile is not replaced by an older copy of a device that comes back.
-- It needs a desktop with the data-control protocol (Plasma, Hyprland, Sway; not GNOME so far) and pauses
-  while the screen is locked.
+- What a password manager copied there keeps its mark, so that clipboard managers here do not store it.
+- It pauses while the screen is locked.
 - The other way round, from here to an Apple device, is not possible like this: they only ask
-  devices that their account knows. Use **Send Clipboard**.
+  devices that their account knows. Pair the Mac, or use **Send Clipboard**.
 
 ## Packaging
 
@@ -231,7 +267,8 @@ python3 -m unittest discover -s tests -v
 ```
 
 The tests need no radio, no root and no Apple device: transfers over HTTPS and HTTP/3, archives,
-mDNS, BLE parsing, trust, the shared clipboard (in a KWin of its own, if there is one), the AirPlay
+mDNS, BLE parsing, trust, the shared clipboard (in a KWin of its own, if there is one, and with both ends
+of a paired Mac, whose pasteboard is a stand-in), the AirPlay
 and second-display servers, and (`test_service.py`, in a
 network namespace of its own) the service driven over D-Bus: sending folders, declining, cancelling
 and switching off and on.

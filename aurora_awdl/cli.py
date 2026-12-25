@@ -761,11 +761,39 @@ def cmd_handoff(args: argparse.Namespace) -> int:
     return 2
 
 
+def _clipboard_pair(folder: Path) -> int:
+    from .clipshare import ClipShare
+
+    asked: queue.SimpleQueue = queue.SimpleQueue()
+    share = ClipShare(folder, None, folder / "pasted")
+    share.on_pair = lambda name, _kind, code: asked.put((name, code))
+    share.on_pair_end = lambda dev, why: asked.put((dev, why))
+    share.start()
+    try:
+        share.open_pairing()
+        print("Waiting for the Mac. Run there: python3 ~/.local/share/aurora-clip/mac/aurora-clip.py pair\n"
+              "(or, to install the helper, the command in the README)")
+        name, code = asked.get()
+        if name is None:
+            print(code)
+            return 1
+        same = input(f"Does “{name}” show {code[:3]} {code[3:]}? [y/N] ").strip().lower() in ("y", "yes")
+        share.answer(same)
+        dev, why = asked.get()
+        print(f"Paired with {dev['name']}. Restart the AWDL app if it is running." if dev else why)
+        return 0 if dev else 1
+    except KeyboardInterrupt:
+        return 1
+    finally:
+        share.stop()
+
+
 def cmd_clipboard(args: argparse.Namespace) -> int:
     from . import appleclip
     from .clipboard import ClipboardService, LockWatch, Settings, config_dir
+    from .clippair import Devices
 
-    folder = config_dir() / "apple"
+    folder, paired = config_dir() / "apple", config_dir() / "paired"
     if args.clipboard_cmd == "import":
         what = appleclip.import_identity(args.folder, folder)
         print(f"Imported: {what} from your devices can be pasted here. Restart the AWDL app if it is running.")
@@ -778,7 +806,18 @@ def cmd_clipboard(args: argparse.Namespace) -> int:
         setup = appleclip.look_up_setup(folder)
         print(f"Shared clipboard: {'on' if Settings(config_dir() / 'settings.json')['on'] else 'off'}")
         print(f"Apple account: {setup.error or setup.warning or 'text, pictures and files'}")
+        for d in Devices(paired / "devices.json").all():
+            print(f"Paired: {d['name']} ({d['id'][:16]})")
         return 0
+    if args.clipboard_cmd == "unpair":
+        devs = Devices(paired / "devices.json")
+        hits = [d for d in devs.all() if args.device in (d["name"], d["id"][:16], d["id"])]
+        for d in hits:
+            devs.remove(d["id"])
+            print(f"Removed {d['name']}")
+        return 0 if hits else 1
+    if args.clipboard_cmd == "pair":
+        return _clipboard_pair(paired)
 
     from gi.repository import GLib
     loop = GLib.MainLoop()
@@ -959,13 +998,16 @@ def build_parser() -> argparse.ArgumentParser:
     ho_d.add_argument("--passphrase", default="", help="Shared HMAC passphrase for peer authentication")
     ho_d.add_argument("--no-clipboard", action="store_true", help="Do not watch local clipboard")
 
-    p_clip = sub.add_parser("clipboard", help="Paste here what was copied on an iPhone, iPad or Mac")
+    p_clip = sub.add_parser("clipboard", help="Share the clipboard with your iPhone, iPad or Mac")
     clip_sub = p_clip.add_subparsers(dest="clipboard_cmd", required=True)
     clip_sub.add_parser("run", help="Share the clipboard without the AWDL window (which does it too)")
     clip_sub.add_parser("status", help="What is set up")
     clip_imp = clip_sub.add_parser("import", help="Take over your Apple account's files, brought from your Mac")
     clip_imp.add_argument("folder", type=Path)
     clip_sub.add_parser("forget", help="Remove these files from this computer")
+    clip_sub.add_parser("pair", help="Pair a Mac that has the helper, to share the clipboard both ways")
+    clip_unpair = clip_sub.add_parser("unpair", help="Stop sharing with a paired Mac")
+    clip_unpair.add_argument("device", help="Its name, or the number that status shows")
 
     p_disp = sub.add_parser("display", help="Companion discovery and Wireless Second Display (Sidecar-style)")
     disp_sub = p_disp.add_subparsers(dest="display_cmd", required=True)
