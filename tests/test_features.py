@@ -102,7 +102,7 @@ class StreamingAndMultiPeerTests(unittest.TestCase):
                 bind_ipv6="::1", port=0, ifindex=0, receive_dir=recv_dir,
                 computer_name="Receiver", model_name="MacBookAir",
                 ask_callback=lambda _o: True, cert_dir=root / "tls",
-                on_upload_start=lambda uid, _r, _tot, _c: starts.append(uid),
+                on_upload_start=lambda uid, _r, _tot, _c, _ask: starts.append(uid),
                 on_upload_progress=lambda _uid, _r, done, _tot: prog_bytes.append(done),
                 on_upload_end=lambda uid, _r, ok, _e: ends.append((uid, ok)),
             )
@@ -136,7 +136,7 @@ class StreamingAndMultiPeerTests(unittest.TestCase):
                 bind_ipv6="::1", port=0, ifindex=0, receive_dir=recv_dir,
                 computer_name="Receiver", model_name="MacBookAir",
                 ask_callback=lambda _o: True, cert_dir=root / "tls",
-                on_upload_start=lambda uid, _r, _t, _c: (lock.acquire(), upload_ids.append(uid), lock.release()),
+                on_upload_start=lambda uid, _r, _t, _c, _ask: (lock.acquire(), upload_ids.append(uid), lock.release()),
             )
             server.start()
             expected_hashes: set[str] = set()
