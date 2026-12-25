@@ -208,9 +208,14 @@ def render_status_icon_argb(visual: str, size: int = 32) -> bytes:
 class MenuItem:
     def __init__(self, label: str = "", action: Optional[Callable[[], None]] = None, *,
                  separator: bool = False, check: Optional[bool] = None, enabled: bool = True,
-                 icon: str = "") -> None:
+                 icon: str = "", about: str = "") -> None:
         self.label, self.action, self.separator = label, action, separator
         self.check, self.enabled, self.icon = check, enabled, icon
+        self.about = about  # what the action acts on, where the label does not tell
+
+    def same_as(self, other: "MenuItem") -> bool:
+        return all(getattr(self, k) == getattr(other, k)
+                   for k in ("label", "separator", "check", "enabled", "icon", "about"))
 
     def props(self) -> dict:
         if self.separator:
@@ -232,6 +237,8 @@ class Tray:
         self.app = app
         self.conn: Optional[Gio.DBusConnection] = None
         self.items: list[MenuItem] = []
+        self.first_id = 1  # the menu ID of items[0]
+        self._told: Optional[tuple] = None  # the _status() the panel last heard of
         self.revision = 1
         self.registered = False
         self.icon_dir = ""
@@ -313,7 +320,9 @@ class Tray:
         return "Active", ICON_ON, "on", "On · Receiving Off"
 
     def rebuild(self) -> None:
-        """Rebuild the menu and icon from the app's state; call after every change."""
+        """Rebuild the menu and icon from the app's state; call after every change. The panel hears
+        of it only if something it shows is different: a transfer reports progress four times a
+        second, and an open menu that is replaced that often cannot be used."""
         st = self.app.tray_state()
         on = bool(st.get("enabled"))
         usable = st.get("available", True) and st.get("status") not in ("unavailable",)
@@ -340,8 +349,8 @@ class Tray:
                 files = o.get("files") or []
                 what = files[0].get("name", "a file") if len(files) == 1 else f"{len(files)} items"
                 items.append(MenuItem(plain(f"{sender}: {what}"), None, enabled=False))
-                items.append(MenuItem("Accept", lambda oid=o["id"]: self.app.answer(oid, True)))
-                items.append(MenuItem("Decline", lambda oid=o["id"]: self.app.answer(oid, False)))
+                items.append(MenuItem("Accept", lambda oid=o["id"]: self.app.answer(oid, True), about=o["id"]))
+                items.append(MenuItem("Decline", lambda oid=o["id"]: self.app.answer(oid, False), about=o["id"]))
         peers = self.app.tray_peers() if on else []
         if peers:
             items.append(MenuItem(separator=True))
@@ -349,15 +358,27 @@ class Tray:
             more = f" and {len(peers) - 3} more" if len(peers) > 3 else ""
             items.append(MenuItem(plain(f"Nearby: {names}{more}"), self.app.show_window))
         items += [MenuItem(separator=True), MenuItem("Quit", self.app.quit_tray)]
-        self.items = items
-        self.revision += 1
+        same = len(items) == len(self.items) and all(a.same_as(b) for a, b in zip(items, self.items))
+        if not same:
+            # New IDs for a new menu: a click on the menu as it was a moment ago then does nothing,
+            # instead of hitting what has moved there (Accept of somebody else's request)
+            self.first_id += len(self.items)
+            self.items = items
+            self.revision += 1
+        status = self._status()
+        news, self._told = status != self._told, status
         if self.conn is None:
             return
-        self._emit_menu("LayoutUpdated", GLib.Variant("(ui)", (self.revision, 0)))
-        status, _icon, _visual, _tip = self._status()
-        for sig in ("NewIcon", "NewAttentionIcon", "NewToolTip"):
-            self._emit_item(sig, None)
-        self._emit_item("NewStatus", GLib.Variant("(s)", (status,)))
+        if not same:
+            self._emit_menu("LayoutUpdated", GLib.Variant("(ui)", (self.revision, 0)))
+        if news:
+            for sig in ("NewIcon", "NewAttentionIcon", "NewToolTip"):
+                self._emit_item(sig, None)
+            self._emit_item("NewStatus", GLib.Variant("(s)", (status[0],)))
+
+    def _item(self, menu_id: int) -> Optional[MenuItem]:
+        i = menu_id - self.first_id
+        return self.items[i] if 0 <= i < len(self.items) else None
 
     def _emit_item(self, name: str, params) -> None:
         try:
@@ -405,7 +426,7 @@ class Tray:
     def _layout(self, depth: int):
         children = []
         if depth != 0:
-            for i, it in enumerate(self.items, start=1):
+            for i, it in enumerate(self.items, start=self.first_id):
                 children.append(GLib.Variant("(ia{sv}av)", (i, it.props(), [])))
         root = {"children-display": GLib.Variant("s", "submenu")}
         return (0, root, children)
@@ -423,20 +444,20 @@ class Tray:
             parent, depth, _names = params.unpack()
             if parent == 0:
                 layout = self._layout(depth)
-            elif 1 <= parent <= len(self.items):
-                layout = (parent, self.items[parent - 1].props(), [])
+            elif self._item(parent) is not None:
+                layout = (parent, self._item(parent).props(), [])
             else:
                 inv.return_dbus_error("com.canonical.dbusmenu.Error.UnknownId", f"no item {parent}")
                 return
             inv.return_value(GLib.Variant("(u(ia{sv}av))", (self.revision, layout)))
         elif method == "GetGroupProperties":
             ids, _names = params.unpack()
-            ids = ids or list(range(1, len(self.items) + 1))
-            out = [(i, self.items[i - 1].props()) for i in ids if 1 <= i <= len(self.items)]
+            ids = ids or list(range(self.first_id, self.first_id + len(self.items)))
+            out = [(i, self._item(i).props()) for i in ids if self._item(i) is not None]
             inv.return_value(GLib.Variant("(a(ia{sv}))", (out,)))
         elif method == "GetProperty":
             i, name = params.unpack()
-            props = self.items[i - 1].props() if 1 <= i <= len(self.items) else {}
+            props = self._item(i).props() if self._item(i) is not None else {}
             if name not in props:
                 inv.return_dbus_error("com.canonical.dbusmenu.Error.UnknownProperty", name)
                 return
@@ -460,9 +481,9 @@ class Tray:
             inv.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
 
     def _event(self, i: int, event: str) -> bool:
-        if not 1 <= i <= len(self.items):
+        it = self._item(i)
+        if it is None:
             return False
-        it = self.items[i - 1]
         if event == "clicked" and it.action is not None and it.enabled:
             GLib.idle_add(lambda: (it.action(), False)[1])
         return True

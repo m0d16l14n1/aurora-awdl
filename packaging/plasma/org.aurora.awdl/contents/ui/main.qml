@@ -97,10 +97,6 @@ PlasmoidItem {
         execSource.connectSource(full);
     }
 
-    function refresh() {
-        runCtl("status");
-    }
-
     function peerTransfers(peerName) {
         let outT = null, inT = null;
         const list = st.transfers || [];
@@ -116,22 +112,51 @@ PlasmoidItem {
         return { outT: outT, inT: inT };
     }
 
+    // One `aurora-awdl-applet-ctl wait` at a time: it ends when there is something new to show, so
+    // nothing runs while nothing happens. Progress in bytes only counts while the popup is open.
+    property string waiting: ""
+    property int waitSerial: 0
+
+    function watch() {
+        const old = waiting;
+        waitSerial += 1;
+        waiting = "/usr/bin/aurora-awdl-applet-ctl wait " + (st.rev || "none") + (expanded ? " open " : " closed ") + waitSerial;
+        if (old !== "") waitSource.disconnectSource(old);
+        waitSource.connectSource(waiting);
+    }
+
+    Plasma5Support.DataSource {
+        id: waitSource
+        engine: "executable"
+        connectedSources: []
+        onNewData: (sourceName, data) => {
+            if (sourceName !== root.waiting) return;
+            root.waiting = "";
+            disconnectSource(sourceName);
+            let ok = false;
+            try {
+                const parsed = JSON.parse((data["stdout"] || "").trim());
+                if (parsed && parsed.error === undefined) {
+                    root.st = parsed;
+                    ok = true;
+                }
+            } catch (e) {}
+            // A pause after a failure, or a broken installation would start processes without end
+            rewatch.interval = ok ? 50 : 10000;
+            rewatch.restart();
+        }
+    }
+
     Timer {
-        id: pollTimer
-        interval: root.expanded ? 1200 : 4000
+        id: rewatch
+        interval: 50
         running: true
-        repeat: true
-        triggeredOnStart: true
-        onTriggered: root.refresh()
+        onTriggered: root.watch()
     }
 
     onExpandedChanged: {
-        if (expanded) {
-            if (isOn) runCtl("browse 1");
-            refresh();
-        } else {
-            if (isOn) runCtl("browse 0");
-        }
+        if (isOn) runCtl("browse " + (expanded ? "1" : "0"));
+        watch();
     }
 
     compactRepresentation: MouseArea {
