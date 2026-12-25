@@ -573,6 +573,7 @@ class TestHttpsTransferLoopback(unittest.TestCase):
                     timeout=10.0,
                     context=client._ssl_ctx,
                 )
+                server.uploads.grant("::1")  # what an accepted /Ask does
                 try:
                     conn.request(
                         "POST",
@@ -743,6 +744,7 @@ class UploadStallTests(unittest.TestCase):
         server = ShareServer(bind_ipv6="::1", port=0, ifindex=0, receive_dir=root / "recv",
                                computer_name="R", cert_dir=root / "tls")
         server.start()
+        server.uploads.grant("::1")  # what an accepted /Ask does
         return server
 
     def _upload_head(self, body_len_hint: int = 0) -> bytes:
@@ -981,6 +983,7 @@ class QuicTransferLoopback(unittest.TestCase):
                                   ask_callback=lambda o: True, on_received=None, keep_failed_dir=None)
             server = ShareQuicServer("::1", "lo", 0, cert, key, ctx, log_dir=root / "h3")
             server.start()
+            ctx.uploads.grant("::1")  # what an accepted /Ask does
             try:
                 sess = H3Session("::1", "lo", server.actual_port)
                 c = sess._client

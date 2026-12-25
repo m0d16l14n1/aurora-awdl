@@ -1,0 +1,286 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""aurora-awdld over a real D-Bus, talking to a second engine over a veth pair.
+
+Needs no root and no container: the module runs itself again in new user, network and mount
+namespaces with a session bus of its own, where a veth pair stands in for the radio. Skipped
+where user namespaces or PyGObject are missing.
+
+    python3 -m unittest tests.test_service
+"""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+INSIDE = os.environ.get("AWDL_TEST_NS") == "1"
+SETUP = """
+mount -t sysfs sysfs /sys  # the interfaces of this namespace
+ip link set lo up
+ip link add awdl0 address 02:aa:00:00:00:01 type veth peer name awdlb address 02:bb:00:00:00:02
+for i in awdl0 awdlb; do echo 0 > /proc/sys/net/ipv6/conf/$i/accept_dad; ip link set $i up; done
+exec dbus-run-session -- "$0" -W ignore -m unittest -v tests.test_service
+"""
+
+
+def _missing() -> str:
+    for tool in ("unshare", "ip", "dbus-run-session", "openssl"):
+        if not shutil.which(tool):
+            return f"{tool} not installed"
+    try:
+        from gi.repository import Gio  # noqa: F401
+    except ImportError:
+        return "PyGObject not installed"
+    probe = subprocess.run(["unshare", "-rUmn", "ip", "link", "add", "x", "type", "veth"], capture_output=True)
+    return "" if probe.returncode == 0 else "no unprivileged user namespaces"
+
+
+@unittest.skipIf(INSIDE, "this is the run inside")
+class InNamespace(unittest.TestCase):
+    def test_service(self):
+        why = _missing()
+        if why:
+            self.skipTest(why)
+        env = {**os.environ, "AWDL_TEST_NS": "1", "AURORA_AWDL_BUS": "session"}
+        res = subprocess.run(["unshare", "-rUmn", "sh", "-ec", SETUP, sys.executable], env=env, cwd=ROOT,
+                             capture_output=True, text=True, timeout=240)
+        self.assertEqual(res.returncode, 0, f"\n{res.stdout[-3000:]}\n{res.stderr[-6000:]}")
+
+
+def digest(path: Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def tree(top: Path) -> dict:
+    return {str(p.relative_to(top)): (digest(p) if p.is_file() else "") for p in sorted(top.rglob("*"))}
+
+
+@unittest.skipUnless(INSIDE, "runs inside the namespace")
+class ServiceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.addClassCleanup(cls.clean_up)
+        cls.daemon = cls.peer = None
+        from gi.repository import Gio
+        from aurora_awdl.engine import Engine
+        cls.tmp = tempfile.TemporaryDirectory(prefix="awdl-service-")
+        cls.dir = Path(cls.tmp.name)
+        cls.state = cls.dir / "state"
+        (cls.state / "outgoing").mkdir(parents=True)
+        (cls.state / "outgoing" / "left-over").write_text("from a run that was killed")
+        cls.log = open(cls.dir / "daemon.log", "w+")
+        cls.daemon = subprocess.Popen(
+            [sys.executable, "-W", "ignore", "-m", "aurora_awdl.daemon", "--session-bus", "--no-ble", "--no-polkit",
+             "--no-neighbors", "--quiet-start", "0", "--state-dir", str(cls.state), "--name", "Aurora Air", "-v"],
+            stdout=cls.log, stderr=subprocess.STDOUT, cwd=ROOT)
+        cls.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        cls.accept = True
+        cls.events = []
+
+        def emit(kind, payload):
+            cls.events.append((kind, payload))
+            if kind == "offer" and cls.accept is not None:
+                threading.Timer(0.1, lambda: cls.peer.answer(payload["id"], cls.accept)).start()
+        cls.peer = Engine(emit=emit, ifname="awdlb", computer_name="Test iPhone", model="iPhone", ble=False,
+                          quiet_start=0, neighbors=False, staging_dir=cls.dir / "peer-in",
+                          cert_dir=cls.dir / "peer-tls", trust_path=cls.dir / "peer-trust.json")
+        cls.wait(lambda: cls.call("GetState"), "the service on the bus")
+        cls.call("SetEnabled", "(b)", True)
+        cls.peer.set_enabled(True)
+        cls.wait(lambda: cls.call("GetState")["enabled"] and cls.peer.enabled, "both ends on", 8)
+        cls.call("SetReceiveMode", "(si)", "everyone", 0)
+        cls.peer.set_receive_mode("everyone", 0)
+        cls.call("Browse", "(b)", True)
+        cls.peer.browse(True)
+        cls.wait(lambda: cls.near() and [p for p in cls.peer.peers() if p["resolved"]], "each sees the other")
+
+    @classmethod
+    def clean_up(cls):
+        if cls.peer is not None:
+            cls.peer.shutdown()
+        if cls.daemon is None:
+            return
+        cls.daemon.terminate()
+        code = cls.daemon.wait(20)
+        cls.log.seek(0)
+        text = cls.log.read()
+        cls.log.close()
+        cls.tmp.cleanup()
+        if code != 0 or "Traceback" in text:
+            raise AssertionError(f"the service ended with {code}:\n{text[-4000:]}")
+
+    @classmethod
+    def call(cls, method, sig=None, *args, fdlist=None):
+        from gi.repository import Gio, GLib
+        name, path = "org.aurora.Awdl1", "/org/aurora/Awdl1"
+        params = GLib.Variant(sig, args) if sig else None
+        if fdlist is not None:
+            out, _ = cls.bus.call_with_unix_fd_list_sync(name, path, name, method, params, None,
+                                                         Gio.DBusCallFlags.NONE, 60000, fdlist, None)
+        else:
+            out = cls.bus.call_sync(name, path, name, method, params, None, Gio.DBusCallFlags.NONE, 60000, None)
+        out = out.unpack() if out is not None else ()
+        return out[0] if len(out) == 1 else out
+
+    @classmethod
+    def wait(cls, pred, what, timeout=30):
+        from gi.repository import GLib
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            try:
+                got = pred()
+            except GLib.Error:
+                got = None
+            if got:
+                return got
+            time.sleep(0.05)
+        cls.log.flush()
+        raise AssertionError(f"timeout waiting for {what}; the service: {cls.call('GetState')}; the peer: "
+                             f"{cls.peer.state()}\n{Path(cls.log.name).read_text()[-3000:]}")
+
+    @classmethod
+    def near(cls):
+        return [p for p in cls.call("GetPeers") if p["resolved"]]
+
+    def ended(self, tid):
+        return self.wait(lambda: next((t for t in self.call("GetTransfers") if t["id"] == tid and
+                                       t["state"] not in ("waiting", "sending", "receiving")), None), f"{tid} to end")
+
+    def send_files(self, paths, break_off=False):
+        from gi.repository import Gio
+        from aurora_awdl import outbox
+        ours, theirs = outbox.socket_pair()
+        fdlist = Gio.UnixFDList()
+        handle = fdlist.append(theirs.fileno())
+        theirs.close()
+
+        def hand_over():
+            with ours:
+                if break_off:
+                    ours.send(b"Dhalf")
+                else:
+                    outbox.offer(ours, paths)
+        t = threading.Thread(target=hand_over)
+        t.start()
+        try:
+            return self.call("SendFiles", "(sh)", self.near()[0]["id"], handle, fdlist=fdlist)
+        finally:
+            t.join()
+
+    def peer_got(self, n=1):
+        """What arrived at the peer in its latest transfer."""
+        got = self.wait(lambda: [t for t in self.peer.transfers() if t["direction"] == "in" and
+                                 t["state"] == "done"][-1:], "the peer to have it")
+        return [Path(p) for p in got[0]["paths"]]
+
+    def test_1_many_files_and_a_folder(self):
+        src = self.dir / "src"
+        (src / "Trip" / "day 1" / "empty").mkdir(parents=True)
+        (src / "Trip" / "day 1" / "a.jpg").write_bytes(os.urandom(300000))
+        (src / "Trip" / "notes.txt").write_text("hello\n" * 100)
+        (src / "Trip" / "secret").symlink_to("/etc/passwd")
+        many = []
+        for i in range(450):  # more than one D-Bus message, or Outbox.HELD_MAX, can carry
+            p = src / f"photo {i}.jpg"
+            p.write_bytes(os.urandom(500 + i))
+            many.append(p)
+        big = src / "video.mov"
+        big.write_bytes(os.urandom(20 << 20))
+        t = self.ended(self.send_files([src / "Trip", *many, big]))
+        self.assertEqual((t["state"], t["error"]), ("done", ""))
+        got = self.peer_got()
+        want = tree(src)
+        del want["Trip/secret"]
+        root = min(got, key=lambda p: len(p.parts)).parent
+        self.assertEqual(tree(root), want)
+        self.wait(lambda: not list((self.state / "outgoing").iterdir()), "the outbox to be emptied")
+        fds = [os.readlink(f) for f in Path(f"/proc/{self.daemon.pid}/fd").iterdir() if f.is_symlink()]
+        self.assertFalse([f for f in fds if "/src/" in f], "descriptors left open")
+
+    def test_2_half_an_offer_sends_nothing(self):
+        from gi.repository import GLib
+        before = len(self.call("GetTransfers"))
+        with self.assertRaisesRegex(GLib.Error, "went away"):
+            self.send_files([], break_off=True)
+        self.assertEqual(len(self.call("GetTransfers")), before)
+
+    def test_3_receive_decline_cancel(self):
+        f = self.dir / "in.bin"
+        f.write_bytes(os.urandom(3 << 20))
+        me = self.peer.peers()[0]["id"]
+        self.peer.send(me, [f])
+        offer = self.wait(lambda: self.call("GetOffers"), "the request")[0]
+        self.assertEqual(offer["sender"], "Test iPhone")
+        self.assertTrue(self.call("Answer", "(sb)", offer["id"], True))
+        t = self.wait(lambda: [t for t in self.call("GetTransfers") if t["direction"] == "in" and
+                               t["state"] == "done"], "it to arrive")[-1]
+        self.assertEqual(digest(t["paths"][0]), digest(f))
+        # declined
+        tid = self.peer.send(me, [f])
+        offer = self.wait(lambda: self.call("GetOffers"), "the second request")[0]
+        self.call("Answer", "(sb)", offer["id"], False)
+        self.wait(lambda: [t for t in self.peer.transfers() if t["id"] == tid and t["state"] == "declined"], "declined")
+        # the sender gives up while the question is open: it goes away
+        tid = self.peer.send(me, [f])
+        self.wait(lambda: self.call("GetOffers"), "the third request")
+        self.peer.cancel(tid)
+        self.wait(lambda: not self.call("GetOffers"), "the request to go away", timeout=10)
+
+    def test_4_cancel_while_they_think(self):
+        type(self).accept = None
+        try:
+            f = self.dir / "out.bin"
+            f.write_bytes(b"x" * 1000)
+            tid = self.send_files([f])
+            self.wait(lambda: self.peer.offers(), "their prompt")
+            t0 = time.monotonic()
+            self.assertTrue(self.call("Cancel", "(s)", tid))
+            self.assertEqual(self.ended(tid)["state"], "cancelled")
+            self.assertLess(time.monotonic() - t0, 3)
+            self.wait(lambda: not self.peer.offers(), "their prompt to go away", timeout=10)
+        finally:
+            type(self).accept = True
+
+    def test_5_text_title_stays_in_its_folder(self):
+        tid = self.call("SendText", "(sss)", self.near()[0]["id"], "hello there", "../../../../tmp/awdl-escape")
+        self.assertEqual(self.ended(tid)["state"], "done")
+        self.assertFalse(Path("/tmp/awdl-escape.txt").exists())
+
+    def test_6_applet_waits(self):
+        def ctl(*args):
+            return subprocess.Popen([sys.executable, "-m", "aurora_awdl.applet_ctl", *args], stdout=subprocess.PIPE,
+                                    text=True, cwd=ROOT)
+        first = json.loads(ctl("wait", "none", "closed").communicate(timeout=10)[0])
+        self.assertTrue(first["enabled"])
+        p = ctl("wait", first["rev"], "closed")
+        with self.assertRaises(subprocess.TimeoutExpired):  # nothing new: it sleeps
+            p.wait(1.5)
+        t0 = time.monotonic()
+        self.call("SetReceiveMode", "(si)", "contacts", 0)
+        now = json.loads(p.communicate(timeout=10)[0])
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(now["receive_mode"], "contacts")
+        self.call("SetReceiveMode", "(si)", "everyone", 0)
+
+    def test_7_off_and_on(self):
+        self.call("SetEnabled", "(b)", False)
+        self.assertFalse(self.call("GetState")["enabled"])
+        for _ in range(3):  # quick changes of mind
+            self.call("SetEnabled", "(b)", True)
+            self.call("SetEnabled", "(b)", False)
+        self.assertFalse(self.call("GetState")["enabled"])
+        self.wait(lambda: not self.call("GetState")["enabled"] and self.call("GetState")["status"] == "off", "off")
+        self.call("SetEnabled", "(b)", True)
+        self.wait(lambda: self.near(), "the peer again")
+
+
+if __name__ == "__main__":
+    unittest.main()

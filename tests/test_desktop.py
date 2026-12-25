@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Unit tests for the desktop service pieces that need no radio: device kinds and the mover."""
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -108,6 +109,35 @@ class MoverTests(unittest.TestCase):
         self.assertEqual((dl / "photo (1).jpg").read_bytes(), b"new")
         self.assertTrue((dl / "Folder" / "x.txt").is_file())
         self.assertEqual(list(box.iterdir()), [])
+
+    def test_across_file_systems(self):
+        """Nothing half copied has the file's name, and what an earlier try left is replaced."""
+        box, dl = Path(self.tmp.name) / "box", self.home / "Downloads"
+        (box / "Folder").mkdir(parents=True)
+        (box / "Folder" / "x.txt").write_text("x")
+        (box / "a.jpg").write_bytes(b"new")
+        dl.mkdir()
+        (dl / "a.jpg").write_bytes(b"old")
+        part = dl / ".awdl-box.part"
+        part.write_bytes(b"ha")
+        rename = os.rename
+
+        def other_fs(a, b):
+            if Path(a).parent == box:
+                raise OSError(errno.EXDEV, "another file system")
+            rename(a, b)
+        with mock.patch.object(mover.os, "rename", other_fs):
+            got = [mover.move_in(e, dl, part) for e in sorted(box.iterdir())]
+            self.assertEqual([p.name for p in got], ["Folder", "a (1).jpg"])
+            self.assertEqual((dl / "a (1).jpg").read_bytes() + (dl / "a.jpg").read_bytes(), b"newold")
+            self.assertEqual(sorted(p.name for p in dl.iterdir()), ["Folder", "a (1).jpg", "a.jpg"])
+            self.assertEqual(list(box.iterdir()), [])
+            (box / "big").write_bytes(b"x")
+            with mock.patch.object(mover, "clone_or_copy", side_effect=OSError(errno.ENOSPC, "full")):
+                with self.assertRaises(OSError):
+                    mover.move_in(box / "big", dl, part)
+            self.assertTrue((box / "big").exists())
+            self.assertEqual(len(list(dl.iterdir())), 3)
 
 
 if __name__ == "__main__":

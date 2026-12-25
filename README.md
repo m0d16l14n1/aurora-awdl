@@ -161,7 +161,7 @@ transfer, with MAC addresses removed. Leave out file names and device names.
   - **Trusted Devices**: manage saved peers, toggle per-device auto-accept, or remove them.
   - **Wireless Second Display**: 1-click **Extend Screen** (KDE Plasma 6 virtual monitor) +
     **Send to Device** (pushes the one-time paired link straight to an iPad over AWDL).
-  - **Recent Transfers**: live progress, Cancel, **Copy** (copies files/photos to the clipboard),
+  - **Recent Transfers**: live progress with speed and time left, Cancel, **Copy** (copies files/photos to the clipboard),
     **Open**, and **Show in Folder**.
 - **KDE Plasma 6 panel popup (`org.aurora.awdl`):**
   - Anchored system-tray popup right next to Wi-Fi and Bluetooth (no separate window needed): toggle
@@ -191,10 +191,13 @@ transfer, with MAC addresses removed. Leave out file names and device names.
 python3 -m unittest discover -s tests -v
 ```
 
-Runs all 65 tests across `tests/test_awdl.py`, `tests/test_desktop.py`, and `tests/test_features.py`
-(streaming archives, simultaneous multi-peer HTTPS and HTTP/3, BLE Continuity, generic mDNS,
-AirPlay Range server, `.webloc`/URL handoff, `TrustStore`, non-EUI-64 neighbor lookup, and
-token-authenticated Wireless Display server).
+The tests need no radio, no root and no Apple device: transfers over HTTPS and HTTP/3, archives,
+mDNS, BLE parsing, trust, the AirPlay and second-display servers, and (`test_service.py`, in a
+network namespace of its own) the service driven over D-Bus: sending folders, declining, cancelling
+and switching off and on.
+
+`tests/bench/bench_transfer.py` measures transfer speed over a link with a chosen delay, loss or
+AWDL-like on/off pattern.
 
 ## End-to-end test (no radio)
 
