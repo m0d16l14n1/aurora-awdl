@@ -1,0 +1,86 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# On a Mac: install (or remove) the clipboard helper, and pair with a computer that runs aurora-awdl.
+#
+#   curl -fsSL https://raw.githubusercontent.com/m0d16l14n1/aurora-awdl/main/mac/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/m0d16l14n1/aurora-awdl/main/mac/install.sh | bash -s -- --uninstall
+#
+# No root. Everything is in ~/.local/share/aurora-clip, ~/Library/Application Support/aurora-clip
+# (this Mac's key and the paired computers), ~/Library/Caches/aurora-clip and one launchd agent.
+set -euo pipefail
+
+main() {
+  local raw=https://raw.githubusercontent.com/m0d16l14n1/aurora-awdl/main
+  local lib="$HOME/.local/share/aurora-clip" label=org.aurora.clip
+  local plist="$HOME/Library/LaunchAgents/$label.plist" log="$HOME/Library/Logs/aurora-clip.log"
+  local files=(aurora_awdl/clipcopy.py aurora_awdl/clippair.py aurora_awdl/cliplink.py aurora_awdl/mdns.py mac/aurora-clip.py)
+  local action=install pair=yes a f src tmp py
+  for a in "$@"; do
+    case "$a" in
+      --uninstall) action=uninstall ;;
+      --no-pair) pair=no ;;
+      *) echo "unknown option: $a" >&2; exit 2 ;;
+    esac
+  done
+  [ "$(uname -s)" = Darwin ] || { echo "This part is for the Mac. On Linux, use install.sh of the project." >&2; exit 1; }
+  [ "$(id -u)" != 0 ] || { echo "Run it as yourself, not as root." >&2; exit 1; }
+
+  launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+  # It returns before the helper has ended, and until then the new one would be refused
+  for _ in $(seq 50); do
+    launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 || break
+    sleep 0.1
+  done
+  if [ "$action" = uninstall ]; then
+    rm -f "$plist" "$log"
+    rm -rf "$lib" "$HOME/Library/Application Support/aurora-clip" "$HOME/Library/Caches/aurora-clip"
+    echo "Removed."
+    return 0
+  fi
+
+  # Apple's own python3 first: macOS knows it, which matters for its permissions. Without the Command
+  # Line Tools /usr/bin/python3 only asks to install them.
+  py=/usr/bin/python3
+  if ! xcode-select -p >/dev/null 2>&1; then
+    py=$(ls /opt/homebrew/bin/python3 /usr/local/bin/python3 2>/dev/null | head -n 1 || true)
+    if [ -z "$py" ]; then
+      echo "This needs Python 3, which comes with Apple's Command Line Tools. macOS asks now whether to"
+      echo "install them; when that is done, run this command again."
+      xcode-select --install 2>/dev/null || true
+      exit 1
+    fi
+  fi
+  "$py" -c 'import sys; sys.exit(sys.version_info < (3, 9))' || { echo "$py is older than 3.9" >&2; exit 1; }
+
+  src=$(cd "$(dirname "${BASH_SOURCE[0]:-/nowhere/x}")/.." 2>/dev/null && pwd || true)
+  tmp=$(mktemp -d)
+  mkdir -p "$tmp/aurora_awdl" "$tmp/mac"
+  : > "$tmp/aurora_awdl/__init__.py"
+  for f in "${files[@]}"; do
+    if [ -n "$src" ] && [ -f "$src/mac/aurora-clip.py" ]; then cp "$src/$f" "$tmp/$f"
+    else curl -fsSL "$raw/$f" -o "$tmp/$f"; fi
+  done
+  mkdir -p "$(dirname "$lib")" "$(dirname "$plist")" "$(dirname "$log")"
+  rm -rf "$lib"
+  mv "$tmp" "$lib"
+
+  cat > "$plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$label</string>
+  <key>ProgramArguments</key><array><string>$py</string><string>-u</string><string>$lib/mac/aurora-clip.py</string><string>run</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>StandardErrorPath</key><string>$log</string>
+</dict></plist>
+PLIST
+  launchctl bootstrap "gui/$(id -u)" "$plist"
+  echo "Installed. It starts at every login. To remove it: the same command with  | bash -s -- --uninstall"
+  [ "$pair" = no ] || "$py" "$lib/mac/aurora-clip.py" pair
+}
+
+# All of it has to be here before any of it runs
+main "$@"
