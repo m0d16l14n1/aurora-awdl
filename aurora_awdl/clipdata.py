@@ -6,16 +6,14 @@ from __future__ import annotations
 import mimetypes
 import os
 from pathlib import Path
-import shutil
-from typing import Callable, Iterable, Optional, Sequence
+from typing import Callable, Sequence
 from urllib.parse import quote, unquote, urlsplit
 
+from .clipcopy import PNG, Shelf
 from .wlclip import SECRET_MIME, TEXT_MIMES, Content, text_content
 
 URI_LIST = "text/uri-list"
 GNOME_FILES = "x-special/gnome-copied-files"
-# The one picture type that every program takes; others are also offered as this
-PNG = "image/png"
 # An image file up to this size is also offered as a picture, for programs that do not take files
 MAX_IMAGE_FILE = 64 * 1000 * 1000
 # A text file up to this size can also be pasted as its text
@@ -95,44 +93,6 @@ def paths_of(uri_list: bytes | str) -> list[Path]:
 def text_size(content: dict[str, Content]) -> int:
     raw = content.get(TEXT_MIMES[0], b"")
     return len(raw) if isinstance(raw, bytes) else 0
-
-
-class Shelf:
-    """A folder for files that came with a copy. They have to be there for as long as they can be pasted,
-    so the last few copies stay, and everything goes when we start again."""
-
-    KEEP = 3
-
-    def __init__(self, root: Path) -> None:
-        self.root = Path(root)
-        self._n = 0
-
-    def clear(self) -> None:
-        shutil.rmtree(self.root, ignore_errors=True)
-
-    def new(self) -> Path:
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self._n += 1
-        box = self.root / f"{self._n:04d}"
-        shutil.rmtree(box, ignore_errors=True)
-        box.mkdir(mode=0o700)
-        return box
-
-    def prune(self) -> None:
-        """After a copy was put on the clipboard."""
-        try:
-            boxes: Iterable[Path] = sorted(p for p in self.root.iterdir() if p.is_dir())
-        except OSError:
-            return
-        for old in list(boxes)[:-self.KEEP]:
-            shutil.rmtree(old, ignore_errors=True)
-
-    def room(self, size: int, reserve: int = 1 << 30) -> bool:
-        """Whether size bytes fit, with enough left for the system to live."""
-        probe: Optional[Path] = self.root
-        while probe is not None and not probe.exists():
-            probe = probe.parent if probe.parent != probe else None
-        return probe is not None and shutil.disk_usage(probe).free >= size + reserve
 
 
 __all__ = ["URI_LIST", "GNOME_FILES", "PNG", "SECRET", "Shelf", "file_uri", "files_content",
