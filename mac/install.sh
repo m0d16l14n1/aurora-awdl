@@ -9,9 +9,30 @@
 # (this Mac's key and the paired computers), ~/Library/Caches/aurora-clip and one launchd agent.
 set -euo pipefail
 
+label=org.aurora.clip
+
+end_helper() {
+  launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+  # It returns before the helper has ended, and until then a new one would be refused
+  for _ in $(seq 50); do
+    launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 || break
+    sleep 0.1
+  done
+}
+
+fetch() {
+  local try
+  for try in 1 2 3 4 5; do
+    curl -fsSL --connect-timeout 15 "$1" -o "$2" && return 0
+    sleep "$try"
+  done
+  echo "Could not download $1. Nothing was changed; try it again later." >&2
+  return 1
+}
+
 main() {
   local raw=https://raw.githubusercontent.com/m0d16l14n1/aurora-awdl/main
-  local lib="$HOME/.local/share/aurora-clip" label=org.aurora.clip
+  local lib="$HOME/.local/share/aurora-clip"
   local plist="$HOME/Library/LaunchAgents/$label.plist" log="$HOME/Library/Logs/aurora-clip.log"
   local files=(aurora_awdl/clipcopy.py aurora_awdl/clippair.py aurora_awdl/cliplink.py aurora_awdl/mdns.py mac/aurora-clip.py)
   local action=install pair=yes a f src tmp py
@@ -25,13 +46,8 @@ main() {
   [ "$(uname -s)" = Darwin ] || { echo "This part is for the Mac. On Linux, use install.sh of the project." >&2; exit 1; }
   [ "$(id -u)" != 0 ] || { echo "Run it as yourself, not as root." >&2; exit 1; }
 
-  launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
-  # It returns before the helper has ended, and until then the new one would be refused
-  for _ in $(seq 50); do
-    launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 || break
-    sleep 0.1
-  done
   if [ "$action" = uninstall ]; then
+    end_helper
     rm -f "$plist" "$log"
     rm -rf "$lib" "$HOME/Library/Application Support/aurora-clip" "$HOME/Library/Caches/aurora-clip"
     echo "Removed."
@@ -54,12 +70,14 @@ main() {
 
   src=$(cd "$(dirname "${BASH_SOURCE[0]:-/nowhere/x}")/.." 2>/dev/null && pwd || true)
   tmp=$(mktemp -d)
+  trap "rm -rf '$tmp'" EXIT
   mkdir -p "$tmp/aurora_awdl" "$tmp/mac"
   : > "$tmp/aurora_awdl/__init__.py"
   for f in "${files[@]}"; do
     if [ -n "$src" ] && [ -f "$src/mac/aurora-clip.py" ]; then cp "$src/$f" "$tmp/$f"
-    else curl -fsSL "$raw/$f" -o "$tmp/$f"; fi
+    else fetch "$raw/$f" "$tmp/$f"; fi
   done
+  end_helper  # only now, when all of the new one is here
   mkdir -p "$(dirname "$lib")" "$(dirname "$plist")" "$(dirname "$log")"
   rm -rf "$lib"
   mv "$tmp" "$lib"
