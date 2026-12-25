@@ -24,6 +24,9 @@ Wi-Fi link) and Bluetooth Low Energy.
     1-click **Copy** button on every received transfer.
   - **Send Clipboard** sends copied files (Dolphin/file manager), screenshots/images (lands in
     iOS/macOS Photos), URLs (opens in Safari), or plain text.
+- **Copy there, paste here:** what you copy on an iPhone, iPad or Mac of your own is on the clipboard
+  here a moment later: text, pictures and files, with nothing to install on them. Needs your Apple
+  account's identity files from a Mac; see [Shared clipboard](#shared-clipboard).
 - **Wireless Second Display (Sidecar-like, no Apple ID required):** creates a native KDE Plasma 6
   virtual monitor (`RemoteDesktop` + `ScreenCast` PipeWire portal) secured by a one-time 256-bit
   pairing token (`HttpOnly; SameSite=Strict` cookie), pushed to an iPad over AWDL with Direct Touch,
@@ -75,6 +78,10 @@ not with this script.
   certificate fingerprint), auto-accept flags, and contact-hash storage.
 - **Handoff & Continuity (`aurora_awdl/continuity.py`)**: BLE Continuity scanner, `.webloc` and
   `/Ask` `Items` URL/text handoff helpers, and TLS clipboard/handoff service.
+- **Shared clipboard (`aurora_awdl/clipboard.py`, `aurora_awdl/appleclip.py`, `aurora_awdl/wlclip.py`,
+  `aurora_awdl/companion/`)**: the service of the session, the asking side of Apple's shared clipboard, a
+  Wayland data-control client (no polling, no focus, content made when it is pasted), and the protocol
+  core of [omclip](https://github.com/bydash-xyz/omclip) (MIT).
 - **AirPlay (`aurora_awdl/airplay.py`)**: AWDL + LAN AirPlay discovery, `/server-info`, `/photo`,
   `/play` with HTTP Range serving, and AirPlay target receiver + BLE beacon.
 - **Wireless Second Display (`aurora_awdl/sidecar.py`)**: KDE Plasma 6 `RemoteDesktop` +
@@ -102,6 +109,10 @@ aurora-awdl send --interface awdl0 --transport auto photo.jpg notes.md
 # Handoff & BLE Continuity monitor
 aurora-awdl handoff scan --duration 15
 aurora-awdl handoff push-url https://example.com
+
+# Shared clipboard (the AWDL app does the same while it runs)
+aurora-awdl clipboard import ~/from-my-mac
+aurora-awdl clipboard run
 
 # Wireless Second Display (creates a KDE Plasma 6 virtual monitor)
 aurora-awdl display discover
@@ -177,6 +188,34 @@ transfer, with MAC addresses removed. Leave out file names and device names.
   action `org.aurora.awdl.use`), receives files via user-owned `mover.py` into `~/Downloads`, and
   persists state in `/var/lib/aurora-awdl/{state,trusted}.json`.
 
+## Shared clipboard
+
+Copy on your iPhone, iPad or Mac, paste here. The devices are found on the local network and over
+AWDL; both ways work with nothing installed on them. They answer only a device of their own account,
+so this needs that account's identity in files that you bring from a Mac of yours:
+
+| File | For |
+| --- | --- |
+| `rapport_identity.json`, `rapport_ids.json` | text (up to some 10 KB) |
+| `certificate.pem`, `key.pem` | longer text, pictures, files |
+| `validation_record.cms` | optional |
+
+omclip's README explains what they are and where they come from; it involves changing security
+settings of the Mac for a while, so decide for yourself. Then **Shared Clipboard > Import…** in the
+AWDL window (or `aurora-awdl clipboard import FOLDER`). They are kept in
+`~/.config/aurora-awdl/clipboard/apple`, readable by you only, and are never sent anywhere. Treat them
+like a password: whoever has them can read the clipboard of your devices.
+
+- A copy arrives within 2 seconds while a device is in use and within 15 after a quiet time. While
+  Receiving is on, Bluetooth tells us at once.
+- Up to 200 MB is fetched when you copy, so pasting is instant. More than that: use AirDrop.
+- What a password manager copies keeps its mark, so that clipboard managers do not store it.
+- Something you copied here meanwhile is not replaced by an older copy of a device that comes back.
+- It needs a desktop with the data-control protocol (Plasma, Hyprland, Sway; not GNOME so far) and pauses
+  while the screen is locked.
+- The other way round, from here to an Apple device, is not possible like this: they only ask
+  devices that their account knows. Use **Send Clipboard**.
+
 ## Packaging
 
 - `packaging/80-centauri-awdl.rules`: Keeps `awdl0` unmanaged by NetworkManager.
@@ -192,7 +231,8 @@ python3 -m unittest discover -s tests -v
 ```
 
 The tests need no radio, no root and no Apple device: transfers over HTTPS and HTTP/3, archives,
-mDNS, BLE parsing, trust, the AirPlay and second-display servers, and (`test_service.py`, in a
+mDNS, BLE parsing, trust, the shared clipboard (in a KWin of its own, if there is one), the AirPlay
+and second-display servers, and (`test_service.py`, in a
 network namespace of its own) the service driven over D-Bus: sending folders, declining, cancelling
 and switching off and on.
 
@@ -214,4 +254,5 @@ docker run --rm --privileged -v "$PWD:/src:ro" -v /tmp/out:/out aurora-awdl-e2e 
 
 GPL-2.0-only, see `LICENSE`. Written for Aurora from public protocol descriptions and our own
 captures of transfers between our own devices. It contains no vendor code, binaries or captured
-data.
+data. `aurora_awdl/companion/` is from omclip, MIT, Copyright (c) 2026 Dash Shi; see the `LICENSE`
+and `NOTICE.md` there.

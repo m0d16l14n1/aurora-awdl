@@ -761,6 +761,42 @@ def cmd_handoff(args: argparse.Namespace) -> int:
     return 2
 
 
+def cmd_clipboard(args: argparse.Namespace) -> int:
+    from . import appleclip
+    from .clipboard import ClipboardService, LockWatch, Settings, config_dir
+
+    folder = config_dir() / "apple"
+    if args.clipboard_cmd == "import":
+        what = appleclip.import_identity(args.folder, folder)
+        print(f"Imported: {what} from your devices can be pasted here. Restart the AWDL app if it is running.")
+        return 0
+    if args.clipboard_cmd == "forget":
+        appleclip.forget_identity(folder)
+        print("Removed. Restart the AWDL app if it is running.")
+        return 0
+    if args.clipboard_cmd == "status":
+        setup = appleclip.look_up_setup(folder)
+        print(f"Shared clipboard: {'on' if Settings(config_dir() / 'settings.json')['on'] else 'off'}")
+        print(f"Apple account: {setup.error or setup.warning or 'text, pictures and files'}")
+        return 0
+
+    from gi.repository import GLib
+    loop = GLib.MainLoop()
+    service = ClipboardService(on_copy=lambda who, what: LOG.info("copied on %s: %s", who or "a device", what),
+                               on_notice=LOG.warning, on_state=lambda: LOG.info("%s", service.state()["status"]))
+    watch = LockWatch(service.pause)
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda *_: (loop.quit(), False)[1])
+    service.start()
+    watch.start()
+    try:
+        loop.run()
+    finally:
+        watch.stop()
+        service.stop()
+    return 0
+
+
 def cmd_display(args: argparse.Namespace) -> int:
     from .sidecar import DisplayServer, discover_companions
 
@@ -923,6 +959,14 @@ def build_parser() -> argparse.ArgumentParser:
     ho_d.add_argument("--passphrase", default="", help="Shared HMAC passphrase for peer authentication")
     ho_d.add_argument("--no-clipboard", action="store_true", help="Do not watch local clipboard")
 
+    p_clip = sub.add_parser("clipboard", help="Paste here what was copied on an iPhone, iPad or Mac")
+    clip_sub = p_clip.add_subparsers(dest="clipboard_cmd", required=True)
+    clip_sub.add_parser("run", help="Share the clipboard without the AWDL window (which does it too)")
+    clip_sub.add_parser("status", help="What is set up")
+    clip_imp = clip_sub.add_parser("import", help="Take over your Apple account's files, brought from your Mac")
+    clip_imp.add_argument("folder", type=Path)
+    clip_sub.add_parser("forget", help="Remove these files from this computer")
+
     p_disp = sub.add_parser("display", help="Companion discovery and Wireless Second Display (Sidecar-style)")
     disp_sub = p_disp.add_subparsers(dest="display_cmd", required=True)
     disp_disc = disp_sub.add_parser("discover", help="Discover _companion-link._tcp and wireless displays on AWDL")
@@ -952,7 +996,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         datefmt="%H:%M:%S",
     )
     run = {"status": cmd_status, "receive": cmd_receive, "discover": cmd_discover, "send": cmd_send,
-           "airplay": cmd_airplay, "handoff": cmd_handoff, "display": cmd_display}[args.command]
+           "airplay": cmd_airplay, "handoff": cmd_handoff, "clipboard": cmd_clipboard, "display": cmd_display}[args.command]
     try:
         return run(args)
     except KeyboardInterrupt:

@@ -43,6 +43,7 @@ gi.require_version("Gsk", "4.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Graphene, Gsk, Gtk, Pango  # noqa: E402
 
 from . import outbox  # noqa: E402
+from .clipboard import ClipboardService, LockWatch  # noqa: E402
 
 APP_ID = "org.aurora.Awdl"
 BUS_NAME = "org.aurora.Awdl1"
@@ -482,6 +483,23 @@ class AwdlWindow(Adw.ApplicationWindow):
         nearby.add(holder)
         page.add(nearby)
 
+        clip_group = Adw.PreferencesGroup(title="Shared Clipboard")
+        self.clip_row = Adw.SwitchRow(title="Copy There, Paste Here")
+        self.clip_handler = self.clip_row.connect(
+            "notify::active", lambda row, _p: self.app.clipboard.set_on(row.get_active()))
+        clip_group.add(self.clip_row)
+        self.clip_apple_row = Adw.ActionRow(title="Apple Account")
+        self.clip_import = Gtk.Button(label="Import…", valign=Gtk.Align.CENTER)
+        self.clip_import.connect("clicked", self._on_clip_import)
+        self.clip_forget = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER, visible=False,
+                                      tooltip_text="Remove the account's files from this computer")
+        self.clip_forget.add_css_class("flat")
+        self.clip_forget.connect("clicked", lambda *_: self.app.clipboard.forget_identity())
+        self.clip_apple_row.add_suffix(self.clip_import)
+        self.clip_apple_row.add_suffix(self.clip_forget)
+        clip_group.add(self.clip_apple_row)
+        page.add(clip_group)
+
         disp_group = Adw.PreferencesGroup(title="Wireless Second Display")
         self.display_row = Adw.SwitchRow(
             title="Extend Screen to iPad / Tablet",
@@ -859,6 +877,33 @@ class AwdlWindow(Adw.ApplicationWindow):
 
         _try_text()
 
+    def apply_clipboard(self, st: dict) -> None:
+        self.clip_row.handler_block(self.clip_handler)
+        self.clip_row.set_active(bool(st["on"]))
+        self.clip_row.handler_unblock(self.clip_handler)
+        self.clip_row.set_subtitle(esc(st["status"]))
+        self.clip_apple_row.set_subtitle(
+            "What you copy on your iPhone, iPad or Mac can be pasted here" if st["apple"] else
+            "Paste what you copy on an iPhone, iPad or Mac. Needs files from a Mac of yours; see the README.")
+        self.clip_import.set_visible(not st["apple"])
+        self.clip_forget.set_visible(st["apple"])
+
+    def _on_clip_import(self, _b) -> None:
+        def done(what: str, why: str) -> None:
+            text = f"Imported. It works for {what}." if what else f"Not imported: {why}"
+            GLib.idle_add(lambda: self.toasts.add_toast(Adw.Toast(title=esc(text), timeout=6)) and False)
+
+        def picked(dialog, res) -> None:
+            try:
+                folder = dialog.select_folder_finish(res)
+            except GLib.Error:
+                return
+            if folder is not None and folder.get_path():
+                self.app.clipboard.import_identity(Path(folder.get_path()), done)
+
+        Gtk.FileDialog(title="Folder with the files from your Mac", accept_label="Import").select_folder(
+            self, None, picked)
+
     def _on_display_toggle(self, row, _p) -> None:
         active = row.get_active()
         if not active:
@@ -1098,7 +1143,15 @@ class AwdlApp(Adw.Application):
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), prov,
                                                   Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         self.backend = Backend(self.on_signal)
+        self.clipboard = ClipboardService(
+            on_copy=lambda who, what: GLib.idle_add(self._on_copied, who, what),
+            on_notice=lambda text: GLib.idle_add(self._on_clip_notice, text),
+            on_state=lambda: GLib.idle_add(self._on_clip_state))
         self.win = AwdlWindow(self)
+        self._on_clip_state()
+        self.clipboard.start()
+        self.lock_watch = LockWatch(self.clipboard.pause)
+        self.lock_watch.start()
         tray_env = os.environ.get("AURORA_AWDL_TRAY", "auto")
         if tray_env != "0" and (tray_env == "force" or not self._plasma_applet_active()):
             from .tray import Tray
@@ -1107,6 +1160,34 @@ class AwdlApp(Adw.Application):
                 self.tray = None
         self.refresh()
         self.backend.proxy.connect("notify::g-name-owner", lambda *_: self.refresh())
+
+    def do_shutdown(self) -> None:
+        if self.backend is not None:
+            self.lock_watch.stop()
+            self.clipboard.stop(wait=1.0)
+        Adw.Application.do_shutdown(self)
+
+    # ------------------------------------------------------- the clipboard
+
+    def _on_clip_state(self) -> bool:
+        self.win.apply_clipboard(self.clipboard.state())
+        return False
+
+    def _on_copied(self, who: str, what: str) -> bool:
+        """As on a Mac: it is just there. Only the open window says so."""
+        if self.win.is_active():
+            self.win.toasts.add_toast(Adw.Toast(title=esc(f"Copied on {who or 'your device'}: {what}"), timeout=3))
+        return False
+
+    def _on_clip_notice(self, text: str) -> bool:
+        if self.win.is_active():
+            self.win.toasts.add_toast(Adw.Toast(title=esc(text), timeout=6))
+        else:
+            n = Gio.Notification.new("Shared Clipboard")
+            n.set_body(text)
+            n.set_default_action("app.show")
+            self.send_notification("clipboard", n)
+        return False
 
     # ------------------------------------------------------------- the tray
 
@@ -1280,12 +1361,17 @@ class AwdlApp(Adw.Application):
             self.win.apply_trusted([v_unpack(d) for d in params.unpack()[0]])
         elif name == "HandoffReceived":
             self.on_handoff(v_unpack(params.unpack()[0]))
+        elif name == "CopyNearby":
+            self.clipboard.hint()
 
     def copy_files_to_clipboard(self, paths: list[str]) -> bool:
         """Copy received files (and decoded image pixels for single photos) to the Wayland clipboard."""
         valid = [Path(p).resolve() for p in paths if p and os.path.isfile(p)]
         if not valid:
             return False
+        # Through GTK this works only while our window has the focus, which it hardly ever has then
+        if self.clipboard.copy_files(valid):
+            return True
         uris = [p.as_uri() for p in valid]
         providers = [
             ("text/uri-list", ("\r\n".join(uris) + "\r\n").encode("utf-8")),
@@ -1326,6 +1412,8 @@ class AwdlApp(Adw.Application):
 
     def copy_to_clipboard(self, text: str) -> None:
         """Copy UTF-8 text into the active Wayland/Plasma desktop clipboard."""
+        if self.clipboard.copy_text(text):
+            return
         self._clip_serial += 1
         try:
             disp = Gdk.Display.get_default()

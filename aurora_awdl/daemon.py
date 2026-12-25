@@ -99,6 +99,7 @@ INTROSPECTION = f"""
     <signal name="TransferChanged"><arg type="a{{sv}}"/></signal>
     <signal name="TrustedChanged"><arg type="aa{{sv}}"/></signal>
     <signal name="HandoffReceived"><arg type="a{{sv}}"/></signal>
+    <signal name="CopyNearby"/>
   </interface>
 </node>
 """
@@ -323,6 +324,8 @@ class Service:
         elif kind == "handoff":
             args = GLib.Variant("(a{sv})", (to_variant_dict(payload),))
             name = "HandoffReceived"
+        elif kind == "copy-nearby":
+            args, name = None, "CopyNearby"
         else:
             return False
         self.conn.emit_signal(None, OBJECT_PATH, IFACE, name, args)
