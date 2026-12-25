@@ -16,21 +16,25 @@ to it over the system bus:
 from __future__ import annotations
 
 import argparse
-import fcntl
+from functools import partial
 import json
 import logging
 import os
 from pathlib import Path
 import pwd
+import re
 import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
-from typing import Optional
+from typing import Callable, Optional
 
-_FICLONE = 0x40049409  # Linux FS_IOC_FICLONE (instant zero-space CoW clone on btrfs/xfs)
+from .mover import free_name
+from .outbox import Outbox, clean_part
+
 
 LOG = logging.getLogger("aurora-awdld")
 
@@ -72,6 +76,11 @@ INTROSPECTION = f"""
       <arg name="peer" type="s" direction="in"/>
       <arg name="names" type="as" direction="in"/>
       <arg name="files" type="ah" direction="in"/>
+      <arg name="transfer" type="s" direction="out"/>
+    </method>
+    <method name="SendFiles">
+      <arg name="peer" type="s" direction="in"/>
+      <arg name="channel" type="h" direction="in"/>
       <arg name="transfer" type="s" direction="out"/>
     </method>
     <method name="SendText">
@@ -132,10 +141,7 @@ def computer_name() -> str:
     return socket.gethostname()
 
 
-def safe_name(name: str) -> str:
-    """A file name from a caller: its last component, never empty, '.' or '..'."""
-    base = os.path.basename(name.replace("\x00", "")).strip()
-    return base if base not in ("", ".", "..") else "file"
+BOX_NAME = re.compile(r"t\d+-[a-z0-9_]{8}")  # as Deliverer makes them
 
 
 class Deliverer:
@@ -149,9 +155,8 @@ class Deliverer:
         uid = self.owner_uid
         if uid is None or uid == 0:
             return paths  # no desktop owner (tests, or root): leave them in staging
-        pw = pwd.getpwuid(uid)
-        box = self.staging / f"{transfer.id}-{os.getpid()}"
-        box.mkdir(mode=0o700)
+        # A new name every time: a box that could not be delivered stays, also over a reboot
+        box = Path(tempfile.mkdtemp(prefix=f"{transfer.id}-", dir=self.staging))
         tops: list[Path] = []
         for p in paths:
             try:
@@ -164,6 +169,22 @@ class Deliverer:
         for top in tops:
             if top.exists():
                 top.rename(box / top.name)
+        return self.move(box)
+
+    def left_over(self) -> list[Path]:
+        """Transfers that came in whole but did not get to Downloads: the disk was full, or we were
+        stopped in the middle of it."""
+        if not self.owner_uid:
+            return []
+        boxes = [p for p in self.staging.glob("t[0-9]*-*") if BOX_NAME.fullmatch(p.name) and p.is_dir()
+                 and not p.is_symlink()]
+        for box in [b for b in boxes if not any(b.iterdir())]:
+            box.rmdir()
+            boxes.remove(box)
+        return sorted(boxes, key=lambda b: b.stat().st_mtime)
+
+    def move(self, box: Path) -> list[Path]:
+        pw = pwd.getpwuid(self.owner_uid)
         for dirpath, dirnames, filenames in os.walk(box):
             for n in dirnames + filenames:
                 os.lchown(os.path.join(dirpath, n), pw.pw_uid, pw.pw_gid)
@@ -171,13 +192,14 @@ class Deliverer:
         res = subprocess.run(
             # mover.py imports nothing from this package; -I keeps the user's environment out
             [sys.executable, "-I", str(Path(__file__).with_name("mover.py")), str(box)],
-            capture_output=True, text=True, timeout=600, user=pw.pw_uid, group=pw.pw_gid,
+            capture_output=True, text=True, timeout=3600, user=pw.pw_uid, group=pw.pw_gid,
             extra_groups=os.getgrouplist(pw.pw_name, pw.pw_gid),
             env={"HOME": pw.pw_dir, "USER": pw.pw_name, "PATH": "/usr/bin:/bin"},
             cwd="/",
         )
         if res.returncode != 0:
-            raise RuntimeError(res.stderr.strip() or f"mover exited {res.returncode}")
+            why = (res.stderr.strip().splitlines() or [f"mover exited {res.returncode}"])[-1]
+            raise RuntimeError(f"{why} (they are in {box})")
         shutil.rmtree(box, ignore_errors=True)
         return [Path(x) for x in json.loads(res.stdout or "[]")]
 
@@ -205,10 +227,13 @@ class Service:
                              on_items=self._on_incoming_items, **engine_kwargs)
         self._apply_items = apply_incoming_items
         self.out_dir = self.state_dir / "outgoing"
+        # Copies of files being sent. Any still here are from a run that was killed.
+        shutil.rmtree(self.out_dir, ignore_errors=True)
         self.out_dir.mkdir(mode=0o700, exist_ok=True)
         self.conn = None
         self.browsers: dict[str, int] = {}
         self._auth_cache: dict[str, bool] = {}
+        self._auth_waiting: dict[str, list] = {}  # callers polkit is thinking about, and their calls
         self._custom_name: Optional[str] = None  # set by the user; None: follow the host name
         self.node = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION)
 
@@ -257,6 +282,9 @@ class Service:
             self.engine.set_receive_mode("everyone", 0)
         if saved.get("enabled"):
             self.engine.set_enabled(True)
+        for box in self.deliver.left_over():
+            LOG.info("Received before we were stopped, saved now: %s", box.name)
+            self.engine.recover(sorted(p.name for p in box.iterdir()), partial(self.deliver.move, box))
 
     def _on_name_owner(self, _c, _s, _p, _i, _sig, params, _u) -> None:
         name, _old, new = params.unpack()
@@ -314,10 +342,14 @@ class Service:
 
         polkit is asked without blocking the main loop: with an authentication agent, an
         auth_admin answer waits for a password dialog, and every other client must keep working
-        meanwhile. Answers are cached per bus connection.
+        meanwhile. Answers are cached per bus connection; a check that did not work out (polkit
+        restarting, a timeout) is no answer and the next call asks again.
         """
         if sender in self._auth_cache:
             then(self._auth_cache[sender])
+            return
+        if sender in self._auth_waiting:  # a front-end starts with several calls at once
+            self._auth_waiting[sender].append(then)
             return
         uid = self._caller_uid(sender)
         if uid == 0 or uid in self.allow_uids or not self.polkit:
@@ -327,15 +359,17 @@ class Service:
             return
         GLib = self.GLib
         subject = ("system-bus-name", {"name": GLib.Variant("s", sender)})
+        self._auth_waiting[sender] = [then]
 
         def done(conn, res, _data) -> None:
+            ok = False
             try:
                 ok = bool(conn.call_finish(res).unpack()[0][0])
+                self._auth_cache[sender] = ok
             except Exception as exc:
                 LOG.warning("polkit check for %s failed: %s", sender, exc)
-                ok = False
-            self._auth_cache[sender] = ok
-            then(ok)
+            for call in self._auth_waiting.pop(sender, []):
+                call(ok)
 
         self.conn.call(
             "org.freedesktop.PolicyKit1", "/org/freedesktop/PolicyKit1/Authority",
@@ -356,7 +390,11 @@ class Service:
             else:
                 inv.return_dbus_error("org.aurora.Awdl1.Error.NotAuthorized",
                                       "Not allowed to use AWDL from this session")
-        self._authorized(sender, then)
+        try:
+            self._authorized(sender, then)
+        except Exception as exc:  # the caller left the bus while we asked who it is
+            LOG.debug("%s from %s: %s", method, sender, exc)
+            inv.return_dbus_error("org.aurora.Awdl1.Error.Failed", str(exc))
 
     def _dispatch(self, sender, method, params, inv) -> None:
         GLib = self.GLib
@@ -424,7 +462,9 @@ class Service:
                 (contacts,) = params.unpack()
                 inv.return_value(GLib.Variant("(as)", (e.set_contacts(contacts),)))
             elif method == "Send":
-                self._send(sender, params, inv)
+                self._send(params, inv)
+            elif method == "SendFiles":
+                self._send_files(params, inv)
             elif method == "SendText":
                 peer_id, text, title = params.unpack()
                 tid = e.send_text(peer_id, text, title=title or "Clipboard")
@@ -453,77 +493,70 @@ class Service:
             LOG.warning("%s failed: %s", method, exc)
             inv.return_dbus_error("org.aurora.Awdl1.Error.Failed", str(exc))
 
-    def _send(self, sender, params, inv) -> None:
-        """Stage the caller's open file descriptors (reflink if possible, else async copy) and send."""
+    def _send(self, params, inv) -> None:
+        """A few files, their descriptors in the call itself (SendFiles has no such limit)."""
         peer = params.get_child_value(0).get_string()
         names = params.get_child_value(1).unpack()
         handles = params.get_child_value(2).unpack()
         fdlist = inv.get_message().get_unix_fd_list()
         if fdlist is None or len(handles) != len(names) or not names:
             raise ValueError("one open file per name is needed")
-        # Extract and own the FDs synchronously before returning from the D-Bus handler.
-        staged_fds: list[tuple[str, int]] = []
+        fds: list[int] = []
         try:
-            for name, h in zip(names, handles):
-                staged_fds.append((safe_name(name), fdlist.get(h)))
+            for h in handles:
+                fds.append(fdlist.get(h))
         except Exception:
-            for _, fd in staged_fds:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+            for fd in fds:
+                os.close(fd)
             raise
 
-        def _stage_and_send() -> None:
-            box = Path(self._mkdtemp())
-            paths: list[Path] = []
+        def fill(box: Outbox) -> None:
             try:
-                for base_name, fd in staged_fds:
-                    dest = box / base_name
-                    n = 1
-                    while dest.exists():
-                        dest = box / f"{Path(base_name).stem} ({n}){Path(base_name).suffix}"
-                        n += 1
-                    with os.fdopen(fd, "rb") as src, open(dest, "xb") as out:
-                        cloned = False
-                        try:
-                            fcntl.ioctl(out.fileno(), _FICLONE, src.fileno())
-                            cloned = True
-                        except OSError:
-                            pass
-                        if not cloned:
-                            shutil.copyfileobj(src, out, 1 << 20)
-                    paths.append(dest)
-                tid = self.engine.send(
-                    peer, paths, on_finished=lambda _t: shutil.rmtree(box, ignore_errors=True),
-                )
-            except Exception as exc:
-                for _, fd in staged_fds:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                shutil.rmtree(box, ignore_errors=True)
-                LOG.warning("Send staging failed: %s", exc)
-                self.GLib.idle_add(
-                    lambda msg=str(exc): (
-                        inv.return_dbus_error("org.aurora.Awdl1.Error.Failed", msg), False
-                    )[1]
-                )
-                return
-            self.GLib.idle_add(
-                lambda t=tid: (inv.return_value(self.GLib.Variant("(s)", (t,))), False)[1]
-            )
+                for name in names:
+                    box.add_file(free_name(box.dir, clean_part(name)).name, fds.pop(0))
+            finally:
+                while fds:  # the ones add_file() did not get to
+                    os.close(fds.pop())
+        self._stage_and_send(peer, fill, inv)
 
-        threading.Thread(target=_stage_and_send, name="awdl-stage", daemon=True).start()
+    def _send_files(self, params, inv) -> None:
+        """Any number of files and folders, over a socket pair (see outbox.py)."""
+        peer = params.get_child_value(0).get_string()
+        fdlist = inv.get_message().get_unix_fd_list()
+        if fdlist is None:
+            raise ValueError("no channel")
+        channel = socket.socket(fileno=fdlist.get(params.get_child_value(1).get_handle()))
+
+        def fill(box: Outbox) -> None:
+            with channel:
+                box.fill(channel)
+        self._stage_and_send(peer, fill, inv)
+
+    def _stage_and_send(self, peer: str, fill: Callable[[Outbox], None], inv) -> None:
+        """Answers the call with the transfer's ID once the files are here; off the main loop."""
+        def answer(func, *args) -> None:
+            self.GLib.idle_add(lambda: (func(*args), False)[1])
+
+        def run() -> None:
+            box = None
+            try:
+                box = Outbox(self.out_dir)
+                fill(box)
+                tid = self.engine.send(peer, box.paths, on_finished=lambda _t: box.close())
+            except Exception as exc:
+                if box is not None:
+                    box.close()
+                LOG.warning("Taking the files to send failed: %s", exc)
+                answer(inv.return_dbus_error, "org.aurora.Awdl1.Error.Failed",
+                       getattr(exc, "strerror", None) or str(exc))
+                return
+            answer(inv.return_value, self.GLib.Variant("(s)", (tid,)))
+
+        threading.Thread(target=run, name="awdl-stage", daemon=True).start()
 
     def _on_incoming_items(self, items: list[dict], sender: str) -> None:
         """Handle URL/text handoff items arriving via AWDL /Ask."""
         self._apply_items(items, sender=sender, auto_open=False)
-
-    def _mkdtemp(self) -> str:
-        import tempfile
-        return tempfile.mkdtemp(dir=self.out_dir)
 
     # ----------------------------------------------------------- persistence
 

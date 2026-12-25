@@ -14,27 +14,39 @@ does not compress); otherwise it is one zlib stream (128 KiB of CPIO). SVR4
 
 from __future__ import annotations
 
+import errno
 import gzip
 import io
 import os
 import re
+import stat
 import threading
+import time
 import zlib
 from pathlib import Path, PurePosixPath
-import stat
-from typing import Callable, Iterator, Optional, Sequence
+from typing import Callable, Iterable, Iterator, Optional, Sequence
 
 _EXTRACT_LOCK = threading.Lock()
 
 CPIO_ODC_MAGIC = b"070707"
 CPIO_ODC_HEADER_LEN = 76
+CPIO_ODC_MAX_FILE = 0o77777777777  # the header's 11 octal digits: 8 GiB - 1
 CPIO_NEWC_MAGICS = (b"070701", b"070702")
 CPIO_NEWC_HEADER_LEN = 110
 CPIO_TRAILER_NAME = "TRAILER!!!"
 DEFAULT_MAX_EXTRACT_BYTES = 64 * 1024 * 1024 * 1024  # 64 GiB
-# Top-level folder an iPhone wraps some shared files in (seen in the Ask's FileBomPath:
-# "./NSIRD_AirDrop_<6 chars>/<file>"). The files are kept, the folder is not.
-SENDER_WRAPPER_DIR = re.compile(r"NSIRD_[A-Za-z0-9_]+")
+# Top-level folders an iPhone wraps shared files in (seen in the Ask's FileBomPath:
+# "./NSIRD_AirDrop_<6 chars>/<file>", and one "PHMediaFormatConversionRequest-<UUID>" per photo when
+# several are shared from Photos). The files are kept, the folder is not. ask_wrapper_dirs() finds
+# others by what the Ask says.
+SENDER_WRAPPER_DIR = re.compile(
+    r"NSIRD_[A-Za-z0-9_]+|PHMediaFormatConversionRequest-[0-9A-Fa-f-]{36}")
+# Room left on the disk after a transfer (or 5 % of a small disk): a full system disk takes the
+# desktop down with it.
+DISK_RESERVE = 1 << 30
+HELD_LINK = "/proc/self/fd/"  # a link to here is a file the service holds open (outbox.py)
+_WRITE_BUFFER = 256 * 1024
+MAX_NAME_BYTES = 240  # of the 255 Linux allows: room for the " (2)" a taken name gets
 
 # Common file extensions -> Uniform Type Identifiers (UTI) used in /Ask metadata.
 EXTENSION_TO_UTI: dict[str, str] = {
@@ -104,192 +116,196 @@ def _encode_odc_header(
     return header
 
 
-def _write_odc_entry(
-    stream: io.BufferedIOBase,
-    arcname: str,
-    ino: int,
-    mode: int,
-    mtime: int,
-    data: bytes,
-) -> None:
+def _odc_member(arcname: str, ino: int, mode: int, mtime: int, size: int) -> bytes:
+    """The header and name of one archive member; its size bytes of data follow."""
     name_bytes = arcname.encode("utf-8") + b"\x00"
-    hdr = _encode_odc_header(
-        ino=ino,
-        mode=mode,
-        uid=0,
-        gid=0,
-        nlink=2 if stat.S_ISDIR(mode) else 1,
-        mtime=mtime,
-        filesize=len(data),
-        namesize=len(name_bytes),
-    )
-    stream.write(hdr)
-    stream.write(name_bytes)
-    if data:
-        stream.write(data)
+    return _encode_odc_header(
+        ino=ino, mode=mode, uid=0, gid=0, nlink=2 if stat.S_ISDIR(mode) else 1,
+        mtime=max(0, mtime), filesize=size, namesize=len(name_bytes),
+    ) + name_bytes
+
+
+def _write_odc_entry(stream, arcname: str, ino: int, mode: int, mtime: int, data: bytes) -> None:
+    stream.write(_odc_member(arcname, ino, mode, mtime, len(data)) + data)
+
+
+def wire_name(name: str) -> str:
+    """A file name as it goes to the peer: names that are not valid UTF-8 get U+FFFD, since
+    neither a plist nor a CPIO member name can carry Python's surrogate escapes."""
+    return os.fsencode(name).decode("utf-8", "replace")
+
+
+def share_names(paths: Sequence[Path]) -> list[str]:
+    """The top-level name of each path in the archive and the /Ask: "a/x.jpg" and "b/x.jpg" sent
+    together become "x.jpg" and "x 2.jpg", or the second would replace the first at the receiver."""
+    out: list[str] = []
+    used: set[str] = set()
+    for raw in paths:
+        p = Path(raw)
+        name = cand = wire_name(p.name or p.resolve().name)
+        stem, dot, suffix = name.rpartition(".")
+        if not stem or p.is_dir():
+            stem, dot, suffix = name, "", ""
+        n = 2
+        while cand.casefold() in used:
+            cand = f"{stem} {n}{dot}{suffix}"
+            n += 1
+        used.add(cand.casefold())
+        out.append(cand)
+    return out
+
+
+def _archive_members(paths: Sequence[Path]) -> Iterator[tuple[Path, str, os.stat_result]]:
+    """(path, member name, stat) of everything to send, each directory before its contents."""
+    for raw, name in zip(paths, share_names(paths)):
+        path = Path(raw)
+        st = path.stat()  # raises FileNotFoundError for a missing path
+        if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+            raise ValueError(f"{path.name} is neither a file nor a folder")
+        yield path, f"./{name}", st
+        if stat.S_ISDIR(st.st_mode):
+            for sub in sorted(path.rglob("*")):
+                sub_st = sub.lstat()
+                if stat.S_ISLNK(sub_st.st_mode) and os.readlink(sub).startswith(HELD_LINK):
+                    sub_st = sub.stat()
+                if stat.S_ISREG(sub_st.st_mode) or stat.S_ISDIR(sub_st.st_mode):
+                    yield sub, f"./{name}/{wire_name(sub.relative_to(path).as_posix())}", sub_st
+
+
+def check_sendable(paths: Sequence[Path]) -> int:
+    """Total bytes of the files in paths; raises before the peer is asked for anything if one
+    cannot be sent (the archive format's size field ends at 8 GiB, and it would wrap silently)."""
+    total = 0
+    for path, _name, st in _archive_members(paths):
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if st.st_size > CPIO_ODC_MAX_FILE:
+            raise ValueError(f"{path.name} is larger than 8 GiB, the most the transfer format can carry")
+        total += st.st_size
+    return total
+
+
+def iter_cpio_odc_chunks(paths: Sequence[Path], read_size: int = 0x20000) -> Iterator[bytes]:
+    """Stream POSIX odc (070707) CPIO archive bytes directly from disk in O(1) memory."""
+    for ino, (path, name, st) in enumerate(_archive_members(paths), 1):
+        is_dir = stat.S_ISDIR(st.st_mode)
+        size = 0 if is_dir else st.st_size
+        if size > CPIO_ODC_MAX_FILE:
+            raise ValueError(f"{path.name} is larger than 8 GiB")
+        mode = stat.S_IFDIR | 0o755 if is_dir else stat.S_IFREG | (st.st_mode & 0o777 or 0o644)
+        yield _odc_member(name, ino, mode, int(st.st_mtime), size)
+        if size:
+            with path.open("rb", buffering=0) as fh:
+                while size > 0:
+                    chunk = fh.read(min(read_size, size))
+                    if not chunk:
+                        raise EOFError(f"file truncated while reading: {path}")
+                    size -= len(chunk)
+                    yield chunk
+    yield _odc_member(CPIO_TRAILER_NAME, 0, 0, 0, 0)
 
 
 def pack_share_archive(paths: Sequence[Path]) -> bytes:
     """Pack one or more files/directories into a gzipped POSIX odc CPIO archive."""
     buf = io.BytesIO()
-    ino = 1
     with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz:
-        for raw_path in paths:
-            path = Path(raw_path)
-            if not path.exists():
-                raise FileNotFoundError(str(path))
-            st = path.stat()
-            if path.is_dir():
-                root_name = path.name
-                _write_odc_entry(
-                    gz,
-                    f"./{root_name}",
-                    ino,
-                    stat.S_IFDIR | 0o755,
-                    int(st.st_mtime),
-                    b"",
-                )
-                ino += 1
-                for sub in sorted(path.rglob("*")):
-                    if sub.is_symlink():
-                        continue
-                    rel = sub.relative_to(path.parent).as_posix()
-                    sub_st = sub.stat()
-                    if sub.is_dir():
-                        _write_odc_entry(
-                            gz,
-                            f"./{rel}",
-                            ino,
-                            stat.S_IFDIR | 0o755,
-                            int(sub_st.st_mtime),
-                            b"",
-                        )
-                    elif sub.is_file():
-                        _write_odc_entry(
-                            gz,
-                            f"./{rel}",
-                            ino,
-                            stat.S_IFREG | (sub_st.st_mode & 0o777 or 0o644),
-                            int(sub_st.st_mtime),
-                            sub.read_bytes(),
-                        )
-                    ino += 1
-            elif path.is_file():
-                _write_odc_entry(
-                    gz,
-                    f"./{path.name}",
-                    ino,
-                    stat.S_IFREG | (st.st_mode & 0o777 or 0o644),
-                    int(st.st_mtime),
-                    path.read_bytes(),
-                )
-                ino += 1
-        _write_odc_entry(gz, CPIO_TRAILER_NAME, 0, 0, 0, b"")
+        for piece in iter_cpio_odc_chunks(paths):
+            gz.write(piece)
     return buf.getvalue()
 
 
-def iter_cpio_odc_chunks(paths: Sequence[Path], read_size: int = 0x20000) -> Iterator[bytes]:
-    """Stream POSIX odc (070707) CPIO archive bytes directly from disk in O(1) memory."""
-    ino = 1
-    for raw_path in paths:
-        path = Path(raw_path)
-        if not path.exists():
-            raise FileNotFoundError(str(path))
-        st = path.stat()
-        if path.is_dir():
-            root_name = path.name
-            name_bytes = f"./{root_name}".encode("utf-8") + b"\x00"
-            yield _encode_odc_header(
-                ino=ino, mode=stat.S_IFDIR | 0o755, uid=0, gid=0,
-                nlink=2, mtime=int(st.st_mtime), filesize=0, namesize=len(name_bytes),
-            ) + name_bytes
-            ino += 1
-            for sub in sorted(path.rglob("*")):
-                if sub.is_symlink():
-                    continue
-                rel = sub.relative_to(path.parent).as_posix()
-                sub_st = sub.stat()
-                sub_name = f"./{rel}".encode("utf-8") + b"\x00"
-                if sub.is_dir():
-                    yield _encode_odc_header(
-                        ino=ino, mode=stat.S_IFDIR | 0o755, uid=0, gid=0,
-                        nlink=2, mtime=int(sub_st.st_mtime), filesize=0, namesize=len(sub_name),
-                    ) + sub_name
-                elif sub.is_file():
-                    yield _encode_odc_header(
-                        ino=ino, mode=stat.S_IFREG | (sub_st.st_mode & 0o777 or 0o644),
-                        uid=0, gid=0, nlink=1, mtime=int(sub_st.st_mtime),
-                        filesize=sub_st.st_size, namesize=len(sub_name),
-                    ) + sub_name
-                    with sub.open("rb") as fh:
-                        rem = sub_st.st_size
-                        while rem > 0:
-                            chunk = fh.read(min(read_size, rem))
-                            if not chunk:
-                                raise EOFError(f"file truncated while reading: {sub}")
-                            rem -= len(chunk)
-                            yield chunk
-                ino += 1
-        elif path.is_file():
-            name_bytes = f"./{path.name}".encode("utf-8") + b"\x00"
-            yield _encode_odc_header(
-                ino=ino, mode=stat.S_IFREG | (st.st_mode & 0o777 or 0o644),
-                uid=0, gid=0, nlink=1, mtime=int(st.st_mtime),
-                filesize=st.st_size, namesize=len(name_bytes),
-            ) + name_bytes
-            with path.open("rb") as fh:
-                rem = st.st_size
-                while rem > 0:
-                    chunk = fh.read(min(read_size, rem))
-                    if not chunk:
-                        raise EOFError(f"file truncated while reading: {path}")
-                    rem -= len(chunk)
-                    yield chunk
-            ino += 1
-    trailer_name = CPIO_TRAILER_NAME.encode("utf-8") + b"\x00"
-    yield _encode_odc_header(
-        ino=0, mode=0, uid=0, gid=0, nlink=1, mtime=0, filesize=0, namesize=len(trailer_name),
-    ) + trailer_name
+def _blocks(pieces: Iterable[bytes], size: int) -> Iterator[bytes]:
+    """Regroup pieces into blocks of exactly size bytes (the last one shorter), one copy each."""
+    parts: list = []
+    have = 0
+    for piece in pieces:
+        view = memoryview(piece)
+        while have + len(view) >= size:
+            take = size - have
+            parts.append(view[:take])
+            view = view[take:]
+            yield b"".join(parts)
+            parts, have = [], 0
+        if view:
+            parts.append(view)
+            have += len(view)
+    if have:
+        yield b"".join(parts)
 
 
-def iter_share_archive_frames(paths: Sequence[Path], chunk: int = 0x20000) -> Iterator[bytes]:
+class FrameEncoder:
+    """Turns blocks of the archive into DVZip frames, spending CPU only where it pays.
+
+    Compressing every block at zlib's default level held a send to one core's 60-70 MB/s, and for
+    photos and video that work saved nothing. Now a 4 KiB sample decides whether a block is worth
+    compressing (else it goes out stored), and the level follows the link: 1 while compressing is
+    what holds the send back, 6 (10-20 % smaller, a third of the speed) while the link is.
+    """
+
+    SAMPLE = 4096
+    WORTH = 0.94  # a sample that does not get below this goes out stored
+
+    def __init__(self) -> None:
+        self.level = 1
+        self._busy = 0.0
+        self._wait = 0.0
+        self._blocks = 0
+
+    def _compressible(self, block: bytes) -> bool:
+        if len(block) <= 4 * self.SAMPLE:
+            return True
+        mid = len(block) // 2
+        # The middle, and the end: a block can start with one file's text and end in a photo
+        return any(len(zlib.compress(part, 1)) < self.WORTH * self.SAMPLE
+                   for part in (block[mid:mid + self.SAMPLE], block[-self.SAMPLE:]))
+
+    def frame(self, block: bytes) -> bytes:
+        t0 = time.perf_counter()
+        z = zlib.compress(block, self.level) if self._compressible(block) else block
+        self._busy += time.perf_counter() - t0
+        if len(z) < len(block):
+            return len(z).to_bytes(4, "big") + z
+        return (len(block) | DVZIP_STORED).to_bytes(4, "big") + block
+
+    def waited(self, seconds: float) -> None:
+        """How long the last frame took to go out; every 16 frames this picks the next level."""
+        self._wait += seconds
+        self._blocks += 1
+        if self._blocks < 16:
+            return
+        # Level 6 takes about three times as long as level 1, so it must fit in the wait
+        if self.level == 1 and self._wait > 4 * self._busy:
+            self.level = 6
+        elif self.level == 6 and self._wait < self._busy:
+            self.level = 1
+        self._busy = self._wait = 0.0
+        self._blocks = 0
+
+
+def iter_share_archive_frames(
+    paths: Sequence[Path],
+    chunk: int = 0x20000,
+    on_raw: Optional[Callable[[int], None]] = None,
+) -> Iterator[bytes]:
     """Stream DVZip frames directly from files on disk (O(1) RAM for multi-GB sends).
 
     Each frame is a 4-byte big-endian length word + zlib-compressed or stored (bit 31 set)
-    128 KiB block of the POSIX odc CPIO stream.
+    128 KiB block of the POSIX odc CPIO stream. on_raw(n) reports each block's size before
+    compression, which is what a progress bar counts.
     """
-    buf = bytearray()
-    for piece in iter_cpio_odc_chunks(paths, read_size=chunk):
-        buf.extend(piece)
-        while len(buf) >= chunk:
-            part = bytes(buf[:chunk])
-            del buf[:chunk]
-            z = zlib.compress(part)
-            if len(z) < len(part):
-                yield len(z).to_bytes(4, "big") + z
-            else:
-                yield (len(part) | DVZIP_STORED).to_bytes(4, "big") + part
-    if buf:
-        part = bytes(buf)
-        z = zlib.compress(part)
-        if len(z) < len(part):
-            yield len(z).to_bytes(4, "big") + z
-        else:
-            yield (len(part) | DVZIP_STORED).to_bytes(4, "big") + part
+    enc = FrameEncoder()
+    for block in _blocks(iter_cpio_odc_chunks(paths, read_size=chunk), chunk):
+        frame = enc.frame(block)
+        t0 = time.perf_counter()
+        yield frame
+        enc.waited(time.perf_counter() - t0)
+        if on_raw is not None:
+            on_raw(len(block))
 
 
 def total_paths_size(paths: Sequence[Path]) -> int:
     """Total byte size of all regular files in paths (including directory contents)."""
-    total = 0
-    for raw in paths:
-        p = Path(raw)
-        if p.is_file():
-            total += p.stat().st_size
-        elif p.is_dir():
-            for sub in p.rglob("*"):
-                if not sub.is_symlink() and sub.is_file():
-                    total += sub.stat().st_size
-    return total
+    return sum(st.st_size for _p, _n, st in _archive_members(paths) if stat.S_ISREG(st.st_mode))
 
 
 def frame_zlib(data: bytes, chunk: int = 0x20000) -> bytes:
@@ -321,22 +337,83 @@ def _sanitize_archive_path(raw_name: str) -> Optional[PurePosixPath]:
     return PurePosixPath(*parts)
 
 
+def _fit_name(name: str) -> str:
+    """Shorten a name Linux cannot store. A Mac or iPhone counts 255 characters, Linux 255 bytes,
+    so a long Cyrillic, Chinese or emoji name does not fit; the extension stays."""
+    raw = name.encode("utf-8")
+    if len(raw) <= MAX_NAME_BYTES:
+        return name
+    stem, dot, suffix = name.rpartition(".")
+    tail = (dot + suffix).encode("utf-8")
+    if not stem or len(tail) > 32:
+        stem, tail = name, b""
+    head = stem.encode("utf-8")[:MAX_NAME_BYTES - len(tail)].decode("utf-8", "ignore")
+    return head.rstrip() + tail.decode("utf-8")
+
+
 def _unique_target(base_dir: Path, rel: PurePosixPath) -> Path:
     """Resolve destination path inside base_dir without overwriting existing files."""
-    target = (base_dir / Path(*rel.parts)).resolve()
     base_resolved = base_dir.resolve()
-    if target != base_resolved and base_resolved not in target.parents:
+    parent = (base_dir / Path(*rel.parts[:-1])).resolve()
+    if parent != base_resolved and base_resolved not in parent.parents:
         raise ValueError(f"target escapes destination directory: {rel}")
-    if not target.exists():
+    target = parent / rel.name
+    if not os.path.lexists(target):
         return target
-    stem = target.stem
-    suffix = target.suffix
-    parent = target.parent
     for idx in range(1, 10000):
-        cand = parent / f"{stem}-{idx}{suffix}"
-        if not cand.exists():
+        cand = parent / f"{target.stem}-{idx}{target.suffix}"
+        if not os.path.lexists(cand):
             return cand
     raise RuntimeError(f"too many conflicting filenames for {target.name}")
+
+
+def ask_wrapper_dirs(files: Sequence[dict]) -> frozenset[str]:
+    """Top-level folders of an /Ask's files that exist only to hold one shared file.
+
+    The Ask names a file "IMG_1.JPG" with the FileBomPath "./<folder>/IMG_1.JPG": the user shared
+    the file, not the folder, so the folder is not kept. A folder that was itself shared is an entry
+    of its own (FileIsDirectory, "./<folder>") or holds several files, and is.
+    """
+    holds: dict[str, int] = {}
+    shared: set[str] = set()
+    for f in files:
+        if not isinstance(f, dict):
+            continue
+        parts = [p for p in str(f.get("FileBomPath") or "").split("/") if p not in ("", ".")]
+        if not parts or ".." in parts:
+            continue
+        if f.get("FileIsDirectory"):
+            shared.add(parts[0])
+        elif len(parts) == 2 and parts[1] == str(f.get("FileName") or ""):
+            holds[parts[0]] = holds.get(parts[0], 0) + 1
+        elif len(parts) > 1:
+            shared.add(parts[0])
+    return frozenset(d for d, n in holds.items() if n == 1 and d not in shared)
+
+
+def ask_size_limit(files: Sequence[dict]) -> int:
+    """The most an upload may unpack to. Most senders do not say how big their files are; one that
+    does for every file is held to it, with plenty of room for what it converts on the way."""
+    total = 0
+    for f in files:
+        size = f.get("FileSize") if isinstance(f, dict) and not f.get("FileIsDirectory") else None
+        if not isinstance(size, int) or size <= 0:
+            return DEFAULT_MAX_EXTRACT_BYTES
+        total += size
+    return min(DEFAULT_MAX_EXTRACT_BYTES, 2 * total + (256 << 20)) if total else DEFAULT_MAX_EXTRACT_BYTES
+
+
+def settle(part: Path, files: Sequence[Path], dest: Path) -> list[Path]:
+    """Move a whole upload out of the folder it was unpacked in, and return where its files are now."""
+    part, now = part.resolve(), {}
+    for top in sorted(part.iterdir()):
+        with _EXTRACT_LOCK:
+            now[top.name] = _unique_target(dest, PurePosixPath(top.name))
+            top.rename(now[top.name])
+    part.rmdir()
+    rels = [p.relative_to(part) for p in files]
+    empty = set(now) - {r.parts[0] for r in rels}  # folders with no file in them
+    return [now[r.parts[0]].joinpath(*r.parts[1:]) for r in rels] + [now[name] for name in sorted(empty)]
 
 
 def _read_exact(stream: io.BufferedIOBase, n: int) -> bytes:
@@ -515,19 +592,24 @@ class StreamingArchiveExtractor:
         content_encoding: str = "",
         max_total_bytes: int = DEFAULT_MAX_EXTRACT_BYTES,
         on_progress: Optional[Callable[[int], None]] = None,
+        wrapper_dirs: Iterable[str] = (),
     ) -> None:
         self.dest_dir = Path(dest_dir)
         self.dest_dir.mkdir(parents=True, exist_ok=True)
         self._dest_resolved = self.dest_dir.resolve()
         self.content_encoding = content_encoding.strip().lower()
         self.max_total_bytes = max_total_bytes
+        # on_progress(n): bytes of the files so far, which is what the offer's total counts too
         self.on_progress = on_progress
+        self.wrapper_dirs = frozenset(wrapper_dirs)
 
         self.wire_bytes = 0
         self.extracted_bytes = 0
         self.extracted: list[Path] = []
         self.complete = False
         self._top_dir_remap: dict[str, Path] = {}
+        self._made_files: list[Path] = []
+        self._made_dirs: list[Path] = []
 
         # Outer HTTP Content-Encoding decompressor (if header specifies gzip/deflate).
         self._outer_dec = None
@@ -581,7 +663,7 @@ class StreamingArchiveExtractor:
         if data:
             self._feed_inner(data)
         if self.on_progress is not None:
-            self.on_progress(self.wire_bytes)
+            self.on_progress(self.extracted_bytes)
         return self.complete
 
     def _feed_inner(self, data: bytes) -> None:
@@ -825,57 +907,67 @@ class StreamingArchiveExtractor:
         if rel.name.startswith("._"):
             # AppleDouble companion (resource fork, extended attributes)
             return
-        if SENDER_WRAPPER_DIR.fullmatch(rel.parts[0]):
+        if SENDER_WRAPPER_DIR.fullmatch(rel.parts[0]) or rel.parts[0] in self.wrapper_dirs:
             if len(rel.parts) == 1:
                 return
             rel = PurePosixPath(*rel.parts[1:])
+        rel = PurePosixPath(*(_fit_name(part) for part in rel.parts))
 
         mode = self._cpio_mode
         if stat.S_ISLNK(mode) or stat.S_ISFIFO(mode) or stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
             raise ValueError(f"special file type rejected: {name_raw!r}")
 
-        top = rel.parts[0]
         if stat.S_ISDIR(mode):
-            if len(rel.parts) == 1:
-                with _EXTRACT_LOCK:
-                    dir_path = _unique_target(self.dest_dir, rel)
-                    dir_path.mkdir(parents=True, exist_ok=True)
-                self._top_dir_remap[top] = dir_path
-            else:
-                root = self._top_dir_remap.get(top, self.dest_dir / top)
-                sub_path = (root / Path(*rel.parts[1:])).resolve()
-                if self._dest_resolved not in sub_path.parents:
-                    raise ValueError(f"directory escapes destination: {rel}")
-                sub_path.mkdir(parents=True, exist_ok=True)
-            return
-
-        if stat.S_ISREG(mode) or mode == 0:
-            if len(rel.parts) > 1 and top in self._top_dir_remap:
-                target = (self._top_dir_remap[top] / Path(*rel.parts[1:])).resolve()
-                if self._dest_resolved not in target.parents:
-                    raise ValueError(f"file escapes destination: {rel}")
-                target.parent.mkdir(parents=True, exist_ok=True)
-                self._cur_fh = target.open("wb")
-            elif len(rel.parts) == 1:
-                with _EXTRACT_LOCK:
-                    target = _unique_target(self.dest_dir, rel)
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-                    self._cur_fh = os.fdopen(fd, "wb")
-            else:
-                target = (self.dest_dir / Path(*rel.parts)).resolve()
-                if self._dest_resolved not in target.parents:
-                    raise ValueError(f"file escapes destination: {rel}")
-                target.parent.mkdir(parents=True, exist_ok=True)
-                self._cur_fh = target.open("wb")
+            self._make_dirs(self._place(rel))
+        elif stat.S_ISREG(mode) or mode == 0:
+            self._check_space(self._cpio_filesize)
+            with _EXTRACT_LOCK:
+                target = _unique_target(self.dest_dir, self._place(rel).relative_to(self._dest_resolved))
+                self._make_dirs(target.parent)
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            self._cur_fh = os.fdopen(fd, "wb", buffering=_WRITE_BUFFER)
             self._cur_target = target
+            self._made_files.append(target)
             self._cur_skip = False
+
+    def _place(self, rel: PurePosixPath) -> Path:
+        """Where a member goes: a folder whose name is taken becomes "folder-1" for all its files."""
+        if len(rel.parts) == 1 and not stat.S_ISDIR(self._cpio_mode):
+            return self._dest_resolved / rel.name
+        top = rel.parts[0]
+        root = self._top_dir_remap.get(top)
+        if root is None:
+            with _EXTRACT_LOCK:
+                root = _unique_target(self.dest_dir, PurePosixPath(top))
+                self._make_dirs(root)
+            self._top_dir_remap[top] = root
+        path = root.joinpath(*rel.parts[1:])
+        if self._dest_resolved not in path.resolve().parents:
+            raise ValueError(f"path escapes destination: {rel}")
+        return path
+
+    def _make_dirs(self, path: Path) -> None:
+        missing = []
+        while path != self._dest_resolved and not path.exists():
+            missing.append(path)
+            path = path.parent
+        for d in reversed(missing):
+            d.mkdir(exist_ok=True)
+            self._made_dirs.append(d)
+
+    def _check_space(self, size: int) -> None:
+        if size < 1 << 20:
+            return
+        vfs = os.statvfs(self.dest_dir)
+        free = vfs.f_bavail * vfs.f_frsize
+        reserve = min(DISK_RESERVE, vfs.f_blocks * vfs.f_frsize // 20)
+        if size + reserve > free:
+            raise OSError(errno.ENOSPC, f"not enough disk space: the file needs {size / 1e6:.0f} MB, "
+                          f"{max(0, free - reserve) / 1e6:.0f} MB can be used")
 
     def _begin_entry_data(self) -> None:
         self._cpio_data_rem = self._cpio_filesize
         if not self._cur_skip and self._cur_target is not None:
-            if self._cur_fh is None:
-                self._cur_fh = self._cur_target.open("wb")
             if self._cpio_data_rem == 0:
                 self._cur_fh.close()
                 self._cur_fh = None
@@ -918,7 +1010,7 @@ class StreamingArchiveExtractor:
         return list(self.extracted)
 
     def abort(self) -> None:
-        """Close and remove any partial file being written on failure/cancel."""
+        """Failed or cancelled: remove everything this archive left behind."""
         self._aborted = True
         if self._cur_fh is not None:
             try:
@@ -926,9 +1018,17 @@ class StreamingArchiveExtractor:
             except OSError:
                 pass
             self._cur_fh = None
-        if self._cur_target is not None:
+        self._cur_target = None
+        self.extracted.clear()
+        for path in self._made_files:
             try:
-                self._cur_target.unlink(missing_ok=True)
+                path.unlink(missing_ok=True)
             except OSError:
                 pass
-            self._cur_target = None
+        for path in reversed(self._made_dirs):
+            try:
+                path.rmdir()  # only if empty: someone else's file may be in it by now
+            except OSError:
+                pass
+        self._made_files.clear()
+        self._made_dirs.clear()

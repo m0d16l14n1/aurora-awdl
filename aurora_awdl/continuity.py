@@ -49,6 +49,7 @@ LOG = logging.getLogger(__name__)
 
 HANDOFF_DEFAULT_PORT = 8774
 MAX_CLIPBOARD_BYTES = 1024 * 1024
+MAX_PEERS = 32
 
 
 # ---------------------------------------------------------------- desktop clipboard helpers
@@ -242,6 +243,8 @@ class ContinuityMonitor:
         key = (frame.tlv_type, frame.payload)
         if now - self._seen.get(key, 0.0) < 3.0:
             return
+        if len(self._seen) >= 512:  # every device nearby sends a new payload every few seconds
+            self._seen = {k: t for k, t in self._seen.items() if now - t < 3.0}
         self._seen[key] = now
         ev = summarize_continuity_frame(frame)
         if self.on_event is not None:
@@ -296,6 +299,7 @@ class HandoffPeerService:
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._last_clip_hash = ""
+        self._free_conns = threading.BoundedSemaphore(8)
 
     def start(self) -> None:
         info = ensure_interface_up(self.ifname)
@@ -382,25 +386,45 @@ class HandoffPeerService:
         if rec.ipv6:
             ensure_peer_neighbor(self._info.name, rec.ipv6)
         with self._lock:
+            self._peers.pop(rec.instance, None)  # to the end: the one longest unheard goes first
             self._peers[rec.instance] = rec
+            while len(self._peers) > MAX_PEERS:
+                del self._peers[next(iter(self._peers))]
 
     def _browse_loop(self) -> None:
         while not self._stop.wait(2.0):
-            if self._mdns is not None:
-                self._mdns.send_query(HANDOFF_SERVICE)
+            mdns = self._mdns
+            if mdns is not None:
+                mdns.send_query(HANDOFF_SERVICE)
 
     def _accept_loop(self) -> None:
-        assert self._sock is not None
+        sock = self._sock
+        assert sock is not None
         while not self._stop.is_set():
             try:
-                conn, addr = self._sock.accept()
+                conn, addr = sock.accept()
             except socket.timeout:
                 continue
-            except OSError:
-                break
+            except OSError as exc:
+                if self._stop.wait(0.2):  # stop() closed it
+                    break
+                LOG.debug("Handoff accept: %s", exc)  # too many open files, say: that passes
+                continue
+            if not self._free_conns.acquire(blocking=False):
+                conn.close()
+                continue
             threading.Thread(target=self._handle_conn, args=(conn, addr[0]), daemon=True).start()
 
     def _handle_conn(self, raw_sock: socket.socket, remote_ip: str) -> None:
+        try:
+            self._read_message(raw_sock, remote_ip)
+        except Exception as exc:
+            LOG.warning("Handoff message from %s: %s", remote_ip, exc)
+        finally:
+            raw_sock.close()
+            self._free_conns.release()
+
+    def _read_message(self, raw_sock: socket.socket, remote_ip: str) -> None:
         try:
             raw_sock.settimeout(5.0)
             with self._ssl_ctx.wrap_socket(raw_sock, server_side=True) as tls:

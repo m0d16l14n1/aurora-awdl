@@ -16,6 +16,7 @@ import hashlib
 import json
 import logging
 from pathlib import Path
+import secrets
 import threading
 import time
 from typing import Optional, Sequence
@@ -59,6 +60,18 @@ def make_device_key(sender_id: str = "", cert_sha256: str = "", name: str = "") 
         return f"cert:{cert_sha256.strip().lower()[:32]}"
     digest = hashlib.sha256(name.strip().lower().encode("utf-8")).hexdigest()[:16]
     return f"name:{digest}"
+
+
+def own_sender_id() -> str:
+    """The SenderID we ask with: always the same on one machine, so that a receiver that trusts us
+    ("Known Devices") knows us again. It does not give away the machine ID it is made from."""
+    try:
+        machine = Path("/etc/machine-id").read_text(encoding="ascii").strip()
+    except (OSError, ValueError):
+        machine = ""
+    if not machine:
+        return secrets.token_hex(6)
+    return hashlib.sha256(f"aurora-awdl-sender\0{machine}".encode()).hexdigest()[:12]
 
 
 class TrustStore:
