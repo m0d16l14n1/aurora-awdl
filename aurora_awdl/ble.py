@@ -285,6 +285,7 @@ class BlueZAdvertiser:
                 ],
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=5,
                 check=False,
             )
@@ -305,6 +306,7 @@ class BlueZAdvertiser:
                 cmd,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=5,
                 check=False,
             )
@@ -321,22 +323,16 @@ class BlueZAdvertiser:
         """Remove the active BLE wake advertisement."""
         if not self._active:
             return
+        self._active = False
         btmgmt = shutil.which("btmgmt")
         if btmgmt:
-            subprocess.run(
-                [
-                    btmgmt,
-                    "--index",
-                    str(self.adapter_index),
-                    "rm-adv",
-                    str(self._instance_id),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-        self._active = False
+            try:
+                subprocess.run(
+                    [btmgmt, "--index", str(self.adapter_index), "rm-adv", str(self._instance_id)],
+                    capture_output=True, text=True, errors="replace", timeout=5, check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                LOG.debug("BLE wake advertisement not removed: %s", exc)
 
 
 _HEX_DATA_RE = re.compile(r"Data(?:\[\d+\])?:\s*([0-9a-fA-F ]+)")
@@ -400,21 +396,12 @@ class BlueZWakeListener:
         if not btmon:
             LOG.debug("btmon not found; skipping BLE wake listener")
             return False
-        try:
-            self._proc = subprocess.Popen(
-                [btmon, "-i", str(self.adapter_index)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                bufsize=1,
-            )
-        except OSError as exc:
-            LOG.debug("BLE wake listener unavailable: %s", exc)
-            self._proc = None
-            return False
         self._stop.clear()
+        if not self._spawn(btmon):
+            return False
         self._thread = threading.Thread(
-            target=self._loop,
+            target=self._watch,
+            args=(btmon,),
             name=f"ble-wake-hci{self.adapter_index}",
             daemon=True,
         )
@@ -427,6 +414,42 @@ class BlueZWakeListener:
             )
             self._scan_thread.start()
         return True
+
+    def _spawn(self, btmon: str) -> bool:
+        try:
+            proc = subprocess.Popen(
+                [btmon, "-i", str(self.adapter_index)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                errors="replace",  # device names come straight off the air
+                bufsize=1,
+            )
+        except OSError as exc:
+            LOG.debug("BLE wake listener unavailable: %s", exc)
+            return False
+        with self._scan_lock:
+            if self._stop.is_set():
+                proc.kill()
+                proc.wait()
+                return False
+            self._proc = proc
+        return True
+
+    def _watch(self, btmon: str) -> None:
+        """Read btmon for as long as we listen; when it ends (the adapter restarted), start it again."""
+        while True:
+            try:
+                self._loop()
+            except Exception as exc:
+                LOG.warning("BLE wake listener: %s", exc)
+            proc = self._proc
+            if proc is not None:
+                proc.kill()
+                proc.wait()
+            if self._stop.wait(3.0) or not self._spawn(btmon):
+                return
+            LOG.debug("btmon restarted")
 
     def _scan_loop(self) -> None:
         btmgmt = shutil.which("btmgmt")
@@ -560,16 +583,17 @@ class BlueZWakeListener:
                     scan_proc.kill()
                 except OSError:
                     pass
-        if self._proc is not None:
+        with self._scan_lock:
+            proc, self._proc = self._proc, None
+        if proc is not None:
             try:
-                self._proc.terminate()
-                self._proc.wait(timeout=2.0)
+                proc.terminate()
+                proc.wait(timeout=2.0)
             except (OSError, subprocess.SubprocessError):
                 try:
-                    self._proc.kill()
+                    proc.kill()
                 except OSError:
                     pass
-            self._proc = None
         if self._scan_thread is not None:
             self._scan_thread.join(timeout=2.0)
             self._scan_thread = None
