@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ctypes
 from dataclasses import dataclass
 import logging
 import os
@@ -17,6 +18,45 @@ from typing import Optional
 
 _LEARNED_MACS: dict[str, str] = {}  # normalized link-local IPv6 -> MAC
 _LEARNED_LOCK = threading.Lock()
+_LEARNED_MAX = 1024  # anyone on the link can make up addresses
+
+SO_ATTACH_FILTER = getattr(socket, "SO_ATTACH_FILTER", 26)
+
+
+def _bpf_program() -> bytes:
+    """Classic BPF for whole Ethernet frames that are IPv6: pass only what introduces a peer, that
+    is ICMPv6 (neighbour discovery), mDNS and the SYN of a TCP connection.
+
+    Without it every packet of a transfer is copied to this process and looked at in Python.
+    """
+    ld_b, jeq, jset, ldh, ret = 0x30, 0x15, 0x45, 0x28, 0x06
+    code = [
+        (ld_b, 0, 0, 20),            # 0: next header
+        (jeq, 8, 0, 58),             # 1: ICMPv6 -> pass
+        (jeq, 7, 0, 0),              # 2: hop-by-hop options (multicast listener reports) -> pass
+        (jeq, 0, 2, 6),              # 3: TCP?
+        (ld_b, 0, 0, 14 + 40 + 13),  # 4: its flags
+        (jset, 4, 3, 0x02),          # 5: SYN -> pass, else drop
+        (jeq, 0, 2, 17),             # 6: UDP? else drop
+        (ldh, 0, 0, 14 + 40),        # 7: its source port
+        (jeq, 1, 0, 5353),           # 8: mDNS -> pass, else drop
+        (ret, 0, 0, 0),              # 9: drop
+        (ret, 0, 0, 128),            # 10: pass, the first 128 bytes
+    ]
+    return b"".join(struct.pack("@HBBI", *ins) for ins in code)
+
+
+def attach_peer_filter(sock: socket.socket) -> bool:
+    """Put _bpf_program() on an AF_PACKET socket."""
+    prog = _bpf_program()
+    buf = ctypes.create_string_buffer(prog, len(prog))
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, SO_ATTACH_FILTER,
+                        struct.pack("@HP", len(prog) // 8, ctypes.addressof(buf)))
+        return True
+    except OSError as exc:
+        LOG.debug("packet filter: %s", exc)
+        return False
 
 
 def remember_peer_mac(ipv6: str, mac: str) -> None:
@@ -24,6 +64,8 @@ def remember_peer_mac(ipv6: str, mac: str) -> None:
     addr = ipv6.split("%", 1)[0].strip().lower()
     if addr.startswith("fe80:") and len(mac.split(":")) == 6:
         with _LEARNED_LOCK:
+            if addr not in _LEARNED_MACS and len(_LEARNED_MACS) >= _LEARNED_MAX:
+                _LEARNED_MACS.clear()
             _LEARNED_MACS[addr] = mac.lower()
 
 
@@ -46,11 +88,18 @@ class NeighborLearner:
 
     def start(self) -> bool:
         try:
-            sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x86DD))
-            sock.bind((self.ifname, 0))
+            # Protocol 0: nothing arrives until bind(), so no packet slips past the filter
+            sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0)
+        except OSError as exc:
+            LOG.debug("NeighborLearner on %s unavailable: %s", self.ifname, exc)
+            return False
+        try:
+            attach_peer_filter(sock)
+            sock.bind((self.ifname, 0x86DD))
             sock.settimeout(0.5)
         except OSError as exc:
             LOG.debug("NeighborLearner on %s unavailable: %s", self.ifname, exc)
+            sock.close()
             return False
         self._sock = sock
         self._stop.clear()
@@ -59,31 +108,43 @@ class NeighborLearner:
         return True
 
     def _loop(self) -> None:
-        assert self._sock is not None
+        sock = self._sock
+        assert sock is not None
         while not self._stop.is_set():
             try:
-                pkt = self._sock.recv(128)
+                pkt = sock.recv(128)
             except socket.timeout:
                 continue
-            except OSError:
-                break
-            if len(pkt) < 54:
+            except OSError as exc:
+                # ENETDOWN when the interface goes down; the socket works again once it is back up
+                if not self._stop.wait(1.0):
+                    LOG.debug("NeighborLearner on %s: %s", self.ifname, exc)
                 continue
-            src_mac = ":".join(f"{b:02x}" for b in pkt[6:12])
-            if src_mac == self.local_mac or src_mac == "00:00:00:00:00:00":
-                continue
-            raw_ip = pkt[22:38]
-            if raw_ip[0] != 0xFE or (raw_ip[1] & 0xC0) != 0x80:
-                continue
-            src_ip = socket.inet_ntop(socket.AF_INET6, raw_ip).lower()
-            if self._seen.get(src_ip) == src_mac:
-                continue
-            self._seen[src_ip] = src_mac
-            remember_peer_mac(src_ip, src_mac)
-            # Only install permanent neighbor proactively when EUI-64 inversion would miss it.
-            if ipv6_eui64_to_mac(src_ip) != src_mac:
-                LOG.info("Learned non-EUI-64 AWDL peer neighbor %s -> %s", src_ip, src_mac)
-                ensure_peer_neighbor(self.ifname, src_ip, mac=src_mac, register=False)
+            try:
+                self._note(pkt)
+            except Exception as exc:
+                LOG.debug("NeighborLearner on %s: %s", self.ifname, exc)
+
+    def _note(self, pkt: bytes) -> None:
+        if len(pkt) < 54:
+            return
+        src_mac = ":".join(f"{b:02x}" for b in pkt[6:12])
+        if src_mac == self.local_mac or src_mac == "00:00:00:00:00:00" or pkt[6] & 0x01:
+            return
+        raw_ip = pkt[22:38]
+        if raw_ip[0] != 0xFE or (raw_ip[1] & 0xC0) != 0x80:
+            return
+        src_ip = socket.inet_ntop(socket.AF_INET6, raw_ip).lower()
+        if self._seen.get(src_ip) == src_mac:
+            return
+        if len(self._seen) >= _LEARNED_MAX:
+            self._seen.clear()
+        self._seen[src_ip] = src_mac
+        remember_peer_mac(src_ip, src_mac)
+        # Only install permanent neighbor proactively when EUI-64 inversion would miss it.
+        if ipv6_eui64_to_mac(src_ip) != src_mac:
+            LOG.info("Learned non-EUI-64 AWDL peer neighbor %s -> %s", src_ip, src_mac)
+            ensure_peer_neighbor(self.ifname, src_ip, mac=src_mac, register=False)
 
     def stop(self) -> None:
         self._stop.set()
@@ -220,7 +281,16 @@ def get_interface_info(ifname: str = "awdl0") -> Optional[InterfaceInfo]:
     )
 
 
-def _bring_link_up_retry(ifname: str, retries: int = 15, delay: float = 1.0) -> bool:
+def _pause(seconds: float, stop: Optional[threading.Event]) -> bool:
+    """Sleep; True if stop was set meanwhile."""
+    if stop is None:
+        time.sleep(seconds)
+        return False
+    return stop.wait(seconds)
+
+
+def _bring_link_up_retry(ifname: str, retries: int = 15, delay: float = 1.0,
+                         stop: Optional[threading.Event] = None) -> bool:
     """Run `ip link set dev <ifname> up`, retrying cleanly if a Wi-Fi scan holds the radio (-EBUSY)."""
     for attempt in range(max(1, retries)):
         try:
@@ -240,20 +310,22 @@ def _bring_link_up_retry(ifname: str, retries: int = 15, delay: float = 1.0) -> 
         if "busy" in err.lower() and attempt + 1 < retries:
             LOG.info("%s busy (Wi-Fi scan in progress); retrying in %.1f s (%d/%d)",
                      ifname, delay, attempt + 1, retries)
-            time.sleep(delay)
+            if _pause(delay, stop):
+                return False
             continue
         LOG.warning("ip link set %s up failed: %s", ifname, err)
         return False
     return False
 
 
-def ensure_interface_up(ifname: str = "awdl0") -> Optional[InterfaceInfo]:
+def ensure_interface_up(ifname: str = "awdl0",
+                        stop: Optional[threading.Event] = None) -> Optional[InterfaceInfo]:
     """Bring the AWDL interface up and ensure its EUI-64 IPv6 link-local address exists."""
     info = get_interface_info(ifname)
     if info is None:
         LOG.warning("Interface %s not present", ifname)
         return None
-    if not _bring_link_up_retry(ifname):
+    if not _bring_link_up_retry(ifname, stop=stop):
         return None
     try:
         subprocess.run(
@@ -317,23 +389,24 @@ def _set_ipv6_disabled(ifname: str, disabled: bool) -> None:
 
 
 def quiet_start(ifname: str = "awdl0", seconds: float = 20.0,
-                debugfs_root: Path = Path("/sys/kernel/debug/apple_centauri")) -> bool:
+                debugfs_root: Path = Path("/sys/kernel/debug/apple_centauri"),
+                stop: Optional[threading.Event] = None) -> bool:
     """Start a new AWDL session with nothing in it for a while, as the sessions peers answered began.
 
     Only when the interface is down (a session we start ourselves): no service TLVs, the
     driver's default host name, IPv6 off so nothing is sent; after @seconds IPv6 goes back on
-    in the same session. Returns True when it ran.
+    in the same session. Returns True when it ran. Setting stop ends the wait early.
     """
     if seconds <= 0 or interface_admin_up(ifname):
         return False
     clear_awdl_service_tlvs(debugfs_root=debugfs_root)
     set_awdl_arpa("aurora", debugfs_root=debugfs_root)
     _set_ipv6_disabled(ifname, True)
-    if not _bring_link_up_retry(ifname):
+    if not _bring_link_up_retry(ifname, stop=stop):
         _set_ipv6_disabled(ifname, False)
         return False
     LOG.info("Quiet AWDL start: nothing published for %.0f s", seconds)
-    time.sleep(seconds)
+    _pause(seconds, stop)
     _set_ipv6_disabled(ifname, False)
     return True
 
