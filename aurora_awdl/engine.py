@@ -39,7 +39,15 @@ import uuid
 
 from . import awdl as _awdl
 from .archive import total_paths_size
-from .ble import BlueZAdvertiser, BlueZWakeListener, build_wake_payload
+from .ble import (
+    HANDOFF_TLV_TYPE,
+    BlueZAdvertiser,
+    BlueZWakeListener,
+    ContinuityFrame,
+    HandoffFrame,
+    build_wake_payload,
+    decode_continuity_frame,
+)
 from .continuity import build_webloc_bytes, extract_handoff_items, parse_webloc_bytes
 from .http_proto import ShareClient, ShareServer, IncomingOffer
 from .mdns import ASQUIC_SERVICE, DEFAULT_SHARE_FLAGS, SharePeer, LinkLocalMdns
@@ -68,6 +76,8 @@ MAX_WEBLOC = 64 * 1024
 SAVE_ON_EXIT = 10.0
 # The receiving window the front-ends offer ("Everyone for 10 minutes", as on an iPhone).
 DEFAULT_WINDOW = 600
+# seconds; a device that has something to paste says so for two minutes
+COPY_REPEATS = 150.0
 
 Emit = Callable[[str, dict], None]
 Deliver = Callable[[list[Path], "Transfer"], list[Path]]
@@ -308,6 +318,7 @@ class Engine:
         self._seeded: set[str] = set()
         self._neigh_seeded: set[str] = set()
         self._last_wake_announce = 0.0
+        self._copies_heard: dict[tuple[int, int], float] = {}
         self._stop = threading.Event()
         self._loop_thread: Optional[threading.Thread] = None
 
@@ -673,9 +684,26 @@ class Engine:
         if self.use_ble:
             self._wake = BlueZWakeListener(
                 adapter_index=self.hci,
-                on_wake=lambda _p: self._trigger_wake_announce())
+                on_wake=lambda _p: self._trigger_wake_announce(),
+                on_continuity=self._heard_copy)
             self._ble_later(self._wake.start)
         LOG.info("Receiving: visible as %s", self.computer_name)
+
+    def _heard_copy(self, frame: ContinuityFrame) -> None:
+        """An Apple device nearby says over Bluetooth that it has something to paste. It repeats that for
+        two minutes, so only the first of the same is news."""
+        if frame.tlv_type != HANDOFF_TLV_TYPE:
+            return
+        decoded = decode_continuity_frame(frame)
+        if not isinstance(decoded, HandoffFrame) or not decoded.clipboard_ready:
+            return
+        now, key = time.monotonic(), (decoded.sequence, decoded.auth_tag)
+        fresh = now - self._copies_heard.pop(key, float("-inf")) > COPY_REPEATS
+        self._copies_heard[key] = now
+        while len(self._copies_heard) > 64:
+            del self._copies_heard[next(iter(self._copies_heard))]
+        if fresh:
+            self._emit("copy-nearby", {})
 
     def _trigger_wake_announce(self) -> None:
         """Async multi-wave mDNS burst covering both immediate and delayed (+1..4 s) iOS AWDL sync."""
