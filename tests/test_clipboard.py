@@ -11,6 +11,8 @@ from aurora_awdl.appleclip import AppleClipboard
 from aurora_awdl.ble import HANDOFF_TLV_TYPE, ContinuityFrame
 from aurora_awdl.clipboard import ClipboardService, Settings
 from aurora_awdl.clipdata import GNOME_FILES, URI_LIST, files_content, paths_of
+from aurora_awdl.clippair import Devices, Identity, Joiner, call, client_context
+from aurora_awdl.clipshare import ClipShare
 from aurora_awdl.engine import Engine
 from tests.test_appleclip import MAC, FakeClip, FakeDevice, identity_files, text_pb
 from tests.test_clip import WithKwin
@@ -47,7 +49,9 @@ class ServiceTests(unittest.TestCase):
                                connect=self.mac.connect)
         s = ClipboardService(on_copy=lambda *a: self.copies.append(a), on_notice=self.notices.append,
                              on_state=lambda: self.states.append(s.state()), config=self.dir / "config",
-                             cache=self.dir / "cache", runtime=self.dir / "run", clip=desk, apple=apple)
+                             cache=self.dir / "cache", runtime=self.dir / "run", clip=desk, apple=apple,
+                             share=ClipShare(self.dir / "config" / "paired", desk, self.dir / "run" / "pasted", port=0,
+                                             where=lambda: None))
         self.addCleanup(s.stop)
         return s
 
@@ -75,6 +79,49 @@ class ServiceTests(unittest.TestCase):
         s.forget_identity()
         wait_for(lambda: not s.state()["apple"] and not s.apple.running, "the end")
         self.assertEqual(list((self.dir / "config" / "apple").iterdir()), [])
+
+    def test_pair_a_mac(self):
+        asked, ended = [], []
+        s = self.service()
+        s.share.on_pair, s.on_pair_end = (lambda *a: asked.append(a)), (lambda *a: ended.append(a))
+        s.start()
+        s.set_on(False)
+        s.open_pairing()  # turns it on
+        wait_for(lambda: s.share.running and s.share.pairing.open, "the window")
+        self.assertTrue(s.state()["on"])
+        addr, known = [("127.0.0.1", s.share.port)], Devices(self.dir / "devices.json")
+        join = Joiner(Identity(self.dir / "mac"), "Studio", "mac", addr)
+        code = join.start()
+        self.assertEqual(asked, [("Studio", "mac", code)])
+        s.pair_answer(True)
+        self.assertTrue(join.confirm(True, known))
+        wait_for(lambda: ended, "the end")
+        self.assertEqual((ended, s.state()["status"]), ([("Studio", "")], "No device in reach"))
+        ctx = client_context(join.me, known.all()[0]["cert"])
+        seq = call(addr, ctx, "GET", "/wait?after=-1")["seq"]
+        self.assertEqual(s.state()["status"], "With Studio")
+        self.assertEqual([(d["name"], d["online"]) for d in s.state()["paired"]], [("Studio", True)])
+        self.desk.content, self.desk.serial = {"text/plain": b"from here"}, 99
+        self.desk.on_change(self.desk.selection())
+        news = call(addr, ctx, "GET", f"/wait?after={seq}")
+        self.assertEqual(list(news["clip"]["types"]), ["text/plain"])
+        call(addr, ctx, "POST", "/clip", {"id": "1", "age": 0, "types": {"text/plain": 1}, "data": {"text/plain": "eA=="}})
+        self.assertEqual((self.desk.text, self.copies), ("x", [("Studio", "text")]))
+        s.set_on(False)
+        wait_for(lambda: not s.share.running, "the end")
+        self.assertEqual((s.state()["status"], len(s.state()["paired"])), ("Off", 1))
+        s.remove_device(s.state()["paired"][0]["id"])
+        wait_for(lambda: not s.state()["paired"], "it to be gone")
+
+    def test_pairing_without_a_desktop(self):
+        ended = []
+        self.desk.there = False
+        s = self.service()
+        s.on_pair_end = lambda *a: ended.append(a)
+        s.start()
+        s.open_pairing()
+        wait_for(lambda: ended, "the answer")
+        self.assertEqual(ended, [("", "No desktop")])
 
     def test_the_desktop_goes_and_comes(self):
         identity_files(self.dir / "config" / "apple")

@@ -85,17 +85,17 @@ fi
 if [ "$DEPS" = yes ]; then
   say "Installing dependencies"
   if command -v pacman >/dev/null; then
-    pacman -S --needed --noconfirm python python-gobject gtk4 libadwaita iproute2 openssl bluez-utils polkit \
+    pacman -S --needed --noconfirm python python-gobject gtk4 libadwaita iproute2 openssl bluez-utils polkit fuse3 \
       || warn "pacman could not install everything"
   elif command -v apt-get >/dev/null; then
     apt-get update -qq || true
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 python3-gi gir1.2-gtk-4.0 \
-      gir1.2-adw-1 iproute2 openssl bluez polkitd || warn "apt-get could not install everything"
+      gir1.2-adw-1 iproute2 openssl bluez polkitd fuse3 || warn "apt-get could not install everything"
   elif command -v dnf >/dev/null; then
-    dnf install -y python3 python3-gobject gtk4 libadwaita iproute openssl bluez polkit \
+    dnf install -y python3 python3-gobject gtk4 libadwaita iproute openssl bluez polkit fuse3 \
       || warn "dnf could not install everything"
   else
-    warn "unknown package manager: install Python 3 with PyGObject, GTK 4, libadwaita, iproute2, openssl, BlueZ"
+    warn "unknown package manager: install Python 3 with PyGObject, GTK 4, libadwaita, iproute2, openssl, BlueZ, fuse3"
   fi
 fi
 python3 -c 'import gi; gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1")

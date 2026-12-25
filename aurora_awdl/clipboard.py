@@ -19,7 +19,9 @@ import time
 from typing import Callable, Mapping, Optional, Sequence
 
 from . import appleclip
+from .clipcopy import ClipError
 from .clipdata import files_content
+from .clipshare import ClipShare
 from .wlclip import ClipboardError, Content, Selection, WaylandClipboard, text_content
 
 LOG = logging.getLogger(__name__)
@@ -76,22 +78,31 @@ class Settings:
 
 class ClipboardService:
     """on_copy(device, what) after something from another device was put on the clipboard;
-    on_notice(text) is for the user; on_state() when state() changed. All come from other threads."""
+    on_notice(text) is for the user; on_state() when state() changed. on_pair(name, kind, digits) asks for
+    pair_answer(); on_pair_end(name or "", why). All come from other threads."""
 
     def __init__(self, on_copy: Optional[Callable[[str, str], None]] = None,
                  on_notice: Optional[Callable[[str], None]] = None,
                  on_state: Optional[Callable[[], None]] = None,
                  config: Optional[Path] = None, cache: Optional[Path] = None, runtime: Optional[Path] = None,
-                 clip: Optional[WaylandClipboard] = None, apple: Optional[appleclip.AppleClipboard] = None) -> None:
+                 clip: Optional[WaylandClipboard] = None, apple: Optional[appleclip.AppleClipboard] = None,
+                 share: Optional[ClipShare] = None, on_pair: Optional[Callable[[str, str, str], None]] = None,
+                 on_pair_end: Optional[Callable[[str, str], None]] = None) -> None:
         self.config, self.cache = config or config_dir(), cache or cache_dir()
         self.runtime = runtime or runtime_dir()
-        self.on_state = on_state
+        self.on_copy, self.on_state, self.on_pair_end = on_copy, on_state, on_pair_end
         self.settings = Settings(self.config / "settings.json")
         self.clip = clip or WaylandClipboard()
         self.clip.on_change, self.clip.on_lost = self._changed, self._lost
         self.apple_dir = self.config / "apple"
         self.apple = apple or appleclip.AppleClipboard(self.apple_dir, self.clip, self.cache / "apple")
-        self.apple.on_copy, self.apple.on_notice, self.apple.on_state = on_copy, on_notice, self._tell
+        self.apple.on_notice, self.apple.on_state = on_notice, self._tell
+        self.share = share or ClipShare(self.config / "paired", self.clip, self.runtime / "pasted")
+        self.share.on_notice, self.share.on_state = on_notice, self._tell
+        self.share.on_pair, self.share.on_pair_end = on_pair, self._pair_ended
+        # What one of the two brought is newer than anything the other one knows of
+        self.apple.on_copy = lambda who, what: self._copied(self.share, who, what)
+        self.share.on_copy = lambda who, what: self._copied(self.apple, who, what)
         self._jobs: queue.SimpleQueue = queue.SimpleQueue()
         self._worker: Optional[threading.Thread] = None
         self._lock_fd = -1
@@ -149,21 +160,54 @@ class ClipboardService:
             self._apply()
         self._jobs.put(job)
 
+    def open_pairing(self, seconds: float = 600.0) -> None:
+        """Let a device pair. It is found, and may ask, until then or until close_pairing()."""
+        def job() -> None:
+            if not self.clip.connected:
+                self._pair_ended(None, self._error or "The clipboard is not there")
+                return
+            self.settings["on"] = True
+            self._apply()
+            try:
+                self.share.open_pairing(seconds)
+            except (ClipError, OSError) as exc:
+                self._pair_ended(None, str(exc))
+        self._jobs.put(job)
+
+    def close_pairing(self) -> None:
+        self._jobs.put(self.share.close_pairing)
+
+    def pair_answer(self, same: bool) -> None:
+        self.share.answer(same)
+
+    def _pair_ended(self, dev: Optional[dict], why: str) -> None:
+        if self.on_pair_end is not None:
+            self.on_pair_end(dev["name"] if dev else "", why)
+
+    def remove_device(self, ident: str) -> None:
+        self._jobs.put(lambda: self.share.remove(ident))
+
     # --------------------------------------------------------------- state
 
     def state(self) -> dict:
-        """on: the switch; error: why nothing can work; apple: whether there is an identity."""
+        """on: the switch; error: why nothing can work; apple: whether there is an identity; paired: the
+        devices that share both ways."""
         setup = (self.apple_dir / appleclip.IDENTITY_FILES[0]).is_file()
-        on = self.settings["on"]
+        on, paired = self.settings["on"], self.share.devices()
+        here = [d["name"] for d in paired if d["online"]]
         if self._error:
             line = self._error
         elif not on:
             line = "Off"
-        elif not setup:
-            line = "No devices yet"
-        else:
+        elif self.share.error:
+            line = self.share.error
+        elif here:
+            line = "With " + ", ".join(here) + (f". {self.apple.status()}" if setup else "")
+        elif setup:
             line = self.apple.status()
-        return {"on": on, "error": self._error, "status": line, "apple": setup,
+        else:
+            line = "No device in reach" if paired else "No devices yet"
+        return {"on": on, "error": self._error, "status": line, "apple": setup, "paired": paired,
                 "devices": self.apple.devices() if on else []}
 
     def _tell(self) -> None:
@@ -186,6 +230,7 @@ class ClipboardService:
             LOG.debug("cannot set the clipboard: %s", exc)
             return False
         self.apple.note_local()
+        self.share.note_local()
         return True
 
     def copy_text(self, text: str) -> bool:
@@ -196,6 +241,12 @@ class ClipboardService:
 
     def _changed(self, sel: Selection) -> None:
         self.apple.local_change(sel)
+        self.share.local_change(sel)
+
+    def _copied(self, other, who: str, what: str) -> None:
+        other.note_local()
+        if self.on_copy is not None:
+            self.on_copy(who, what)
 
     def _lost(self) -> None:
         self._jobs.put(self._disconnected)
@@ -216,6 +267,7 @@ class ClipboardService:
             except Exception:
                 LOG.exception("the shared clipboard")
         self.apple.stop()
+        self.share.stop()
         self.clip.stop()
         self._release()
 
@@ -237,6 +289,7 @@ class ClipboardService:
 
     def _disconnected(self) -> None:
         self.apple.stop()
+        self.share.stop()
         self._set_error("The desktop's clipboard went away")
         self._retry_at = time.monotonic() + RECONNECT[0]
 
@@ -245,8 +298,10 @@ class ClipboardService:
         if self.settings["on"] and self.clip.connected:
             self.apple.start()
             self.apple.pause(self._locked)
+            self.share.start()
         else:
             self.apple.stop()
+            self.share.stop()
         self._tell()
 
     def _set_error(self, text: str) -> None:
