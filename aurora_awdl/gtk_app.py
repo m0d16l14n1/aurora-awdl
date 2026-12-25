@@ -42,6 +42,8 @@ gi.require_version("Adw", "1")
 gi.require_version("Gsk", "4.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Graphene, Gsk, Gtk, Pango  # noqa: E402
 
+from . import outbox  # noqa: E402
+
 APP_ID = "org.aurora.Awdl"
 BUS_NAME = "org.aurora.Awdl1"
 OBJECT_PATH = "/org/aurora/Awdl1"
@@ -61,6 +63,9 @@ KIND_ICONS = {
     "computer": ["computer-symbolic"],
     "other": ["network-wireless-symbolic"],
 }
+
+IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff")
+MAX_CLIP_IMAGE = 64 * 1000 * 1000  # bytes of an image file that is still decoded for the clipboard
 
 CSS = b"""
 .awdl-tile { padding: 10px 6px; border-radius: 14px; }
@@ -85,6 +90,54 @@ def human_size(n: int) -> str:
             return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
         n /= 1000.0
     return f"{n} B"
+
+
+ACTIVE = ("waiting", "sending", "receiving")
+
+
+class RateMeter:
+    """Speed and time left of one transfer, from the byte counts the service reports."""
+
+    WINDOW = 5.0  # seconds: AWDL delivers in bursts, a shorter window jumps around
+
+    def __init__(self) -> None:
+        self._points: list[tuple[float, int]] = []
+
+    def add(self, done: int, now: Optional[float] = None) -> None:
+        now = time.monotonic() if now is None else now
+        if self._points and done < self._points[-1][1]:
+            self._points.clear()  # the sender started over
+        self._points.append((now, done))
+        while len(self._points) > 2 and now - self._points[1][0] >= self.WINDOW:
+            self._points.pop(0)
+
+    def rate(self) -> float:
+        """Bytes per second; 0 until there is a second's worth to go by."""
+        if len(self._points) < 2:
+            return 0.0
+        (t0, b0), (t1, b1) = self._points[0], self._points[-1]
+        return (b1 - b0) / (t1 - t0) if t1 - t0 >= 1.0 else 0.0
+
+    def text(self, total: int) -> str:
+        """"12.3 MB/s · 40 s left", or "" while the speed is not known."""
+        rate = self.rate()
+        if rate < 1:
+            return ""
+        out = f"{human_size(int(rate))}/s"
+        left = (total - self._points[-1][1]) / rate if total else 0.0
+        if left >= 90:
+            out += f" · {round(left / 60)} min left"
+        elif left >= 1:
+            out += f" · {round(left)} s left"
+        return out
+
+
+def error_text(err) -> str:
+    """The message of a D-Bus error, without the "GDBus.Error:<name>: " in front of it."""
+    msg = getattr(err, "message", "") or ""
+    if msg.startswith("GDBus.Error:"):
+        msg = msg.partition(": ")[2]
+    return msg or "Something went wrong"
 
 
 def describe_files(files: list) -> str:
@@ -348,6 +401,7 @@ class AwdlWindow(Adw.ApplicationWindow):
         self.peer_transfers: dict[str, dict[str, dict]] = {}  # peer name -> {"out": ..., "in": ..., "latest": ...}
         self.active_transfers: dict[str, dict] = {}  # transfer id -> transfer dict
         self.transfer_rows: dict[str, Adw.ActionRow] = {}
+        self.rates: dict[str, RateMeter] = {}
         self.trusted_rows: dict[str, Adw.ActionRow] = {}
         self.pending_send: list[Gio.File] = []
         self.pending_text: Optional[tuple[str, str]] = None  # (text, title)
@@ -562,10 +616,37 @@ class AwdlWindow(Adw.ApplicationWindow):
         self.spinner.set_visible(not peers)
         self.nearby_hint.set_visible(not peers)
 
-    def apply_transfer(self, t: dict) -> None:
+    def sync_transfers(self, transfers: list[dict]) -> None:
+        """Show exactly the service's list. What it no longer knows (it was restarted) goes: a row
+        left at "Receiving…" would never move again, and the tray icon would stay busy."""
+        known = {str(t.get("id") or "") for t in transfers}
+        for tid in [i for i in self.transfer_rows if i not in known]:
+            self._drop_transfer(tid)
+        for t in transfers:
+            self.apply_transfer(t, announce=False)
+        self.transfers_group.set_visible(bool(self.transfer_rows))
+
+    def _drop_transfer(self, tid: str) -> None:
+        row = self.transfer_rows.pop(tid, None)
+        if row is not None:
+            self.transfers_group.remove(row)
+        self.active_transfers.pop(tid, None)
+        self.rates.pop(tid, None)
+        for pname, bucket in list(self.peer_transfers.items()):
+            gone = [k for k, t in bucket.items() if str(t.get("id") or "") == tid]
+            for k in gone:
+                del bucket[k]
+            if gone:
+                for tile in self.tiles.values():
+                    if tile.peer.get("name") == pname:
+                        tile.update(tile.peer, bucket)
+            if not bucket:
+                del self.peer_transfers[pname]
+
+    def apply_transfer(self, t: dict, announce: bool = True) -> None:
         tid = str(t.get("id") or "")
         st = t.get("state")
-        if st in ("waiting", "sending", "receiving"):
+        if st in ACTIVE:
             self.active_transfers[tid] = t
         else:
             self.active_transfers.pop(tid, None)
@@ -575,21 +656,22 @@ class AwdlWindow(Adw.ApplicationWindow):
             direction = "in" if t.get("direction") == "in" else "out"
             cur = bucket.get(direction)
             # Don't let an older finished transfer overwrite a newer active one in the same direction.
-            if cur is None or cur.get("id") == tid or st in ("waiting", "sending", "receiving") or cur.get("state") not in ("waiting", "sending", "receiving"):
+            if cur is None or cur.get("id") == tid or st in ACTIVE or cur.get("state") not in ACTIVE:
                 bucket[direction] = t
             bucket["latest"] = t
             for tile in self.tiles.values():
                 if tile.peer.get("name") == pname:
                     tile.update(tile.peer, bucket)
-        row = self.transfer_rows.get(t["id"])
+        row = self.transfer_rows.get(tid)
         if row is None:
             row = Adw.ActionRow()
+            row.shown = None
             row.icon = Gtk.Image(icon_name="folder-download-symbolic" if t["direction"] == "in"
                                  else "document-send-symbolic")
             row.add_prefix(row.icon)
             row.buttons = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
             row.add_suffix(row.buttons)
-            self.transfer_rows[t["id"]] = row
+            self.transfer_rows[tid] = row
             self.transfers_group.add(row)
             self.transfers_group.set_visible(True)
         files = t.get("files") or []
@@ -606,23 +688,37 @@ class AwdlWindow(Adw.ApplicationWindow):
                "failed": f"Failed: {t.get('error') or 'unknown error'}"}.get(st, st)
         done_b = int(t.get("done") or 0)
         total_b = int(t.get("total") or 0)
+        speed = ""
+        if st in ("sending", "receiving"):
+            meter = self.rates.setdefault(tid, RateMeter())
+            meter.add(done_b)
+            speed = meter.text(total_b)
+            speed = f" · {speed}" if speed else ""
+        else:
+            self.rates.pop(tid, None)
         if st == "sending" and total_b:
-            sub = f"Sending · {human_size(done_b)} of {human_size(total_b)}{proto}"
+            sub = f"Sending · {human_size(done_b)} of {human_size(total_b)}{speed}{proto}"
         elif st == "receiving":
             if total_b and done_b:
-                sub = f"Receiving · {human_size(done_b)} of {human_size(total_b)}{proto}"
+                sub = f"Receiving · {human_size(done_b)} of {human_size(total_b)}{speed}{proto}"
             elif done_b:
-                sub = f"Receiving · {human_size(done_b)}{proto}"
+                sub = f"Receiving · {human_size(done_b)}{speed}{proto}"
         row.set_subtitle(esc(sub))
+        # New buttons only when they differ: with a new Cancel button several times a second, a click
+        # on it began on one button and ended on the next, and did nothing
+        shown = "active" if st in ACTIVE else (st, tuple(t.get("paths") or ()))
+        if shown == row.shown:
+            return
+        row.shown = shown
         child = row.buttons.get_first_child()
         while child is not None:
             nxt = child.get_next_sibling()
             row.buttons.remove(child)
             child = nxt
-        if st in ("waiting", "sending", "receiving"):
+        if st in ACTIVE:
             b = Gtk.Button(icon_name="process-stop-symbolic", tooltip_text="Cancel")
             b.add_css_class("flat")
-            b.connect("clicked", lambda *_: self.app.backend.call("Cancel", GLib.Variant("(s)", (t["id"],))))
+            b.connect("clicked", lambda *_: self.app.backend.call("Cancel", GLib.Variant("(s)", (tid,))))
             row.buttons.append(b)
         if st == "done" and t["direction"] == "in" and t.get("paths"):
             paths = list(t["paths"])
@@ -641,7 +737,9 @@ class AwdlWindow(Adw.ApplicationWindow):
             row.buttons.append(c)
             row.buttons.append(o)
             row.buttons.append(f)
-            if t.get("trusted"):
+            if not announce:
+                pass
+            elif t.get("trusted"):
                 self.toasts.add_toast(Adw.Toast(title=esc(f"Received & copied {what} from {t.get('peer')}"), timeout=4))
             else:
                 self.toasts.add_toast(Adw.Toast(title=esc(f"Received {what} from {t.get('peer')}"), timeout=4))
@@ -689,7 +787,7 @@ class AwdlWindow(Adw.ApplicationWindow):
                 p = Path(s)
             else:
                 continue
-            if p.is_file():
+            if p.is_file() or p.is_dir():
                 paths.append(p)
         return paths
 
@@ -771,7 +869,8 @@ class AwdlWindow(Adw.ApplicationWindow):
 
         def _start_bg() -> None:
             from .sidecar import DisplayServer
-            srv = DisplayServer(ifname="awdl0", source="auto", enable_input=True, require_auth=True)
+            srv = DisplayServer(ifname="awdl0", source="auto", enable_input=True, require_auth=True,
+                                on_end=lambda: GLib.idle_add(self._on_display_ended, srv))
             try:
                 urls = srv.start()
             except Exception as exc:
@@ -783,6 +882,9 @@ class AwdlWindow(Adw.ApplicationWindow):
 
     def _on_display_started(self, srv, urls: list[str], err: str) -> bool:
         self.display_row.set_sensitive(True)
+        if srv is not None and srv.hub.over:
+            threading.Thread(target=srv.stop, daemon=True).start()
+            srv, err = None, "no picture from the desktop"
         if err or srv is None or not urls:
             self.display_row.handler_block(self.display_handler)
             self.display_row.set_active(False)
@@ -797,6 +899,12 @@ class AwdlWindow(Adw.ApplicationWindow):
         self.display_row.set_subtitle(esc(f"Active ({backend}) · One-time pairing link ready"))
         self.display_actions_row.set_subtitle(esc(self.display_url))
         self.display_actions_row.set_visible(True)
+        return False
+
+    def _on_display_ended(self, srv) -> bool:
+        if srv is self.display_server:
+            self.display_row.set_active(False)  # stops the rest of it
+            self.toasts.add_toast(Adw.Toast(title="The second display ended", timeout=5))
         return False
 
     def _stop_display_server(self) -> None:
@@ -833,17 +941,13 @@ class AwdlWindow(Adw.ApplicationWindow):
 
     def _on_clear(self, _b) -> None:
         self.app.backend.call("ClearFinished")
-        for tid, row in list(self.transfer_rows.items()):
-            sub = row.get_subtitle() or ""
-            if not any(k in sub for k in ("Sending", "Waiting", "Receiving")):
-                self.transfers_group.remove(row)
-                del self.transfer_rows[tid]
+        for tid in [i for i in self.transfer_rows if i not in self.active_transfers]:
+            self._drop_transfer(tid)
         self.transfers_group.set_visible(bool(self.transfer_rows))
 
     def _toast_error(self, _out, err) -> None:
         if err is not None:
-            msg = err.message.split(": ", 2)[-1] if err.message else "Something went wrong"
-            self.toasts.add_toast(Adw.Toast(title=esc(msg), timeout=5))
+            self.toasts.add_toast(Adw.Toast(title=esc(error_text(err)), timeout=5))
 
     def _clear_pending(self) -> None:
         self.pending_send = []
@@ -904,35 +1008,45 @@ class AwdlWindow(Adw.ApplicationWindow):
         dialog.open_multiple(self, None, _picked)
 
     def send_files(self, peer: dict, files: list, cleanup_dir: Optional[Path] = None) -> None:
+        """Hand files and folders over to the service, which must not open paths of ours itself."""
+        paths = [Path(f.get_path()) for f in files if f.get_path()]
+        if not paths:
+            if cleanup_dir is not None:
+                shutil.rmtree(cleanup_dir, ignore_errors=True)
+            return
+        ours, theirs = outbox.socket_pair()
         fdlist = Gio.UnixFDList()
-        names, handles = [], []
-        try:
-            for f in files:
-                path = f.get_path()
-                if os.path.isdir(path):
-                    self.toasts.add_toast(Adw.Toast(title="Folders can’t be sent yet", timeout=4))
-                    continue
-                fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
-                handles.append(fdlist.append(fd))
-                os.close(fd)
-                names.append(os.path.basename(path))
-        except OSError as exc:
-            self.toasts.add_toast(Adw.Toast(title=esc(f"Can’t open {exc.filename}"), timeout=5))
-            if cleanup_dir is not None:
-                shutil.rmtree(cleanup_dir, ignore_errors=True)
-            return
-        if not names:
-            if cleanup_dir is not None:
-                shutil.rmtree(cleanup_dir, ignore_errors=True)
-            return
-        args = GLib.Variant("(sasah)", (peer["id"], names, handles))
+        handle = fdlist.append(theirs.fileno())
+        theirs.close()
+        problems: list[str] = []
+
+        def _hand_over() -> None:
+            try:
+                with ours:
+                    outbox.offer(ours, paths)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # the service gave up; its answer says why
+            except OSError as exc:
+                name = os.path.basename(str(exc.filename or "")) or "a file"
+                problems.append(f"Can’t send {name}: {exc.strerror or exc}")
+            except ValueError as exc:
+                problems.append(str(exc))
+
+        worker = threading.Thread(target=_hand_over, name="awdl-offer", daemon=True)
 
         def _done(out, err) -> None:
+            if err is not None:
+                worker.join(1.0)  # it knows better which file it was
             if cleanup_dir is not None:
                 shutil.rmtree(cleanup_dir, ignore_errors=True)
-            self._toast_error(out, err)
+            if problems:
+                self.toasts.add_toast(Adw.Toast(title=esc(problems[0]), timeout=5))
+            else:
+                self._toast_error(out, err)
 
-        self.app.backend.call("Send", args, fdlist=fdlist, done=_done)
+        self.app.backend.call("SendFiles", GLib.Variant("(sh)", (peer["id"], handle)),
+                              fdlist=fdlist, done=_done)
+        worker.start()
 
     def _on_close(self, _w) -> bool:
         if self.app.background or self.app.tray_held:
@@ -953,6 +1067,7 @@ class AwdlApp(Adw.Application):
         self.offers: dict[str, dict] = {}
         self.dialogs: dict[str, Adw.AlertDialog] = {}
         self._auto_copied: set[str] = set()
+        self._clip_serial = 0  # counts what we put on the clipboard
         self.add_main_option("send", 0, GLib.OptionFlags.NONE, GLib.OptionArg.NONE,
                              "Pick a device for the files given", None)
         self.add_main_option("send-clipboard", 0, GLib.OptionFlags.NONE, GLib.OptionArg.NONE,
@@ -965,6 +1080,9 @@ class AwdlApp(Adw.Application):
             act = Gio.SimpleAction.new(name, GLib.VariantType.new("s"))
             act.connect("activate", lambda _a, oid, acc=accept: self.answer(oid.get_string(), acc))
             self.add_action(act)
+        link = Gio.SimpleAction.new("open-link", GLib.VariantType.new("s"))
+        link.connect("activate", lambda _a, url: self.open_link(url.get_string()))
+        self.add_action(link)
         show = Gio.SimpleAction.new("show", None)
         show.connect("activate", lambda *_: self.show_window())
         self.add_action(show)
@@ -1045,6 +1163,10 @@ class AwdlApp(Adw.Application):
 
     def refresh(self) -> None:
         if not self.backend.present:
+            self._forget_offers()
+            self.peers = []
+            self.win.apply_peers([])
+            self.win.sync_transfers([])
             self.win.apply_state({"available": False, "status": "unavailable",
                                   "detail": "The AWDL service (aurora-awdld) is not running."})
             self.update_tray()
@@ -1059,13 +1181,28 @@ class AwdlApp(Adw.Application):
             if self.win.state.get("enabled"):
                 self.peers = [v_unpack(p) for p in self.backend.call_sync("GetPeers")[0]]
                 self.win.apply_peers(self.peers)
-                for o in self.backend.call_sync("GetOffers")[0]:
-                    self.on_offer(v_unpack(o))
-                for t in self.backend.call_sync("GetTransfers")[0]:
-                    self.win.apply_transfer(v_unpack(t))
+                offers = [v_unpack(o) for o in self.backend.call_sync("GetOffers")[0]]
+                self._forget_offers(keep={o["id"] for o in offers})
+                for o in offers:
+                    self.on_offer(o)
+            else:
+                self._forget_offers()
+            self.win.sync_transfers([v_unpack(t) for t in self.backend.call_sync("GetTransfers")[0]])
         except GLib.Error as err:
             self.win.apply_state({"available": False, "status": "unavailable", "detail": err.message})
         self.update_tray()
+
+    def _forget_offers(self, keep=frozenset()) -> None:
+        """Drop the requests (and their dialogs) that the service no longer has."""
+        for oid in [i for i in self.offers if i not in keep]:
+            self._offer_closed(oid)
+
+    def _offer_closed(self, oid: str) -> None:
+        self.offers.pop(oid, None)
+        self.withdraw_notification(f"offer-{oid}")
+        dlg = self.dialogs.pop(oid, None)
+        if dlg is not None:
+            dlg.force_close()
 
     def do_command_line(self, cmdline) -> int:
         opts = cmdline.get_options_dict().end().unpack()
@@ -1088,6 +1225,7 @@ class AwdlApp(Adw.Application):
                     if p.get("id") == send_to:
                         self.win.pick_and_send(p)
                         return False
+                self.win.toasts.add_toast(Adw.Toast(title="That device is no longer nearby", timeout=4))
                 return False
             GLib.idle_add(_open_for_peer)
         return 0
@@ -1117,11 +1255,7 @@ class AwdlApp(Adw.Application):
             self.on_offer(v_unpack(params.unpack()[0]))
         elif name == "OfferClosed":
             oid, outcome = params.unpack()
-            self.offers.pop(oid, None)
-            self.withdraw_notification(f"offer-{oid}")
-            dlg = self.dialogs.pop(oid, None)
-            if dlg is not None:
-                dlg.force_close()
+            self._offer_closed(oid)
             if outcome == "expired":
                 self.win.toasts.add_toast(Adw.Toast(title="A request timed out", timeout=4))
         elif name == "TransferChanged":
@@ -1152,36 +1286,47 @@ class AwdlApp(Adw.Application):
         valid = [Path(p).resolve() for p in paths if p and os.path.isfile(p)]
         if not valid:
             return False
+        uris = [p.as_uri() for p in valid]
+        providers = [
+            ("text/uri-list", ("\r\n".join(uris) + "\r\n").encode("utf-8")),
+            ("x-special/gnome-copied-files", ("copy\n" + "\n".join(uris)).encode("utf-8")),
+        ]
+        self._clip_serial += 1
+        if len(valid) == 1 and valid[0].suffix.lower() in IMAGE_SUFFIXES:
+            # Decoding a phone photo and packing it as PNG takes seconds: in a thread, or the window
+            # hangs each time one arrives. The file itself can be pasted meanwhile.
+            threading.Thread(target=self._decode_for_clipboard, args=(valid[0], providers, self._clip_serial),
+                             name="awdl-clip", daemon=True).start()
+        return self._set_clipboard(providers)
+
+    def _decode_for_clipboard(self, path: Path, providers: list, serial: int) -> None:
         try:
-            disp = Gdk.Display.get_default()
-            if disp is None:
-                return False
-            uris = [p.as_uri() for p in valid]
-            uri_list = ("\r\n".join(uris) + "\r\n").encode("utf-8")
-            gnome_files = ("copy\n" + "\n".join(uris)).encode("utf-8")
-            providers = [
-                Gdk.ContentProvider.new_for_bytes("text/uri-list", GLib.Bytes.new(uri_list)),
-                Gdk.ContentProvider.new_for_bytes("x-special/gnome-copied-files", GLib.Bytes.new(gnome_files)),
-            ]
-            if len(valid) == 1:
-                ext = valid[0].suffix.lower()
-                if ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"):
-                    try:
-                        tex = Gdk.Texture.new_from_filename(str(valid[0]))
-                        providers.insert(0, Gdk.ContentProvider.new_for_bytes("image/png", tex.save_to_png_bytes()))
-                        if ext in (".jpg", ".jpeg"):
-                            providers.insert(1, Gdk.ContentProvider.new_for_bytes(
-                                "image/jpeg", GLib.Bytes.new(valid[0].read_bytes()),
-                            ))
-                    except Exception:
-                        pass
-            disp.get_clipboard().set_content(Gdk.ContentProvider.new_union(providers))
-            return True
-        except Exception:
+            if path.stat().st_size > MAX_CLIP_IMAGE:
+                return
+            images = [("image/png", Gdk.Texture.new_from_filename(str(path)).save_to_png_bytes().get_data())]
+            if path.suffix.lower() in (".jpg", ".jpeg"):
+                images.append(("image/jpeg", path.read_bytes()))
+        except (GLib.Error, OSError):
+            return
+
+        def _apply() -> bool:
+            # Not if something newer was copied since, here or in another program
+            if serial == self._clip_serial and Gdk.Display.get_default().get_clipboard().is_local():
+                self._set_clipboard(images + providers)
             return False
+        GLib.idle_add(_apply)
+
+    @staticmethod
+    def _set_clipboard(providers: list[tuple[str, bytes]]) -> bool:
+        disp = Gdk.Display.get_default()
+        if disp is None:
+            return False
+        return disp.get_clipboard().set_content(Gdk.ContentProvider.new_union(
+            [Gdk.ContentProvider.new_for_bytes(mime, GLib.Bytes.new(data)) for mime, data in providers]))
 
     def copy_to_clipboard(self, text: str) -> None:
         """Copy UTF-8 text into the active Wayland/Plasma desktop clipboard."""
+        self._clip_serial += 1
         try:
             disp = Gdk.Display.get_default()
             if disp is not None:
@@ -1199,29 +1344,42 @@ class AwdlApp(Adw.Application):
                 except OSError:
                     pass
 
+    def open_link(self, url: str) -> None:
+        if not url.startswith(("http://", "https://")):  # the action takes any string from the session bus
+            return
+        try:
+            Gtk.UriLauncher.new(url).launch(self.win, None, None)
+        except Exception:
+            if shutil.which("xdg-open"):
+                subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     def on_handoff(self, item: dict) -> None:
         """Handle incoming URL/text Handoff in the user's desktop session (clipboard + browser)."""
         kind = str(item.get("kind") or "text")
         value = str(item.get("value") or "")
         sender = str(item.get("sender") or "Nearby device")
-        auto_open = bool(item.get("auto_open", kind == "url"))
+        auto_open = bool(item.get("auto_open", False))
         if not value:
             return
         self.copy_to_clipboard(value)
-        if kind == "url" and auto_open and value.startswith(("http://", "https://")):
-            try:
-                Gtk.UriLauncher.new(value).launch(self.win, None, None)
-            except Exception:
-                if shutil.which("xdg-open"):
-                    subprocess.Popen(["xdg-open", value], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        link = kind == "url" and value.startswith(("http://", "https://"))
+        if link and auto_open:
+            self.open_link(value)
             msg = f"Opened & copied link from {sender}"
         else:
-            msg = f"Copied text from {sender}"
-        self.win.toasts.add_toast(Adw.Toast(title=esc(msg), timeout=4))
+            msg = f"Copied {'link' if link else 'text'} from {sender}"
+        toast = Adw.Toast(title=esc(msg), timeout=4)
+        if link and not auto_open:
+            toast.set_button_label("Open")
+            toast.set_timeout(10)
+            toast.connect("button-clicked", lambda *_: self.open_link(value))
+        self.win.toasts.add_toast(toast)
         if not self.win.is_active():
             n = Gio.Notification.new("AWDL Handoff")
             n.set_body(f"{msg}: {value[:100]}")
             n.set_default_action("app.show")
+            if link and not auto_open:
+                n.add_button_with_target("Open", "app.open-link", GLib.Variant("s", value))
             self.send_notification(f"handoff-{int(time.time() * 1000)}", n)
 
     def on_offer(self, o: dict) -> None:

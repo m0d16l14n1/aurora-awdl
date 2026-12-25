@@ -1,18 +1,27 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Lightweight D-Bus JSON bridge for the KDE Plasma 6 system tray popup (aurora-awdl-applet-ctl)."""
+"""Lightweight D-Bus JSON bridge for the KDE Plasma 6 system tray popup (aurora-awdl-applet-ctl).
+
+QML in a plasmoid has no D-Bus, only commands to run. `status` prints the state once; `wait REV`
+prints it as soon as it differs from the one the popup has (its "rev"), and otherwise sleeps on
+the service's signals. The popup runs one `wait` after another, so nothing runs while nothing
+happens, and a request shows up at once.
+"""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
 import sys
+import time
 
 from gi.repository import Gio, GLib
 
 BUS_NAME = "org.aurora.Awdl1"
 OBJECT_PATH = "/org/aurora/Awdl1"
 IFACE = "org.aurora.Awdl1"
+PROMPT_MS = 120000
 
 
 def _unpack(val):
@@ -35,14 +44,56 @@ def _proxy() -> Gio.DBusProxy:
     )
 
 
-def _call(proxy: Gio.DBusProxy, method: str, args=None):
-    out = proxy.call_sync(method, args, Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION, 5000, None)
+def _call(proxy: Gio.DBusProxy, method: str, args=None, timeout_ms: int = 5000):
+    out = proxy.call_sync(method, args, Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION, timeout_ms, None)
     return _unpack(out) if out is not None else None
 
 
-def cmd_status() -> dict:
+def cmd_status(p: Gio.DBusProxy | None = None) -> dict:
+    st = _status(p)
+    st["rev"] = revision(st)
+    return st
+
+
+def revision(st: dict, progress: bool = True) -> str:
+    """Identifies a state; without `progress`, two that differ only in bytes done are the same."""
+    skip = {"rev", "remaining", "expires_in"} | (set() if progress else {"done", "total"})
+
+    def strip(v):
+        if isinstance(v, dict):
+            return {k: strip(x) for k, x in v.items() if k not in skip}
+        return [strip(x) for x in v] if isinstance(v, list) else v
+    data = json.dumps(strip(st), sort_keys=True, default=str).encode()
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+def cmd_wait(rev: str, progress: bool, timeout: float = 240.0, interval: float = 0.8) -> dict:
+    """The state once it is not `rev` (as revision() gives it for this `progress`), or after
+    `timeout` seconds. Progress alone is reported at most every `interval` seconds."""
+    p = _proxy()
+    loop = GLib.MainLoop()
+    p.connect("g-signal", lambda *_: loop.quit())
+    p.connect("notify::g-name-owner", lambda *_: loop.quit())
+    start = time.monotonic()
+    while True:
+        st = _status(p)
+        st["rev"] = revision(st, progress)
+        left = start + timeout - time.monotonic()
+        if st["rev"] != rev or left <= 0:
+            return st
+        timer = GLib.timeout_add(int(left * 1000) + 1, lambda: (loop.quit(), GLib.SOURCE_CONTINUE)[1])
+        loop.run()  # signals that came during the calls above are still queued, and end it at once
+        GLib.source_remove(timer)
+        # Signals come in groups; and each answer costs the popup a new process
+        pause = 0.15
+        if progress and any(t.get("state") in ("sending", "receiving") for t in st["transfers"]):
+            pause = max(pause, start + interval - time.monotonic())
+        time.sleep(pause)
+
+
+def _status(p: Gio.DBusProxy | None = None) -> dict:
     try:
-        p = _proxy()
+        p = p or _proxy()
     except GLib.Error as exc:
         return {"available": False, "enabled": False, "status": "unavailable", "detail": exc.message,
                 "peers": [], "offers": [], "transfers": []}
@@ -75,6 +126,13 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "status":
         print(json.dumps(cmd_status(), ensure_ascii=False))
         return 0
+    if cmd == "wait" and len(args) >= 2:
+        try:
+            print(json.dumps(cmd_wait(args[1], progress="open" in args[2:]), ensure_ascii=False))
+        except GLib.Error as exc:
+            print(json.dumps({"error": exc.message}))
+            return 1
+        return 0
     if cmd == "open-app":
         subprocess.Popen(["/usr/bin/aurora-awdl-gtk"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return 0
@@ -89,9 +147,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         p = _proxy()
         if cmd == "set-enabled" and len(args) >= 2:
-            _call(p, "SetEnabled", GLib.Variant("(b)", (args[1] in ("1", "true", "on"),)))
+            # polkit may ask for a password first: five seconds were not enough to type one
+            _call(p, "SetEnabled", GLib.Variant("(b)", (args[1] in ("1", "true", "on"),)), PROMPT_MS)
         elif cmd == "set-mode" and len(args) >= 2:
-            _call(p, "SetReceiveMode", GLib.Variant("(si)", (args[1], 0)))
+            _call(p, "SetReceiveMode", GLib.Variant("(si)", (args[1], 0)), PROMPT_MS)
         elif cmd == "browse" and len(args) >= 2:
             _call(p, "Browse", GLib.Variant("(b)", (args[1] in ("1", "true", "on"),)))
         elif cmd == "answer" and len(args) >= 3:
