@@ -19,23 +19,27 @@ Provides:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import errno
 import fcntl
 import hmac
 from http.cookies import SimpleCookie
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import logging
+import math
 import os
 import secrets
+import select
 import shutil
 import socket
 import struct
 import subprocess
 import threading
 import time
-from typing import Callable, Optional
+from typing import BinaryIO, Callable, Iterator, Optional
 
 from .awdl import ensure_interface_up, ensure_peer_neighbor, get_interface_info
+from .http_proto import LocalHTTPServer
 from .mdns import (
     COMPANION_SERVICE,
     DISPLAY_SERVICE,
@@ -46,6 +50,21 @@ from .names import dns_label
 LOG = logging.getLogger(__name__)
 
 DISPLAY_DEFAULT_PORT = 8775
+MAX_INPUT_BODY = 64 * 1024
+MAX_INPUT_EVENTS = 512
+CLIENT_TIMEOUT = 60.0
+# Unsent bytes the socket takes before we wait. The picture is chosen after the wait, so a slow link
+# skips pictures instead of showing old ones.
+STREAM_UNSENT = 64 * 1024
+
+
+def _num(ev: dict, key: str, default: float = 0.0) -> float:
+    """A number from an input event. The client may send anything."""
+    try:
+        val = float(ev.get(key, default))
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return val if math.isfinite(val) else default
 
 
 # ---------------------------------------------------------------- companion discovery
@@ -132,6 +151,9 @@ class PortalVirtualDisplay:
         self.pw_fd: Optional[int] = None
         self._lock = threading.Lock()
         self._active = False
+        self._closed_sub = 0
+        # The user said no to the prompt, or did not answer it
+        self.refused = False
 
     @property
     def active(self) -> bool:
@@ -186,9 +208,11 @@ class PortalVirtualDisplay:
             finally:
                 bus.signal_unsubscribe(sub_id)
             if not result_box:
+                self.refused = method == "Start"
                 return None
             code, res = result_box[0]
             if code != 0:
+                self.refused = code == 1 or method == "Start"
                 LOG.info("Portal %s.%s cancelled/denied (response=%d)", iface, method, code)
                 return None
             return res
@@ -202,6 +226,10 @@ class PortalVirtualDisplay:
             if not r1 or not r1.get("session_handle"):
                 return False
             self.session_handle = str(r1["session_handle"])
+            self._closed_sub = bus.signal_subscribe(
+                self.PORTAL_BUS, self.SESS_IFACE, "Closed", self.session_handle, None,
+                Gio.DBusSignalFlags.NONE, self._on_closed, None,
+            )
 
             # Request keyboard (1) + pointer (2) + touchscreen (4) input injection.
             r2 = _portal_call(
@@ -251,17 +279,9 @@ class PortalVirtualDisplay:
             LOG.info("Portal RemoteDesktop.Start: devices=%#x node=%d props=%s",
                      self.granted_devices, self.node_id, props)
 
-            res, fdlist = bus.call_with_unix_fd_list_sync(
-                self.PORTAL_BUS, self.PORTAL_PATH, self.SC_IFACE, "OpenPipeWireRemote",
-                GLib.Variant("(oa{sv})", (self.session_handle, {})),
-                None, Gio.DBusCallFlags.NONE, 10000, None, None,
-            )
-            if fdlist is None:
+            if not self.open_remote():
                 self.stop()
                 return False
-            fd_idx = int(res.unpack()[0])
-            self.pw_fd = fdlist.get(fd_idx)
-            os.set_inheritable(self.pw_fd, True)
             self._active = True
             LOG.info("Portal virtual display active: PipeWire node=%d (%dx%d)",
                      self.node_id, self.stream_width, self.stream_height)
@@ -270,6 +290,28 @@ class PortalVirtualDisplay:
             LOG.info("Portal virtual display setup failed (%s); falling back", exc)
             self.stop()
             return False
+
+    def open_remote(self) -> bool:
+        """A new PipeWire connection for the capture process. Each process needs its own."""
+        from gi.repository import Gio, GLib
+        if self.bus is None or not self.session_handle:
+            return False
+        res, fdlist = self.bus.call_with_unix_fd_list_sync(
+            self.PORTAL_BUS, self.PORTAL_PATH, self.SC_IFACE, "OpenPipeWireRemote",
+            GLib.Variant("(oa{sv})", (self.session_handle, {})),
+            None, Gio.DBusCallFlags.NONE, 10000, None, None,
+        )
+        if fdlist is None:
+            return False
+        old, self.pw_fd = self.pw_fd, fdlist.get(int(res.unpack()[0]))
+        if old is not None:
+            os.close(old)
+        return True
+
+    def _on_closed(self, *_args) -> None:
+        """The user ended the screen share from the desktop."""
+        LOG.info("The desktop closed the screen share")
+        self._active = False
 
     def apply_event(self, ev: dict) -> bool:
         """Forward normalized iPad touch/stylus/scroll events via RemoteDesktop portal."""
@@ -282,8 +324,8 @@ class PortalVirtualDisplay:
         etype = str(ev.get("type", ""))
         w = float(self.stream_width or 1600)
         h = float(self.stream_height or 1000)
-        x = max(0.0, min(1.0, float(ev.get("x", 0.0)))) * w
-        y = max(0.0, min(1.0, float(ev.get("y", 0.0)))) * h
+        x = max(0.0, min(1.0, _num(ev, "x"))) * w
+        y = max(0.0, min(1.0, _num(ev, "y"))) * h
         with self._lock:
             try:
                 if etype in ("down", "move", "up"):
@@ -294,7 +336,7 @@ class PortalVirtualDisplay:
                         None, Gio.DBusCallFlags.NONE, 1000, None,
                     )
                     if etype in ("down", "up"):
-                        btn = 273 if int(ev.get("button", 0)) == 2 else 272  # BTN_RIGHT / BTN_LEFT
+                        btn = 273 if int(_num(ev, "button")) == 2 else 272  # BTN_RIGHT / BTN_LEFT
                         state = 1 if etype == "down" else 0
                         self.bus.call_sync(
                             self.PORTAL_BUS, self.PORTAL_PATH, self.RD_IFACE,
@@ -303,8 +345,8 @@ class PortalVirtualDisplay:
                             None, Gio.DBusCallFlags.NONE, 1000, None,
                         )
                 elif etype == "rel":
-                    dx = float(ev.get("dx", 0.0))
-                    dy = float(ev.get("dy", 0.0))
+                    dx = _num(ev, "dx")
+                    dy = _num(ev, "dy")
                     if dx or dy:
                         self.bus.call_sync(
                             self.PORTAL_BUS, self.PORTAL_PATH, self.RD_IFACE,
@@ -313,8 +355,8 @@ class PortalVirtualDisplay:
                             None, Gio.DBusCallFlags.NONE, 1000, None,
                         )
                 elif etype == "btn":
-                    btn = 273 if int(ev.get("button", 0)) == 2 else 272
-                    state = 1 if int(ev.get("state", 0)) else 0
+                    btn = 273 if int(_num(ev, "button")) == 2 else 272
+                    state = 1 if int(_num(ev, "state")) else 0
                     self.bus.call_sync(
                         self.PORTAL_BUS, self.PORTAL_PATH, self.RD_IFACE,
                         "NotifyPointerButton",
@@ -322,7 +364,7 @@ class PortalVirtualDisplay:
                         None, Gio.DBusCallFlags.NONE, 1000, None,
                     )
                 elif etype == "wheel":
-                    dy = float(ev.get("deltaY", 0.0))
+                    dy = _num(ev, "deltaY")
                     step = 1 if dy > 0 else (-1 if dy < 0 else 0)
                     if step:
                         self.bus.call_sync(
@@ -338,6 +380,9 @@ class PortalVirtualDisplay:
 
     def stop(self) -> None:
         self._active = False
+        if self.bus is not None and self._closed_sub:
+            self.bus.signal_unsubscribe(self._closed_sub)
+            self._closed_sub = 0
         if self.pw_fd is not None:
             try:
                 os.close(self.pw_fd)
@@ -435,9 +480,9 @@ class VirtualTablet:
             if self._fd is None:
                 return False
             etype = str(ev.get("type", ""))
-            x = max(0.0, min(1.0, float(ev.get("x", 0.0))))
-            y = max(0.0, min(1.0, float(ev.get("y", 0.0))))
-            pressure = max(0.0, min(1.0, float(ev.get("pressure", 0.5))))
+            x = max(0.0, min(1.0, _num(ev, "x")))
+            y = max(0.0, min(1.0, _num(ev, "y")))
+            pressure = max(0.0, min(1.0, _num(ev, "pressure", 0.5)))
             ax = int(x * _ABS_MAX)
             ay = int(y * _ABS_MAX)
             ap = int(pressure * 1024)
@@ -446,7 +491,7 @@ class VirtualTablet:
                     self._emit(_EV_ABS, _ABS_X, ax)
                     self._emit(_EV_ABS, _ABS_Y, ay)
                     self._emit(_EV_ABS, _ABS_PRESSURE, ap if etype != "up" else 0)
-                    btn = _BTN_RIGHT if int(ev.get("button", 0)) == 2 else _BTN_LEFT
+                    btn = _BTN_RIGHT if int(_num(ev, "button")) == 2 else _BTN_LEFT
                     if etype == "down":
                         self._emit(_EV_KEY, _BTN_TOUCH, 1)
                         self._emit(_EV_KEY, btn, 1)
@@ -455,7 +500,7 @@ class VirtualTablet:
                         self._emit(_EV_KEY, _BTN_TOUCH, 0)
                     self._emit(_EV_SYN, _SYN_REPORT, 0)
                 elif etype == "wheel":
-                    dy = float(ev.get("deltaY", 0.0))
+                    dy = _num(ev, "deltaY")
                     step = -1 if dy > 0 else (1 if dy < 0 else 0)
                     if step:
                         self._emit(_EV_REL, _REL_WHEEL, step)
@@ -511,6 +556,37 @@ def _make_test_jpeg(width: int = 960, height: int = 600) -> bytes:
     )
 
 
+CAPTURE_RETRIES = 5
+MAX_JPEG = 32 * 1024 * 1024
+
+
+def split_jpegs(stream: BinaryIO) -> Iterator[bytes]:
+    """The pictures in a stream of JPEGs, each as soon as its last byte is there."""
+    buf = bytearray()
+    seen = 0
+    # read1: read() would wait for a full block, and the end of a picture for the next one
+    while chunk := stream.read1(256 * 1024):
+        buf += chunk
+        while True:
+            if not buf.startswith(b"\xff\xd8"):
+                start = buf.find(b"\xff\xd8")
+                if start < 0:
+                    del buf[:-1]
+                    break
+                del buf[:start]
+                seen = 0
+            end = buf.find(b"\xff\xd9", max(2, seen))
+            if end < 0:
+                seen = len(buf) - 1
+                if len(buf) > MAX_JPEG:
+                    buf.clear()
+                    seen = 0
+                break
+            yield bytes(buf[:end + 2])
+            del buf[:end + 2]
+            seen = 0
+
+
 class FrameHub:
     """Produces JPEG frames from Portal/PipeWire, X11, Spectacle, or test pattern."""
 
@@ -535,43 +611,46 @@ class FrameHub:
         self._frame = b""
         self._seq = 0
         self._stop = threading.Event()
+        self._proc_lock = threading.Lock()
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._thread: Optional[threading.Thread] = None
         self.active_backend = "none"
+        # No more pictures will come
+        self.over = False
+        # Called from the capture thread when it ended without stop()
+        self.on_end: Optional[Callable[[], None]] = None
 
     def start(self) -> None:
         self._stop.clear()
+        self.over = False
         self._thread = threading.Thread(target=self._run, name="display-capture", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
-        self._stop.set()
-        if self._proc is not None:
+        with self._proc_lock:
+            self._stop.set()
+            proc = self._proc
+        self._finish()
+        if proc is not None:
+            proc.terminate()
             try:
-                self._proc.terminate()
-                self._proc.wait(timeout=2.0)
-            except (OSError, subprocess.SubprocessError):
-                try:
-                    self._proc.kill()
-                except OSError:
-                    pass
-            if self._proc.stdout is not None:
-                try:
-                    self._proc.stdout.close()
-                except OSError:
-                    pass
-            self._proc = None
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if self._thread is not None and self._thread is not threading.current_thread():
+            self._thread.join(timeout=4.0)
+        self._thread = None
+
+    def _finish(self) -> None:
         with self._cond:
+            self.over = True
             self._cond.notify_all()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
 
     def latest(self, after_seq: int, timeout: float = 2.0) -> tuple[int, bytes]:
+        """The newest picture, after waiting for one newer than `after_seq`. Empty: none yet, or `over`."""
         with self._cond:
-            if self._seq <= after_seq and not self._stop.is_set():
-                self._cond.wait(timeout=timeout)
-            return self._seq, self._frame
+            self._cond.wait_for(lambda: self._seq > after_seq or self.over, timeout)
+            return self._seq, b"" if self.over else self._frame
 
     def _publish(self, jpeg: bytes) -> None:
         with self._cond:
@@ -598,6 +677,7 @@ class FrameHub:
                 gst, "-q",
                 "pipewiresrc", f"fd={self.portal.pw_fd}", f"path={self.portal.node_id}",
                 "do-timestamp=true", "keepalive-time=100", "!",
+                "videorate", "drop-only=true", f"max-rate={self.fps}", "!",
                 "videoconvert", "!",
                 "jpegenc", f"quality={self.quality}", "!",
                 "fdsink", "fd=1",
@@ -633,36 +713,30 @@ class FrameHub:
         return "static-test", None, ()
 
     def _run_mjpeg_stream(self, cmd: list[str], pass_fds: tuple[int, ...] = ()) -> bool:
-        try:
-            proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                pass_fds=pass_fds,
-            )
-        except OSError:
-            return False
-        self._proc = proc
-        assert proc.stdout is not None
-        buf = bytearray()
+        """Publish what `cmd` writes until it ends. True if there was at least one picture."""
+        with self._proc_lock:
+            if self._stop.is_set():
+                return False
+            try:
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, pass_fds=pass_fds)
+            except OSError as exc:
+                LOG.warning("Capture did not start: %s", exc)
+                return False
+            self._proc = proc
         got_any = False
-        while not self._stop.is_set():
-            chunk = proc.stdout.read(65536)
-            if not chunk:
-                break
-            buf.extend(chunk)
-            while True:
-                soi = buf.find(b"\xff\xd8")
-                if soi < 0:
-                    buf.clear()
-                    break
-                if soi > 0:
-                    del buf[:soi]
-                eoi = buf.find(b"\xff\xd9", 2)
-                if eoi < 0:
-                    break
-                frame = bytes(buf[: eoi + 2])
-                del buf[: eoi + 2]
+        try:
+            for frame in split_jpegs(proc.stdout):
                 got_any = True
                 self._publish(frame)
+                if self._stop.is_set():
+                    break
+        finally:
+            with self._proc_lock:
+                self._proc = None
+            proc.kill()
+            proc.wait()
+            proc.stdout.close()
         return got_any
 
     def _run_spectacle_loop(self) -> None:
@@ -676,35 +750,58 @@ class FrameHub:
             interval = 1.0 / min(self.fps, 10)
             while not self._stop.is_set():
                 t0 = time.monotonic()
-                proc = subprocess.run(
-                    [spectacle, "-b", "-n", "-f", "-o", out_jpg],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    timeout=3, check=False,
-                )
-                if proc.returncode == 0 and os.path.exists(out_jpg):
-                    try:
-                        data = Path(out_jpg).read_bytes()
-                        if data.startswith(b"\xff\xd8"):
-                            self._publish(data)
-                    except OSError:
-                        pass
+                try:
+                    proc = subprocess.run(
+                        [spectacle, "-b", "-n", "-f", "-o", out_jpg],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        timeout=3, check=False,
+                    )
+                    data = Path(out_jpg).read_bytes() if proc.returncode == 0 else b""
+                    if data.startswith(b"\xff\xd8"):
+                        self._publish(data)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    LOG.debug("Screenshot failed: %s", exc)
                 dt = time.monotonic() - t0
                 if dt < interval:
                     self._stop.wait(interval - dt)
 
     def _run(self) -> None:
+        try:
+            self._capture()
+        except Exception:
+            LOG.exception("Screen capture failed")
+        self._finish()
+        if not self._stop.is_set() and self.on_end is not None:
+            self.on_end()
+
+    def _capture(self) -> None:
+        shared = self.portal is not None
         backend, cmd, pass_fds = self._build_capture_cmd()
         self.active_backend = backend
         LOG.info("Wireless display capture backend: %s (%dx%d @ %dfps)",
                  backend, self.width, self.height, self.fps)
-        if cmd is not None:
-            ok = self._run_mjpeg_stream(cmd, pass_fds=pass_fds)
-            if ok or self._stop.is_set():
-                return
-            LOG.info("Capture backend %s exited without frames; falling back", backend)
+        worked, failed = False, 0
+        while cmd is not None and not self._stop.is_set():
+            if self._run_mjpeg_stream(cmd, pass_fds=pass_fds):
+                worked, failed = True, 0
+            else:
+                failed += 1
+            if self._stop.is_set() or failed >= (CAPTURE_RETRIES if worked else 1):
+                break
+            LOG.info("Capture backend %s ended; starting it again", backend)
+            self._stop.wait(1.0)
+            if shared:
+                # Only what the user agreed to share: when that ends, it ends.
+                if not self.portal.active or not self.portal.open_remote():
+                    return
+                backend, cmd, pass_fds = self._build_capture_cmd()
+        if worked or shared or self._stop.is_set():
+            return
         if backend == "spectacle-poll":
             self._run_spectacle_loop()
             return
+        if cmd is not None:
+            LOG.info("Capture backend %s gave no picture; showing a test picture", backend)
         self.active_backend = "static-test"
         base = _make_test_jpeg(min(self.width, 960), min(self.height, 600))
         while not self._stop.is_set():
@@ -797,6 +894,7 @@ function normPos(cx, cy){
 }
 
 // Strictly ordered async queue so down/move/up never reorder or drop on iPadOS Safari.
+// What piles up during one round trip goes out together in the next one.
 const queue = [];
 let flushing = false;
 function enqueue(payload){
@@ -813,10 +911,10 @@ function enqueue(payload){
 async function flushQueue(){
   flushing = true;
   while (queue.length) {
-    const ev = queue.shift();
+    const events = queue.splice(0, 256);
     try {
       await fetch('/input', {method:'POST', headers:{'Content-Type':'application/json'},
-                             body: JSON.stringify(ev), credentials:'same-origin'});
+                             body: JSON.stringify(events), credentials:'same-origin'});
     } catch (_) {}
   }
   flushing = false;
@@ -842,7 +940,9 @@ pad.addEventListener('pointerdown', e=>{
   if (activePts.size === 2) {
     // Two-finger gesture: release any single-finger drag and track vertical scroll.
     if (dragDown) {
-      const p = normPos(e.clientX, e.clientY);
+      // Where the first finger is, not the second one
+      const first = activePts.get(primaryId) || {x: e.clientX, y: e.clientY};
+      const p = normPos(first.x, first.y);
       enqueue(trackpadMode ? {type:'btn', button:0, state:0} : {type:'up', x:p.x, y:p.y, button:0});
       dragDown = false;
     }
@@ -913,10 +1013,36 @@ pad.addEventListener('wheel', e=>{
   e.preventDefault();
   enqueue({type:'wheel', deltaY:e.deltaY});
 }, {passive:false});
-img.addEventListener('error', ()=>{
-  st.textContent = 'Reconnecting…';
-  setTimeout(()=>{ img.src = '/stream.mjpg?t=' + Date.now(); st.textContent = 'Extended Display'; }, 1000);
-});
+// Browsers do not say when a picture stream stopped, so ask the server now and then.
+let lost = false;
+let checking = false;
+function restream(){ img.src = '/stream.mjpg?t=' + Date.now(); }
+async function check(){
+  if (checking || document.hidden) return;
+  checking = true;
+  const ctl = new AbortController();
+  const timer = setTimeout(()=>ctl.abort(), 6000);
+  try {
+    const r = await fetch('/info', {credentials:'same-origin', cache:'no-store', signal: ctl.signal});
+    const info = r.ok ? await r.json() : {over: true};
+    if (info.over) {
+      lost = true;
+      st.textContent = 'Display ended';
+    } else {
+      if (lost) restream();
+      lost = false;
+      st.textContent = 'Extended Display';
+    }
+  } catch (_) {
+    lost = true;
+    st.textContent = 'Reconnecting…';
+  }
+  clearTimeout(timer);
+  checking = false;
+}
+setInterval(check, 4000);
+img.addEventListener('error', ()=>{ lost = true; setTimeout(check, 1000); });
+document.addEventListener('visibilitychange', ()=>{ if (!document.hidden) { lost = true; check(); } });
 </script>
 </body>
 </html>
@@ -951,7 +1077,10 @@ class DisplayServer:
         enable_input: bool = True,
         require_auth: bool = True,
         on_input: Optional[Callable[[dict], None]] = None,
+        on_end: Optional[Callable[[], None]] = None,
     ) -> None:
+        """`on_end` is called from another thread when the picture ended by itself, for example because
+        the user stopped the screen share from the desktop."""
         self.ifname = ifname
         self.name = name or socket.gethostname()
         self.port = port
@@ -967,24 +1096,38 @@ class DisplayServer:
         self.tablet = VirtualTablet()
         self.hub = FrameHub(source=source, width=width, height=height, fps=fps,
                             quality=quality, pipewire_node=pipewire_node)
-        self._httpd: Optional[ThreadingHTTPServer] = None
+        self.hub.on_end = on_end
+        self._stopped = False
+        self._httpd: Optional[LocalHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._mdns: Optional[LinkLocalMdns] = None
         self.actual_port = port
         self.urls: list[str] = []
 
     def start(self) -> list[str]:
-        if self.source in ("auto", "portal"):
-            portal = PortalVirtualDisplay(virtual_only=True)
-            if portal.start(timeout=30.0):
-                self.portal = portal
-                self.hub.portal = portal
-        if self.enable_input and self.portal is None:
-            self.tablet.open()
-        self.hub.start()
+        """The addresses to open on the other device. Raises RuntimeError or OSError, with nothing left
+        running, when there is no display to show."""
+        try:
+            return self._start()
+        except BaseException:
+            self.stop()
+            raise
 
+    def _share_screen(self) -> None:
+        if self.source not in ("auto", "portal"):
+            return
+        portal = PortalVirtualDisplay(virtual_only=True)
+        if portal.start(timeout=30.0):
+            self.portal = portal
+            self.hub.portal = portal
+        elif portal.refused:
+            # Never go on with another way to take the picture: that would show the real screen.
+            raise RuntimeError("Screen sharing was not allowed")
+        elif self.source == "portal":
+            raise RuntimeError("This desktop has no screen sharing portal with virtual monitors")
+
+    def _start(self) -> list[str]:
         hub = self.hub
-        portal = self.portal
         tablet = self.tablet
         on_input = self.on_input
         server_name = self.name
@@ -996,11 +1139,15 @@ class DisplayServer:
 
         class _DisplayHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = CLIENT_TIMEOUT
+            disable_nagle_algorithm = True
 
             def log_message(self, fmt: str, *args) -> None:
                 LOG.debug("DisplayHTTP %s: " + fmt, self.address_string(), *args)
 
             def _is_authed(self) -> bool:
+                if srv_ref._stopped:
+                    return False
                 if not require_auth:
                     return True
                 raw = self.headers.get("Cookie", "")
@@ -1012,12 +1159,37 @@ class DisplayServer:
                 except Exception:
                     return False
                 morsel = jar.get("aurora_disp")
-                return bool(morsel and hmac.compare_digest(morsel.value, session_cookie))
+                return bool(morsel and hmac.compare_digest(morsel.value.encode(), session_cookie.encode()))
+
+            def _stream(self) -> None:
+                sock = self.connection
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, STREAM_UNSENT)
+                except OSError:
+                    pass
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=auroraframe")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b"--auroraframe\r\n")
+                seq = 0
+                while not hub.over:
+                    if not select.select([], [sock], [], CLIENT_TIMEOUT)[1]:
+                        return
+                    seq, frame = hub.latest(seq, timeout=2.0)
+                    if not frame:
+                        continue
+                    # With the boundary behind it, or the browser holds the picture back until the next one
+                    self.wfile.write(b"".join((
+                        b"Content-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(frame),
+                        frame, b"\r\n--auroraframe\r\n")))
 
             def do_GET(self) -> None:  # noqa: N802
                 if self.path.startswith("/pair/"):
                     tok = self.path[len("/pair/"):].split("?", 1)[0]
-                    if not hmac.compare_digest(tok, pair_token):
+                    if srv_ref._stopped or not hmac.compare_digest(tok.encode(), pair_token.encode()):
                         self.send_error(403, "Invalid pairing token")
                         return
                     with auth_lock:
@@ -1045,6 +1217,7 @@ class DisplayServer:
                     self.wfile.write(body)
                     return
                 if self.path == "/info":
+                    portal = srv_ref.portal
                     body = json.dumps({
                         "name": server_name,
                         "width": portal.stream_width if portal else hub.width,
@@ -1053,6 +1226,7 @@ class DisplayServer:
                         "backend": hub.active_backend,
                         "input": bool((portal and portal.active) or tablet.active),
                         "paired": srv_ref._paired,
+                        "over": hub.over,
                     }).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -1061,28 +1235,10 @@ class DisplayServer:
                     self.wfile.write(body)
                     return
                 if self.path.startswith("/stream.mjpg"):
-                    boundary = b"auroraframe"
-                    self.send_response(200)
-                    self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-                    self.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={boundary.decode()}")
-                    self.end_headers()
-                    seq = 0
-                    while True:
-                        seq, frame = hub.latest(seq, timeout=2.0)
-                        if not frame:
-                            break
-                        header = (
-                            b"--" + boundary + b"\r\n"
-                            b"Content-Type: image/jpeg\r\n"
-                            b"Content-Length: " + str(len(frame)).encode("ascii") + b"\r\n\r\n"
-                        )
-                        try:
-                            self.wfile.write(header)
-                            self.wfile.write(frame)
-                            self.wfile.write(b"\r\n")
-                            self.wfile.flush()
-                        except OSError:
-                            break
+                    try:
+                        self._stream()
+                    except OSError:
+                        pass
                     return
                 self.send_error(404)
 
@@ -1091,27 +1247,40 @@ class DisplayServer:
                     self.send_error(403, "Pairing token required")
                     return
                 if self.path == "/input":
-                    cl = min(4096, int(self.headers.get("Content-Length") or 0))
-                    raw = self.rfile.read(cl) if cl > 0 else b"{}"
                     try:
-                        ev = json.loads(raw.decode("utf-8"))
-                    except Exception:
+                        size = int(self.headers.get("Content-Length") or 0)
+                    except ValueError:
+                        size = -1
+                    if not 0 <= size <= MAX_INPUT_BODY:
+                        self.close_connection = True
+                        self.send_error(413 if size > 0 else 400)
+                        return
+                    try:
+                        events = json.loads(self.rfile.read(size) or b"[]")
+                    except (ValueError, RecursionError):
                         self.send_error(400)
                         return
-                    if isinstance(ev, dict):
+                    if isinstance(events, dict):
+                        events = [events]
+                    if not isinstance(events, list) or len(events) > MAX_INPUT_EVENTS:
+                        self.send_error(400)
+                        return
+                    portal = srv_ref.portal
+                    for ev in events:
+                        if not isinstance(ev, dict):
+                            continue
                         if on_input is not None:
                             on_input(ev)
-                        if portal is not None and portal.active:
-                            portal.apply_event(ev)
-                        else:
+                        if portal is None:
                             tablet.apply_event(ev)
+                        elif not portal.active or not portal.apply_event(ev):
+                            break
                     self.send_response(204)
-                    self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
                 self.send_error(404)
 
-        class _DualStackServer(ThreadingHTTPServer):
+        class _DualStackServer(LocalHTTPServer):
             address_family = socket.AF_INET6
             daemon_threads = True
             allow_reuse_address = True
@@ -1130,8 +1299,19 @@ class DisplayServer:
                     pass
                 super().server_bind()
 
-        self._httpd = _DualStackServer(("::", self.port), _DisplayHandler)
+        # The port first: a prompt for a display that then cannot start would be pointless.
+        try:
+            self._httpd = _DualStackServer(("::", self.port), _DisplayHandler)
+        except OSError as exc:
+            if self.port == 0 or exc.errno != errno.EADDRINUSE:
+                raise
+            LOG.info("Port %d is taken; using another one", self.port)
+            self._httpd = _DualStackServer(("::", 0), _DisplayHandler)
         self.actual_port = int(self._httpd.server_address[1])
+        self._share_screen()
+        if self.enable_input and self.portal is None:
+            tablet.open()
+        hub.start()
         self._thread = threading.Thread(
             target=self._httpd.serve_forever, kwargs={"poll_interval": 0.2},
             name="display-http", daemon=True,
@@ -1173,17 +1353,19 @@ class DisplayServer:
         return list(self.urls)
 
     def stop(self) -> None:
+        self._stopped = True
+        self.hub.stop()  # ends the streams too
         if self._mdns is not None:
             self._mdns.stop()
             self._mdns = None
         if self._httpd is not None:
-            self._httpd.shutdown()
+            if self._thread is not None:  # shutdown() waits for ever if it never served
+                self._httpd.shutdown()
             self._httpd.server_close()
             self._httpd = None
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
-        self.hub.stop()
         self.tablet.close()
         if self.portal is not None:
             self.portal.stop()

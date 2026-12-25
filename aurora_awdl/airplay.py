@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import http.client
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import logging
 import mimetypes
 import os
@@ -33,6 +33,7 @@ from typing import Callable, Optional
 
 from .awdl import ensure_interface_up, ensure_peer_neighbor, get_interface_info
 from .ble import AirPlayTargetBeacon, BlueZAdvertiser
+from .http_proto import LocalHTTPServer
 from .mdns import (
     AIRPLAY_SERVICE,
     RAOP_SERVICE,
@@ -44,6 +45,10 @@ from .names import dns_label
 LOG = logging.getLogger(__name__)
 
 AIRPLAY_DEFAULT_PORT = 7000
+MAX_PHOTO = 128 * 1024 * 1024
+MAX_COMMAND = 256 * 1024
+DISK_RESERVE = 512 * 1024 * 1024
+CLIENT_TIMEOUT = 60.0
 PHOTO_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".bmp"}
 
 
@@ -106,23 +111,33 @@ def _parse_avahi_txt(raw: str) -> dict[str, str]:
     return out
 
 
+def _unescape_avahi(text: str) -> str:
+    """avahi-browse writes bytes that are special to it as \\DDD (decimal) or behind a backslash."""
+    raw = re.sub(rb"\\(\d{3}|.)",
+                 lambda m: bytes([int(m[1]) & 0xFF]) if len(m[1]) == 3 else m[1],
+                 text.encode("utf-8", "surrogateescape"))
+    return raw.decode("utf-8", "replace")
+
+
 def discover_lan_airplay(timeout: float = 3.0) -> list[AirPlayTarget]:
     """Discover LAN `_airplay._tcp` receivers via avahi-browse(1), if installed."""
     avahi = shutil.which("avahi-browse")
     if not avahi:
         return []
     try:
-        proc = subprocess.run(
+        output = subprocess.run(
             [avahi, "-rtpk", "_airplay._tcp"],
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             timeout=max(1.0, timeout),
             check=False,
-        )
+        ).stdout
+    except subprocess.TimeoutExpired as exc:
+        output = exc.stdout or b""  # one receiver that does not answer must not hide the others
     except (OSError, subprocess.SubprocessError):
         return []
     targets: dict[tuple[str, int], AirPlayTarget] = {}
-    for line in proc.stdout.splitlines():
+    for line in output.decode("utf-8", "replace").splitlines():
         if not line.startswith("="):
             continue
         parts = line.split(";")
@@ -130,7 +145,7 @@ def discover_lan_airplay(timeout: float = 3.0) -> list[AirPlayTarget]:
             continue
         ifname = parts[1]
         proto = parts[2]
-        name = parts[3].replace("\\032", " ")
+        name = _unescape_avahi(parts[3])
         host = parts[6]
         addr = parts[7]
         try:
@@ -155,10 +170,9 @@ def discover_lan_airplay(timeout: float = 3.0) -> list[AirPlayTarget]:
             targets[key] = existing
         if proto == "IPv4" and not existing.ipv4:
             existing.ipv4 = addr
-            existing.ifname = existing.ifname or ifname
         elif proto == "IPv6" and not existing.ipv6:
             existing.ipv6 = addr
-            existing.ifname = existing.ifname or ifname
+            existing.ifname = ifname  # a link-local address only works there
     return list(targets.values())
 
 
@@ -169,6 +183,11 @@ def discover_airplay_targets(
 ) -> list[AirPlayTarget]:
     """Discover AirPlay targets on AWDL (link-local mDNS) and optionally LAN."""
     found: dict[tuple[str, int], AirPlayTarget] = {}
+    lan: list[AirPlayTarget] = []
+    lan_search = threading.Thread(
+        target=lambda: lan.extend(discover_lan_airplay(timeout=min(3.0, timeout))), daemon=True)
+    if include_lan:
+        lan_search.start()
     mdns: Optional[LinkLocalMdns] = None
     info = get_interface_info(ifname)
     if info is not None:
@@ -201,7 +220,8 @@ def discover_airplay_targets(
             mdns.stop()
 
     if include_lan:
-        for t in discover_lan_airplay(timeout=min(3.0, timeout)):
+        lan_search.join()
+        for t in lan:
             key = (t.device_id or t.name.lower(), t.port)
             if key not in found:
                 found[key] = t
@@ -376,9 +396,22 @@ class LocalMediaServer:
         self.ifindex = ifindex
         self.token = secrets.token_urlsafe(12)
         self.mime = mimetypes.guess_type(self.file_path.name)[0] or "application/octet-stream"
-        self._httpd: Optional[ThreadingHTTPServer] = None
+        self._httpd: Optional[LocalHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self.port = 0
+        self._busy = 0
+        self._last_use = time.monotonic()
+        self._use_lock = threading.Lock()
+
+    def _use(self, count: int) -> None:
+        with self._use_lock:
+            self._busy += count
+            self._last_use = time.monotonic()
+
+    def idle_for(self) -> float:
+        """Seconds since the receiver last read from us."""
+        with self._use_lock:
+            return 0.0 if self._busy else time.monotonic() - self._last_use
 
     @property
     def url(self) -> str:
@@ -390,9 +423,11 @@ class LocalMediaServer:
         media_path = self.file_path
         expected_prefix = f"/{self.token}/"
         mime_type = self.mime
+        use = self._use
 
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = CLIENT_TIMEOUT
 
             def log_message(self, fmt: str, *args) -> None:
                 LOG.debug("MediaHTTP %s: " + fmt, self.address_string(), *args)
@@ -401,6 +436,16 @@ class LocalMediaServer:
                 if not self.path.startswith(expected_prefix):
                     self.send_error(404)
                     return
+                use(1)
+                try:
+                    self._send_file(head_only)
+                except OSError as exc:
+                    LOG.debug("Media request ended: %s", exc)
+                    self.close_connection = True
+                finally:
+                    use(-1)
+
+            def _send_file(self, head_only: bool) -> None:
                 size = media_path.stat().st_size
                 start, end = 0, size - 1
                 status = 200
@@ -414,12 +459,16 @@ class LocalMediaServer:
                             end = int(b) if b else size - 1
                         elif b:
                             start = max(0, size - int(b))
-                            end = size - 1
-                        start = max(0, min(start, size - 1))
-                        end = max(start, min(end, size - 1))
+                        end = min(end, size - 1)
                         status = 206
                     except ValueError:
-                        pass
+                        start, end = 0, size - 1
+                    if status == 206 and not 0 <= start <= end:
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{size}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
                 length = (end - start + 1) if size > 0 else 0
                 self.send_response(status)
                 self.send_header("Content-Type", mime_type)
@@ -437,11 +486,10 @@ class LocalMediaServer:
                         chunk = fh.read(min(262144, rem))
                         if not chunk:
                             break
-                        try:
-                            self.wfile.write(chunk)
-                        except OSError:
-                            break
+                        self.wfile.write(chunk)
                         rem -= len(chunk)
+                    if rem > 0:  # the file got shorter
+                        self.close_connection = True
 
             def do_GET(self) -> None:  # noqa: N802
                 self._serve(False)
@@ -450,14 +498,14 @@ class LocalMediaServer:
                 self._serve(True)
 
         if ":" in self.bind_host:
-            class _V6Server(ThreadingHTTPServer):
+            class _V6Server(LocalHTTPServer):
                 address_family = socket.AF_INET6
                 daemon_threads = True
                 allow_reuse_address = True
 
             self._httpd = _V6Server((self.bind_host, 0, 0, self.ifindex), _Handler)
         else:
-            class _V4Server(ThreadingHTTPServer):
+            class _V4Server(LocalHTTPServer):
                 daemon_threads = True
                 allow_reuse_address = True
 
@@ -501,7 +549,7 @@ class AirPlayReceiver:
         self.use_ble = ble
         self.on_photo = on_photo
         self.on_play_url = on_play_url
-        self._httpd: Optional[ThreadingHTTPServer] = None
+        self._httpd: Optional[LocalHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._mdns: Optional[LinkLocalMdns] = None
         self._ble: Optional[BlueZAdvertiser] = None
@@ -522,13 +570,42 @@ class AirPlayReceiver:
 
         class _ReceiverHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = CLIENT_TIMEOUT
 
             def log_message(self, fmt: str, *args) -> None:
                 LOG.debug("AirPlayRecv %s: " + fmt, self.address_string(), *args)
 
-            def _read_body(self) -> bytes:
-                cl = int(self.headers.get("Content-Length") or 0)
-                return self.rfile.read(cl) if cl > 0 else b""
+            def _body_size(self, limit: int) -> int:
+                """Length of the body, or -1 after refusing it: anybody near can connect."""
+                try:
+                    size = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    size = -1
+                if 0 <= size <= limit:
+                    return size
+                self.close_connection = True
+                self.send_error(413 if size > limit else 400)
+                return -1
+
+            def _save_photo(self, size: int) -> Optional[Path]:
+                head = self.rfile.read(min(size, 16))
+                ext = ".png" if head.startswith(b"\x89PNG") else ".jpg"
+                out = save_dir / f"airplay-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(4)}{ext}"
+                part = out.with_name(f".{out.name}.part")
+                try:
+                    with part.open("xb") as fh:
+                        fh.write(head)
+                        left = size - len(head)
+                        while left > 0:
+                            chunk = self.rfile.read(min(262144, left))
+                            if not chunk:
+                                return None
+                            fh.write(chunk)
+                            left -= len(chunk)
+                    part.rename(out)
+                    return out
+                finally:
+                    part.unlink(missing_ok=True)
 
             def _send_plist(self, obj: dict) -> None:
                 raw = plistlib.dumps(obj, fmt=plistlib.FMT_XML)
@@ -559,11 +636,18 @@ class AirPlayReceiver:
 
             def do_PUT(self) -> None:  # noqa: N802
                 if self.path.startswith("/photo"):
-                    body = self._read_body()
-                    ext = ".png" if body.startswith(b"\x89PNG") else ".jpg"
-                    out = save_dir / f"airplay-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}{ext}"
-                    out.write_bytes(body)
-                    LOG.info("AirPlay photo received (%d bytes) -> %s", len(body), out)
+                    size = self._body_size(MAX_PHOTO)
+                    if size < 0:
+                        return
+                    if shutil.disk_usage(save_dir).free - size < DISK_RESERVE:
+                        self.close_connection = True
+                        self.send_error(507)
+                        return
+                    out = self._save_photo(size)
+                    if out is None:
+                        self.close_connection = True
+                        return
+                    LOG.info("AirPlay photo received (%d bytes) -> %s", size, out)
                     if on_photo is not None:
                         on_photo(out)
                     self.send_response(200)
@@ -573,7 +657,10 @@ class AirPlayReceiver:
                 self.send_error(404)
 
             def do_POST(self) -> None:  # noqa: N802
-                body = self._read_body()
+                size = self._body_size(MAX_COMMAND)
+                if size < 0:
+                    return
+                body = self.rfile.read(size)
                 if self.path.startswith("/play"):
                     url, pos = "", 0.0
                     if body.startswith(b"bplist") or body.lstrip().startswith(b"<?xml"):
@@ -608,7 +695,7 @@ class AirPlayReceiver:
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
-        class _V6Server(ThreadingHTTPServer):
+        class _V6Server(LocalHTTPServer):
             address_family = socket.AF_INET6
             daemon_threads = True
             allow_reuse_address = True
@@ -667,12 +754,35 @@ class AirPlayReceiver:
             self._thread = None
 
 
+def _wait_until_played(client: AirPlayClient, server: LocalMediaServer) -> None:
+    """The receiver reads the file from us while it plays, so stay until it is done with it."""
+    started, errors = False, 0
+    while True:
+        time.sleep(2.0)
+        try:
+            info = client.playback_info()
+            duration = float(info.get("duration") or 0.0)
+            position = float(info.get("position") or 0.0)
+            errors = 0
+        except (OSError, http.client.HTTPException, TypeError, ValueError):
+            duration = position = 0.0
+            errors += 1
+        if duration > 0:
+            started = True
+        if started and not errors and (duration <= 0 or position >= duration - 0.5):
+            return
+        if (errors or not started) and server.idle_for() > 60.0:
+            return
+
+
 def cast_media_to_target(
     target: AirPlayTarget,
     media: str,
     wait_seconds: float = 0.0,
 ) -> int:
-    """Cast a local photo, local video file, or HTTP(S) URL to an AirPlayTarget."""
+    """Cast a local photo, local video file, or HTTP(S) URL to an AirPlayTarget.
+
+    For a local video, 0 for `wait_seconds` waits until it was played."""
     client = AirPlayClient(target.address, target.port, ifname=target.ifname)
     server: Optional[LocalMediaServer] = None
     try:
@@ -694,6 +804,8 @@ def cast_media_to_target(
         status = client.play_url(server.url)
         if wait_seconds > 0:
             time.sleep(wait_seconds)
+        else:
+            _wait_until_played(client, server)
         return status
     finally:
         if server is not None:
