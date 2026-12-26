@@ -62,6 +62,7 @@ PlasmoidItem {
 
     Plasmoid.status: (isOn || hasOffers) ? PlasmaCore.Types.ActiveStatus : PlasmaCore.Types.ActiveStatus
     toolTipMainText: "AWDL"
+    toolTipTextFormat: Text.PlainText
     toolTipSubText: {
         if (!st.available) return st.detail || "Service unavailable";
         if (hasOffers) return st.offers.length + " incoming request(s)";
@@ -92,9 +93,14 @@ PlasmoidItem {
         }
     }
 
-    function runCtl(cmd) {
-        const full = "/usr/bin/aurora-awdl-applet-ctl " + cmd;
-        execSource.connectSource(full);
+    // Commands go through a shell: every word is quoted, since some come from devices nearby
+    function command(words) {
+        return ["/usr/bin/aurora-awdl-applet-ctl"].concat(words)
+            .map(w => "'" + String(w).replace(/'/g, "'\\''") + "'").join(" ");
+    }
+
+    function runCtl(...words) {
+        execSource.connectSource(command(words));
     }
 
     function peerTransfers(peerName) {
@@ -120,7 +126,7 @@ PlasmoidItem {
     function watch() {
         const old = waiting;
         waitSerial += 1;
-        waiting = "/usr/bin/aurora-awdl-applet-ctl wait " + (st.rev || "none") + (expanded ? " open " : " closed ") + waitSerial;
+        waiting = command(["wait", st.rev || "none", expanded ? "open" : "closed", waitSerial]);
         if (old !== "") waitSource.disconnectSource(old);
         waitSource.connectSource(waiting);
     }
@@ -155,7 +161,7 @@ PlasmoidItem {
     }
 
     onExpandedChanged: {
-        if (isOn) runCtl("browse " + (expanded ? "1" : "0"));
+        if (isOn) runCtl("browse", expanded ? "1" : "0");
         watch();
     }
 
@@ -167,7 +173,7 @@ PlasmoidItem {
         acceptedButtons: Qt.LeftButton | Qt.MiddleButton
         onClicked: mouse => {
             if (mouse.button === Qt.MiddleButton) {
-                root.runCtl("set-enabled " + (root.isOn ? "0" : "1"));
+                root.runCtl("set-enabled", root.isOn ? "0" : "1");
             } else {
                 root.expanded = !root.expanded;
             }
@@ -264,7 +270,7 @@ PlasmoidItem {
                     checked: root.isOn
                     enabled: Boolean(root.st.available)
                     text: root.isOn ? "AWDL" : "AWDL Off"
-                    onToggled: root.runCtl("set-enabled " + (checked ? "1" : "0"))
+                    onToggled: root.runCtl("set-enabled", checked ? "1" : "0")
                 }
                 Item { Layout.fillWidth: true }
                 PlasmaComponents3.ToolButton {
@@ -311,7 +317,7 @@ PlasmoidItem {
                         text: modelData.label
                         checkable: true
                         checked: root.receiveMode === modelData.id
-                        onClicked: root.runCtl("set-mode " + modelData.id)
+                        onClicked: root.runCtl("set-mode", modelData.id)
                     }
                 }
             }
@@ -340,6 +346,7 @@ PlasmoidItem {
                                 Layout.fillWidth: true
                                 font.bold: true
                                 elide: Text.ElideRight
+                                textFormat: Text.PlainText
                                 text: (modelData.sender || "Nearby device") + " wants to share"
                             }
                             RowLayout {
@@ -347,18 +354,18 @@ PlasmoidItem {
                                 spacing: 4
                                 PlasmaComponents3.Button {
                                     text: "Decline"
-                                    onClicked: root.runCtl("answer " + modelData.id + " decline")
+                                    onClicked: root.runCtl("answer", modelData.id, "decline")
                                 }
                                 Item { Layout.fillWidth: true }
                                 PlasmaComponents3.Button {
                                     text: "Accept"
-                                    onClicked: root.runCtl("answer " + modelData.id + " accept")
+                                    onClicked: root.runCtl("answer", modelData.id, "accept")
                                 }
                                 PlasmaComponents3.Button {
                                     text: "Trust"
                                     highlighted: true
                                     visible: !modelData.trusted
-                                    onClicked: root.runCtl("answer " + modelData.id + " trust")
+                                    onClicked: root.runCtl("answer", modelData.id, "trust")
                                 }
                             }
                         }
@@ -371,6 +378,7 @@ PlasmoidItem {
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
                 opacity: 0.75
+                textFormat: Text.PlainText
                 text: root.st.detail || "AWDL service is not running."
             }
 
@@ -411,7 +419,7 @@ PlasmoidItem {
 
                         onClicked: {
                             root.expanded = false;
-                            root.runCtl("send-to " + modelData.id);
+                            root.runCtl("send-to", modelData.id);
                         }
 
                         contentItem: ColumnLayout {
@@ -432,6 +440,7 @@ PlasmoidItem {
                                     PlasmaComponents3.Label {
                                         Layout.fillWidth: true
                                         elide: Text.ElideRight
+                                        textFormat: Text.PlainText
                                         text: modelData.name || "Apple device"
                                     }
                                     PlasmaComponents3.Label {
@@ -439,6 +448,7 @@ PlasmoidItem {
                                         elide: Text.ElideRight
                                         opacity: 0.7
                                         font.pointSize: Kirigami.Theme.smallFont.pointSize
+                                        textFormat: Text.PlainText
                                         text: {
                                             let parts = [];
                                             if (outBusy) {

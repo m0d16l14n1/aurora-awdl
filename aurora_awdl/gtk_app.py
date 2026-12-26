@@ -56,6 +56,12 @@ def esc(text: str) -> str:
     return GLib.markup_escape_text(text)
 
 
+def body_text(text: str) -> str:
+    """For notification bodies: most desktops read tags in them, GNOME shows them as they are, so
+    escaping would be wrong on one of the two. Without a "<" there is no tag."""
+    return text.replace("<", "‹").replace(">", "›")
+
+
 KIND_ICONS = {
     "phone": ["phone-symbolic", "smartphone-symbolic", "phone"],
     "tablet": ["tablet-symbolic", "computer-apple-ipad-symbolic", "tablet"],
@@ -1267,7 +1273,7 @@ class AwdlApp(Adw.Application):
             self.win.toasts.add_toast(Adw.Toast(title=esc(text), timeout=6))
         else:
             n = Gio.Notification.new("Shared Clipboard")
-            n.set_body(text)
+            n.set_body(body_text(text))
             n.set_default_action("app.show")
             self.send_notification("clipboard", n)
         return False
@@ -1435,9 +1441,9 @@ class AwdlApp(Adw.Application):
                     n = Gio.Notification.new("AWDL")
                     files = t.get("files") or []
                     suffix = " (copied to clipboard)" if (paths and t.get("trusted")) else ""
-                    n.set_body(
+                    n.set_body(body_text(
                         f"Received {files[0] if len(files) == 1 else f'{len(files)} items'} from {t.get('peer')}{suffix}"
-                    )
+                    ))
                     n.set_default_action("app.show")
                     self.send_notification(f"done-{t['id']}", n)
         elif name == "TrustedChanged":
@@ -1547,7 +1553,7 @@ class AwdlApp(Adw.Application):
         self.win.toasts.add_toast(toast)
         if not self.win.is_active():
             n = Gio.Notification.new("AWDL Handoff")
-            n.set_body(f"{msg}: {value[:100]}")
+            n.set_body(body_text(f"{msg}: {value[:100]}"))
             n.set_default_action("app.show")
             if link and not auto_open:
                 n.add_button_with_target("Open", "app.open-link", GLib.Variant("s", value))
@@ -1588,7 +1594,7 @@ class AwdlApp(Adw.Application):
             self.dialogs[o["id"]] = dlg
             dlg.present(self.win)
         n = Gio.Notification.new("AWDL")
-        n.set_body(heading)
+        n.set_body(body_text(heading))
         n.set_priority(Gio.NotificationPriority.URGENT)
         n.add_button_with_target("Decline", "app.decline", GLib.Variant("s", o["id"]))
         n.add_button_with_target("Accept", "app.accept", GLib.Variant("s", o["id"]))

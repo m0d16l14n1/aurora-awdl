@@ -21,6 +21,8 @@ import threading
 import time
 from typing import Optional, Sequence
 
+from .names import shown_name
+
 LOG = logging.getLogger(__name__)
 
 RECEIVE_MODES = ("off", "contacts", "everyone")
@@ -203,7 +205,7 @@ class TrustStore:
         """Match an incoming device against the trust store (SenderID > cert > exact name)."""
         sid = sender_id.strip().lower()
         cert = cert_sha256.strip().lower()
-        lname = name.strip().lower()
+        lname = shown_name(name).lower()
         with self._lock:
             if sid:
                 for dev in self._devices.values():
@@ -218,7 +220,7 @@ class TrustStore:
             if lname:
                 for dev in self._devices.values():
                     # Name-only match only applies to entries without a stronger bound ID.
-                    if not dev.sender_id and not dev.cert_sha256 and dev.name.strip().lower() == lname:
+                    if not dev.sender_id and not dev.cert_sha256 and shown_name(dev.name).lower() == lname:
                         dev.last_seen = time.time()
                         return dev
         return None

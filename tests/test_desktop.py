@@ -5,6 +5,8 @@ import errno
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -14,7 +16,9 @@ from unittest import mock
 
 from aurora_awdl import mover
 from aurora_awdl.engine import device_kind
-from aurora_awdl.names import MAX_NAME_CHARS, clean_display_name, dns_label
+from aurora_awdl.names import MAX_NAME_CHARS, clean_display_name, dns_label, shown_name
+
+POPUP = Path(__file__).resolve().parent.parent / "packaging/plasma/org.aurora.awdl/contents/ui/main.qml"
 
 
 class DeviceKindTests(unittest.TestCase):
@@ -46,6 +50,13 @@ class NameTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 clean_display_name(bad)
         self.assertEqual(clean_display_name("x" * MAX_NAME_CHARS), "x" * MAX_NAME_CHARS)
+
+    def test_what_others_call_themselves(self):
+        self.assertEqual(shown_name("Anna’s iPhone"), "Anna’s iPhone")
+        self.assertEqual(shown_name("a\nb\x1b[31m\u202ec"), "a b[31mc")
+        self.assertEqual(shown_name("x" * 100), "x" * (MAX_NAME_CHARS - 1) + "…")
+        for nothing in (None, "", " \u200b", b"bytes", 7, ["a"]):
+            self.assertEqual(shown_name(nothing, "Apple device"), "Apple device")
 
     def test_dns_label(self):
         self.assertEqual(dns_label('Nick’s MacBook, Air/15"'), "Nicks-MacBook-Air-15")
@@ -138,6 +149,32 @@ class MoverTests(unittest.TestCase):
                     mover.move_in(box / "big", dl, part)
             self.assertTrue((box / "big").exists())
             self.assertEqual(len(list(dl.iterdir())), 3)
+
+
+class PopupTests(unittest.TestCase):
+    """The Plasma popup runs commands, through a shell, with words that come from devices nearby."""
+
+    def test_every_command_is_made_of_words(self):
+        qml = POPUP.read_text()
+        self.assertEqual(sorted(re.findall(r"\bconnectSource\((.*)\);", qml)), ["command(words)", "waiting"])
+        self.assertIn("waiting = command([", qml)
+        for call in re.findall(r"runCtl\((.*?)\)[;\n]", qml):
+            self.assertNotIn("+", call)
+
+    def test_quoting(self):
+        tool = shutil.which("qml6") or shutil.which("qml", path="/usr/lib/qt6/bin")
+        if tool is None:
+            self.skipTest("no qml tool")
+        words = ["send-to", "x;touch /tmp/ran", "it's $(id) `id` \\ \"q\"", "", "a b\n*", 12]
+        function = re.search(r"    function command\(words\) \{.*?\n    \}\n", POPUP.read_text(), re.S).group()
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "t.qml"
+            f.write_text("import QtQuick\nItem {\n" + function + "    Component.onCompleted: { console.log(\"OUT\" + "
+                         f"JSON.stringify(command({json.dumps(words)}))); Qt.exit(0) }}\n}}\n")
+            res = subprocess.run([tool, str(f)], capture_output=True, text=True, timeout=30,
+                                 env={**os.environ, "QT_QPA_PLATFORM": "offscreen", "QT_FORCE_STDERR_LOGGING": "1"})
+        line = json.loads(res.stderr.partition("OUT")[2].splitlines()[0])
+        self.assertEqual(shlex.split(line), ["/usr/bin/aurora-awdl-applet-ctl", *map(str, words)])
 
 
 if __name__ == "__main__":
