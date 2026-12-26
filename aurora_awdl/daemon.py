@@ -44,6 +44,7 @@ IFACE = "org.aurora.Awdl1"
 POLKIT_ACTION = "org.aurora.awdl.use"
 STATE_DIR = Path("/var/lib/aurora-awdl")
 BROWSE_LINGER = 4000  # ms; how long we go on looking for devices for a client that left
+UNDER_WAY = ("waiting", "sending", "receiving")  # a transfer that is not over
 
 INTROSPECTION = f"""
 <node>
@@ -236,6 +237,8 @@ class Service:
         self.browsers: dict[str, int] = {}
         self._auth_cache: dict[str, bool] = {}
         self._auth_waiting: dict[str, list] = {}  # callers polkit is thinking about, and their calls
+        self._busy = False  # a transfer is under way,
+        self._awake_fd = -1  # so the computer must not fall asleep by itself while this is open
         self._custom_name: Optional[str] = None  # set by the user; None: follow the host name
         self.node = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION)
 
@@ -306,6 +309,8 @@ class Service:
     def _emit(self, kind: str, payload: dict) -> None:
         """From engine threads: hand the signal to the main loop."""
         self.GLib.idle_add(self._emit_main, kind, payload)
+        if kind == "transfer":
+            self.GLib.idle_add(self._keep_awake)
 
     def _emit_main(self, kind: str, payload: dict) -> bool:
         if self.conn is None:
@@ -337,6 +342,37 @@ class Service:
         else:
             return False
         self.conn.emit_signal(None, OBJECT_PATH, IFACE, name, args)
+        return False
+
+    def _keep_awake(self) -> bool:
+        """No automatic sleep in the middle of a transfer: it ends when Wi-Fi does."""
+        busy = any(t["state"] in UNDER_WAY for t in self.engine.transfers())
+        if busy == self._busy or self.conn is None:
+            return False
+        self._busy = busy
+        if not busy:
+            if self._awake_fd >= 0:
+                os.close(self._awake_fd)
+                self._awake_fd = -1
+            return False
+
+        def done(conn, res) -> None:
+            try:
+                reply, fds = conn.call_with_unix_fd_list_finish(res)
+                fd = fds.get(reply.get_child_value(0).get_handle())
+            except self.GLib.Error as exc:  # no logind here
+                LOG.debug("keeping the computer awake: %s", exc.message)
+                return
+            if self._busy and self._awake_fd < 0:
+                self._awake_fd = fd
+            else:
+                os.close(fd)  # over already
+
+        self.conn.call_with_unix_fd_list(
+            "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "Inhibit",
+            # "idle", not "sleep": closing the lid or choosing Sleep must still do what it says
+            self.GLib.Variant("(ssss)", ("idle", "AWDL", "Files are being sent or received", "block")),
+            self.GLib.VariantType.new("(h)"), self.Gio.DBusCallFlags.NONE, 10000, None, None, done)
         return False
 
     # ---------------------------------------------------------------- polkit
@@ -581,11 +617,10 @@ class Service:
 
     def _save_state(self) -> None:
         st = self.engine.state()
-        want_on = st["enabled"] or st["status"] == "starting"
         try:
             tmp = self.state_dir / "state.json.tmp"
             tmp.write_text(json.dumps({
-                "enabled": bool(want_on),
+                "enabled": st["wanted"],  # not "off" because it did not work at the moment
                 "receive_mode": st["lasting_mode"],  # not "everyone" because of a time limit
                 "owner": self.deliver.owner_uid,
                 "name": self._custom_name,

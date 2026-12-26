@@ -563,8 +563,9 @@ class AwdlWindow(Adw.ApplicationWindow):
     def apply_state(self, st: dict) -> None:
         self.state = st
         self.power.handler_block(self.power_handler)
-        self.power.set_active(bool(st.get("enabled")) or st.get("status") == "starting")
-        self.power.set_sensitive(st.get("available", False) and st.get("status") != "starting")
+        wanted = bool(st.get("wanted", st.get("enabled")))
+        self.power.set_active(wanted)
+        self.power.set_sensitive(st.get("available", False) or wanted)  # what is on can always be turned off
         self.power.handler_unblock(self.power_handler)
         status = st.get("status")
         if not st.get("available", True) or status == "unavailable":
@@ -577,8 +578,17 @@ class AwdlWindow(Adw.ApplicationWindow):
             self.status.set_description("Bringing up the peer-to-peer Wi-Fi link (about 20 seconds).")
             self.status_button.set_visible(False)
             self.stack.set_visible_child_name("status")
+        elif status == "error":
+            self.status.set_title("AWDL Didn’t Start")
+            again = "\n\nIt will be tried again by itself." if wanted else ""
+            why = (st.get("detail") or "").removeprefix("AWDL did not start: ")
+            self.status.set_description(esc(why[:1].upper() + why[1:] + again))
+            self.status_button.set_label("Try Now")
+            self.status_button.set_visible(True)
+            self.stack.set_visible_child_name("status")
         elif not st.get("enabled"):
             self.status.set_title("AWDL Is Off")
+            self.status_button.set_label("Turn On")
             self.status.set_description(esc(st.get("detail") or "Share files with iPhones, iPads and Macs nearby."))
             self.status_button.set_visible(True)
             self.stack.set_visible_child_name("status")

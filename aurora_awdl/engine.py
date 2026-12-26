@@ -77,6 +77,10 @@ MAX_WEBLOC = 64 * 1024
 SAVE_ON_EXIT = 10.0
 # seconds; a device that has something to paste says so for two minutes
 COPY_REPEATS = 150.0
+# After a start that failed: how long until the next try, the last one from then on
+RETRY_AFTER = (10.0, 30.0, 60.0, 120.0, 300.0)
+LINK_CHECK = 2.0  # seconds between looks at the interface
+LINK_CHECKS_BAD = 4  # that many bad ones in a row, and AWDL starts again
 
 Emit = Callable[[str, dict], None]
 Deliver = Callable[[list[Path], "Transfer"], list[Path]]
@@ -297,6 +301,7 @@ class Engine:
         # The Bluetooth tools take seconds when the adapter is busy: never under _lock
         self._ble_jobs = ThreadPoolExecutor(max_workers=1, thread_name_prefix="awdl-ble")
         self._ids = itertools.count(1)
+        self.wanted = False  # what the user asked for; the rest is how far we got with it
         self.enabled = False
         self.starting = False
         self.status = "off"  # off, starting, on, unavailable, error
@@ -326,6 +331,7 @@ class Engine:
         self._upload_map: dict[str, str] = {}  # upload_id -> transfer ID
         self._seeded: set[str] = set()
         self._neigh_seeded: set[str] = set()
+        self._link_bad = 0
         self._last_wake_announce = 0.0
         self._copies_heard: dict[tuple[int, int], float] = {}
         self._stop = threading.Event()
@@ -347,6 +353,7 @@ class Engine:
                 receiving, remaining = True, max(0, int(until - _boottime()))
             return {
                 "available": self.available(),
+                "wanted": self.wanted,
                 "enabled": self.enabled,
                 "status": self.status,
                 "detail": self.status_detail,
@@ -414,45 +421,85 @@ class Engine:
     # ------------------------------------------------------------ on / off
 
     def set_enabled(self, on: bool) -> None:
-        """Turn AWDL on (the interface up, our receiver listening) or off. Returns at once."""
+        """Turn AWDL on (the interface up, our receiver listening) or off. Returns at once.
+
+        On stays wanted until it is turned off: a start that fails is tried again, and so is one
+        that has no interface yet or loses it.
+        """
         if not on:
+            self.wanted = False
             self._turn_off()
             return
         with self._lock:
+            self.wanted = True
             if self.enabled or self.starting:
                 return
-            if not self.available():
-                self.status = "unavailable"
-                self.status_detail = f"No {self.ifname} interface: this Wi-Fi driver has no AWDL support"
-                self._send_state()
-                return
-            self.starting = True
-            self._start_cancel = cancel = threading.Event()
-            self.status, self.status_detail = "starting", "Starting AWDL…"
-            self._send_state()
+            self._begin_locked()
+        self._send_state()
+
+    def _begin_locked(self) -> None:
+        """Start, or start again, in a thread of its own; any earlier one gives up."""
+        self._start_cancel.set()
+        self._start_cancel = cancel = threading.Event()
+        self._starting_locked()
         threading.Thread(target=self._start, args=(cancel,), name="awdl-start", daemon=True).start()
+
+    def _starting_locked(self) -> None:
+        self.starting = self.available()
+        if self.starting:
+            self.status, self.status_detail = "starting", "Starting AWDL…"
+        else:
+            self.status = "unavailable"
+            self.status_detail = f"No {self.ifname} interface: this Wi-Fi driver has no AWDL support"
 
     def _turn_off(self) -> None:
         with self._lock:
+            self._start_cancel.set()  # a start under way stops at its next step and cleans up
             if self.status == "off" and not self.enabled and not self.starting:
                 return
-            self._start_cancel.set()  # a start under way stops at its next step and cleans up
             self.starting = False
             was_on = self.enabled
             self.status, self.status_detail = "off", ""
         if was_on:
-            with self._life:
-                with self._lock:
-                    stops = self._shutdown_locked() if self.enabled else []
-                self._run_stops(stops)  # before returning, so turning on again finds the port free
+            self._stop_running()  # before returning, so turning on again finds the port free
         self._send_state()
 
-    def _start(self, cancel: threading.Event) -> None:
+    def _stop_running(self, cancel: Optional[threading.Event] = None) -> None:
         with self._life:
+            with self._lock:
+                if not self.enabled or (cancel is not None and cancel.is_set()):
+                    return
+                stops = self._shutdown_locked()
+            self._run_stops(stops)
+
+    def _start(self, cancel: threading.Event) -> None:
+        """Come up; after a failure try again until it works or is no longer wanted."""
+        self._stop_running(cancel)  # still there when the interface was lost under it
+        waits = itertools.chain(RETRY_AFTER, itertools.repeat(RETRY_AFTER[-1]))
+        while not cancel.is_set():
+            if self.available():
+                if self._start_once(cancel) or cancel.wait(next(waits)):
+                    return
+            elif cancel.wait(LINK_CHECK):
+                return
+            with self._lock:
+                if cancel.is_set():
+                    return
+                before = self.status
+                self._starting_locked()
+                news = self.status != before
+            if news:
+                self._send_state()
+
+    def _start_once(self, cancel: threading.Event) -> bool:
+        """One try. True: it is on, or was turned off meanwhile."""
+        with self._life:
+            if cancel.is_set():
+                return True  # another start may be running already: leave it alone
             undo: list[Callable[[], object]] = [lambda: _awdl.bring_interface_down(self.ifname)]
             try:
                 self._bring_up(cancel, undo)
-                return
+                return True
             except Exception as exc:
                 with self._lock:
                     stops = self._shutdown_locked() if self.enabled else undo[::-1]
@@ -460,11 +507,39 @@ class Engine:
                 with self._lock:
                     if cancel.is_set():  # turned off meanwhile; the status is already "off"
                         LOG.info("AWDL start cancelled")
-                        return
+                        return True
                     LOG.warning("AWDL did not start: %s", exc)
                     self.starting = False
                     self.status, self.status_detail = "error", f"AWDL did not start: {exc}"
             self._send_state()
+        return False
+
+    def _link_trouble(self) -> str:
+        """What is wrong with the interface we run on; "" while it is as we left it."""
+        info = self._info
+        if info is None:
+            return ""
+        index, up, carrier = _awdl.link_state(self.ifname)
+        if not index:
+            return "it is gone"
+        if index != info.ifindex:
+            return "it was replaced by a new one"
+        if not up:
+            return "something turned it off"
+        return "" if carrier else "the driver did not bring it back"
+
+    def _watch_link(self) -> None:
+        """Our sockets do not notice when the interface goes: look, and start again on a fresh one."""
+        why = self._link_trouble()
+        self._link_bad = self._link_bad + 1 if why else 0
+        if self._link_bad < LINK_CHECKS_BAD:
+            return
+        with self._lock:
+            if not self.enabled or self.starting:
+                return
+            LOG.warning("%s stopped working (%s): starting AWDL again", self.ifname, why)
+            self._begin_locked()
+        self._send_state()
 
     def _bring_up(self, cancel: threading.Event, undo: list) -> None:
         """Start everything. Each part that runs puts its stop into undo."""
@@ -479,7 +554,7 @@ class Engine:
         info = _awdl.ensure_interface_up(self.ifname, stop=cancel)
         go_on()
         if info is None:
-            raise RuntimeError(f"{self.ifname} is not available")
+            raise RuntimeError(f"{self.ifname} could not be turned on")
         self.host_label = dns_label(self.computer_name)
         _awdl.set_awdl_arpa(self.host_label)
         server = ShareServer(
@@ -548,6 +623,7 @@ class Engine:
             if self.lasting_mode != "off":
                 self.receive_until = 0
                 self._open_window_locked()
+            self._link_bad = 0
             self._stop = threading.Event()  # a new one: the old loop must not go on with ours
             self._loop_thread = threading.Thread(target=self._loop, args=(self._stop,),
                                                  name="awdl-loop", daemon=True)
@@ -1317,6 +1393,7 @@ class Engine:
 
     def _loop(self, stop: threading.Event) -> None:
         self._last_query = self._last_poll = 0.0
+        self._last_link_check = time.monotonic()
         while not stop.wait(0.5):
             try:
                 self._tick()
@@ -1352,6 +1429,9 @@ class Engine:
             self._send_state()
         if gone:
             self._send_peers()
+        if now - self._last_link_check >= LINK_CHECK:
+            self._last_link_check = now
+            self._watch_link()
         # Each of these files is read under the lock the driver moves frames with
         if now - self._last_poll >= (3.0 if busy else 1.0):
             self._last_poll = now

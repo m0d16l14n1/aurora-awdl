@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import subprocess
 import sys
@@ -59,6 +60,11 @@ def digest(path: Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def let_go(fd: int) -> bool:
+    """The other end of this pipe is closed."""
+    return bool(select.select([fd], [], [], 0)[0])
+
+
 def tree(top: Path) -> dict:
     return {str(p.relative_to(top)): (digest(p) if p.is_file() else "") for p in sorted(top.rglob("*"))}
 
@@ -82,6 +88,7 @@ class ServiceTests(unittest.TestCase):
              "--no-neighbors", "--quiet-start", "0", "--state-dir", str(cls.state), "--name", "Aurora Air", "-v"],
             stdout=cls.log, stderr=subprocess.STDOUT, cwd=ROOT)
         cls.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        cls.logind()
         cls.accept = True
         cls.events = []
 
@@ -101,6 +108,31 @@ class ServiceTests(unittest.TestCase):
         cls.call("Browse", "(b)", True)
         cls.peer.browse(True)
         cls.wait(lambda: cls.near() and [p for p in cls.peer.peers() if p["resolved"]], "each sees the other")
+
+    @classmethod
+    def logind(cls):
+        """Just enough of systemd-logind on this private bus to see who keeps the computer awake."""
+        from gi.repository import Gio, GLib
+        cls.awake = []  # what was asked for, and our end of the lock: at its end once the service let go
+
+        def inhibit(_c, _s, _p, _i, _m, params, inv):
+            ours, theirs = os.pipe()
+            fds = Gio.UnixFDList()
+            handle = fds.append(theirs)
+            os.close(theirs)
+            inv.return_value_with_unix_fd_list(GLib.Variant("(h)", (handle,)), fds)
+            cls.awake.append((params.unpack(), ours))
+        node = Gio.DBusNodeInfo.new_for_xml(
+            '<node><interface name="org.freedesktop.login1.Manager"><method name="Inhibit">'
+            + '<arg type="s" direction="in"/>' * 4 + '<arg type="h" direction="out"/></method></interface></node>')
+        cls.login1 = Gio.DBusConnection.new_for_address_sync(
+            os.environ["DBUS_SESSION_BUS_ADDRESS"], Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+            | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+        cls.login1.register_object("/org/freedesktop/login1", node.interfaces[0], inhibit, None, None)
+        Gio.bus_own_name_on_connection(cls.login1, "org.freedesktop.login1", Gio.BusNameOwnerFlags.NONE, None, None)
+        loop = GLib.MainLoop()
+        cls.addClassCleanup(loop.quit)
+        threading.Thread(target=loop.run, daemon=True).start()
 
     @classmethod
     def clean_up(cls):
@@ -234,6 +266,24 @@ class ServiceTests(unittest.TestCase):
         self.peer.cancel(tid)
         self.wait(lambda: not self.call("GetOffers"), "the request to go away", timeout=10)
 
+    def test_4_no_sleep_during_a_transfer(self):
+        self.wait(lambda: all(let_go(fd) for _, fd in self.awake), "the locks of earlier transfers to end")
+        before = len(self.awake)
+        type(self).accept = None  # they think about it
+        try:
+            tid = self.send_files([ROOT / "README.md"])
+            self.wait(lambda: len(self.awake) > before, "the lock")
+            what, who, _why, mode = self.awake[-1][0]
+            self.assertEqual((what, who, mode), ("idle", "AWDL", "block"))
+            time.sleep(0.3)
+            self.assertFalse(let_go(self.awake[-1][1]))
+        finally:
+            type(self).accept = True
+        self.assertTrue(self.call("Cancel", "(s)", tid))
+        self.ended(tid)
+        self.wait(lambda: let_go(self.awake[-1][1]), "the lock to end")
+        self.assertEqual(len(self.awake), before + 1)
+
     def test_4_cancel_while_they_think(self):
         type(self).accept = None
         try:
@@ -297,8 +347,12 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(saved(), "everyone")
 
     def test_7_off_and_on(self):
+        def saved():
+            return json.loads((self.state / "state.json").read_text())["enabled"]
+        self.assertTrue(saved())
         self.call("SetEnabled", "(b)", False)
         self.assertFalse(self.call("GetState")["enabled"])
+        self.assertFalse(saved())
         for _ in range(3):  # quick changes of mind
             self.call("SetEnabled", "(b)", True)
             self.call("SetEnabled", "(b)", False)
@@ -306,6 +360,15 @@ class ServiceTests(unittest.TestCase):
         self.wait(lambda: not self.call("GetState")["enabled"] and self.call("GetState")["status"] == "off", "off")
         self.call("SetEnabled", "(b)", True)
         self.wait(lambda: self.near(), "the peer again")
+
+    def test_8_the_interface_was_turned_off(self):
+        """By hand, or by a program that tidies up networks: AWDL finds out and comes back."""
+        subprocess.run(["ip", "link", "set", "awdl0", "down"], check=True)
+        self.wait(lambda: not self.call("GetState")["enabled"], "the service to notice", 15)
+        self.assertTrue(self.call("GetState")["wanted"])
+        self.wait(lambda: self.call("GetState")["enabled"] and self.near(), "the peer again")
+        tid = self.send_files([ROOT / "README.md"])
+        self.assertEqual(self.ended(tid)["state"], "done")
 
 
 if __name__ == "__main__":

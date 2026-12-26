@@ -32,6 +32,8 @@ PlasmoidItem {
     })
 
     readonly property bool isOn: Boolean(st.enabled)
+    // What was asked for: on, also while AWDL is still starting or trying again
+    readonly property bool wanted: Boolean(st.wanted ?? st.enabled)
     readonly property string receiveMode: String(st.receive_mode || "off")
     // "until 14:32, then Known Devices Only", or "" where receiving has no time limit
     readonly property string timeLimit: !st.until ? "" : "until "
@@ -57,7 +59,7 @@ PlasmoidItem {
     toolTipSubText: {
         if (!st.available) return st.detail || "Service unavailable";
         if (hasOffers) return st.offers.length + " incoming request(s)";
-        if (!isOn) return "Off";
+        if (!isOn) return !wanted ? "Off" : st.status === "starting" ? "Starting…" : st.detail || "Off";
         if (hasActiveSend && hasActiveRecv) return "Sending & Receiving";
         if (hasActiveSend) return "Sending…";
         if (hasActiveRecv) return "Receiving…";
@@ -167,7 +169,7 @@ PlasmoidItem {
         acceptedButtons: Qt.LeftButton | Qt.MiddleButton
         onClicked: mouse => {
             if (mouse.button === Qt.MiddleButton) {
-                root.runCtl("set-enabled", root.isOn ? "0" : "1");
+                root.runCtl("set-enabled", root.wanted ? "0" : "1");
             } else {
                 root.expanded = !root.expanded;
             }
@@ -261,9 +263,9 @@ PlasmoidItem {
             contentItem: RowLayout {
                 spacing: Kirigami.Units.smallSpacing
                 PlasmaComponents3.Switch {
-                    checked: root.isOn
-                    enabled: Boolean(root.st.available)
-                    text: root.isOn ? "AWDL" : "AWDL Off"
+                    checked: root.wanted
+                    enabled: Boolean(root.st.available) || root.wanted
+                    text: root.wanted ? "AWDL" : "AWDL Off"
                     onToggled: root.runCtl("set-enabled", checked ? "1" : "0")
                 }
                 Item { Layout.fillWidth: true }
@@ -441,7 +443,7 @@ PlasmoidItem {
                 }
 
                 PlasmaComponents3.Label {
-                    visible: !root.st.available
+                    visible: !root.st.available || (root.wanted && !root.isOn)
                     Layout.fillWidth: true
                     wrapMode: Text.WordWrap
                     opacity: 0.75
