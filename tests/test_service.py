@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -326,7 +327,7 @@ class ServiceTests(unittest.TestCase):
         def looking():
             return self.call("GetState")["browsing"]
         self.call("Browse", "(b)", False)
-        self.assertFalse(looking())
+        self.wait(lambda: not looking(), "the search of the command line to end", timeout=8)
         p = subprocess.Popen([sys.executable, "-m", "aurora_awdl.applet_ctl", "wait", "none", "open"],
                              stdout=subprocess.PIPE, text=True, cwd=ROOT)
         self.assertTrue(json.loads(p.communicate(timeout=10)[0])["browsing"])
@@ -346,6 +347,62 @@ class ServiceTests(unittest.TestCase):
         self.assertGreater(st["until"], time.time() + 500)
         self.call("SetReceiveMode", "(si)", "everyone", 0)
         self.assertEqual(saved(), "everyone")
+
+    def command(self, *args, stdin=None, **kw):
+        return subprocess.Popen([sys.executable, "-W", "ignore", "-m", "aurora_awdl.cli", *map(str, args)], cwd=ROOT,
+                                stdin=subprocess.PIPE if stdin else subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, **kw)
+
+    def said(self, *args, stdin=None):
+        """(exit code, stdout, stderr) of `aurora-awdl ARGS`."""
+        p = self.command(*args, stdin=stdin)
+        out, err = p.communicate(stdin, timeout=60)
+        return p.returncode, out.strip(), err.strip()
+
+    def test_6_command_line(self):
+        self.assertEqual(self.said("discover", "-t", "2")[:2], (0, "Test iPhone  (iPhone)"))
+        folder = self.dir / "from the command line"
+        (folder / "in").mkdir(parents=True)
+        (folder / "in" / "a.txt").write_text("a")
+        tid = {t["id"] for t in self.call("GetTransfers")}
+        self.assertEqual(self.said("send", "--to", "test iphone", folder, ROOT / "README.md"),
+                         (0, "", "Waiting for Test iPhone…\nSent to Test iPhone"))
+        (new,) = [t for t in self.call("GetTransfers") if t["id"] not in tid]
+        self.assertEqual((new["state"], new["files"]), ("done", ["from the command line", "README.md"]))
+        self.assertEqual(self.said("send", "--text", "-", stdin="from a pipe")[0], 0)
+        self.assertEqual(self.said("send", "/no/such", "--to", "iphone"),
+                         (1, "", "aurora-awdl: File not found: /no/such"))
+        code, _, err = self.said("send", "--to", "Mac", "-t", "0.5", ROOT / "README.md")
+        self.assertEqual((code, err), (1, "aurora-awdl: No device called “Mac” nearby. There is: Test iPhone"))
+        self.assertEqual(self.said("status")[1].splitlines()[4], "service:   on, as “Aurora Air”. Receiving: Everyone")
+        type(self).accept = False
+        try:
+            self.assertEqual(self.said("send", ROOT / "README.md"),
+                             (1, "", "Waiting for Test iPhone…\nTest iPhone declined"))
+        finally:
+            type(self).accept = True
+
+    def test_6_command_line_interrupted(self):
+        before = {t["id"] for t in self.call("GetTransfers")}
+        type(self).accept = None  # they think about it
+        try:
+            p = self.command("send", ROOT / "README.md")
+            tid = self.wait(lambda: next((t["id"] for t in self.call("GetTransfers") if t["id"] not in before
+                                          and t["state"] == "waiting"), None), "the question")
+            self.addCleanup(p.kill)
+            p.send_signal(signal.SIGINT)
+            self.assertEqual(p.communicate(timeout=20)[1].splitlines()[-1], "Cancelled")
+            self.assertEqual((p.returncode, self.ended(tid)["state"]), (130, "cancelled"))
+        finally:
+            type(self).accept = True
+
+    def test_7_command_line_off_and_on(self):
+        self.assertEqual(self.said("off"), (0, "AWDL is off", ""))
+        self.assertEqual(self.said("send", ROOT / "README.md"),
+                         (1, "", "aurora-awdl: AWDL is turned off. Turn it on: aurora-awdl on"))
+        code, out, _ = self.said("on")
+        self.assertEqual((code, out), (0, "AWDL is on, as “Aurora Air”. Receiving: Everyone"))
+        self.wait(lambda: self.near(), "the peer again")
 
     def test_7_off_and_on(self):
         def saved():
