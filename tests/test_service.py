@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import select
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -360,6 +361,22 @@ class ServiceTests(unittest.TestCase):
         self.wait(lambda: not self.call("GetState")["enabled"] and self.call("GetState")["status"] == "off", "off")
         self.call("SetEnabled", "(b)", True)
         self.wait(lambda: self.near(), "the peer again")
+
+    def test_7_one_port_number(self):
+        """HTTP/3 has the port number of HTTPS, so that a firewall needs one rule; another where it is taken."""
+        from aurora_awdl.quic import quic_available
+        if not quic_available():
+            self.skipTest("aioquic not installed")
+        self.assertEqual(self.call("GetState")["quic_port"], 8770)
+        self.peer.set_enabled(False)
+        self.wait(lambda: self.peer.status == "off", "the peer to stop")
+        subprocess.run(["ip", "link", "set", "awdlb", "up"], check=True)  # its address is only there while it is up
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as other:
+            other.bind(("fe80::bb:ff:fe00:2", 8770, 0, socket.if_nametoindex("awdlb")))
+            self.peer.set_enabled(True)
+            self.wait(lambda: self.peer.enabled and self.near(), "the peer again")
+            self.assertNotIn(self.peer.state()["quic_port"], (0, 8770))
+            self.assertEqual(self.ended(self.send_files([ROOT / "README.md"]))["state"], "done")
 
     def test_8_the_interface_was_turned_off(self):
         """By hand, or by a program that tidies up networks: AWDL finds out and comes back."""

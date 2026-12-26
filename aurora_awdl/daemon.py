@@ -639,7 +639,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                    help="Let this user use AWDL without asking polkit (systems without polkit)")
     p.add_argument("--no-ble", action="store_true", help="No Bluetooth wake advert or listener")
     p.add_argument("--no-quic", action="store_true", help="Disable HTTP/3 (QUIC) receiver/sender")
-    p.add_argument("--quic-port", type=int, default=0, help="UDP port for HTTP/3 (default: ephemeral)")
+    p.add_argument("--quic-port", type=int, default=0,
+                   help="UDP port for HTTP/3 (default: the number of --port, any other if it is taken)")
     p.add_argument("--quiet-start", type=float, default=20.0)
     p.add_argument("--port", type=int, default=8770)
     p.add_argument("--name", default=None, help="Computer name shown to others (default: the pretty host name)")

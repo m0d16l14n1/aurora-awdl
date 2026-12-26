@@ -19,6 +19,8 @@ import time
 
 from gi.repository import Gio, GLib
 
+from .awdl import no_service
+
 BUS_NAME = "org.aurora.Awdl1"
 OBJECT_PATH = "/org/aurora/Awdl1"
 IFACE = "org.aurora.Awdl1"
@@ -108,7 +110,7 @@ def _status(p: Gio.DBusProxy | None = None) -> dict:
                 "peers": [], "offers": [], "transfers": []}
     if p.get_name_owner() is None:
         return {"available": False, "enabled": False, "status": "unavailable",
-                "detail": "aurora-awdld is not running", "peers": [], "offers": [], "transfers": []}
+                "detail": no_service(), "peers": [], "offers": [], "transfers": []}
     try:
         st = (_call(p, "GetState") or [{}])[0]
         peers = (_call(p, "GetPeers") or [[]])[0] if st.get("enabled") else []

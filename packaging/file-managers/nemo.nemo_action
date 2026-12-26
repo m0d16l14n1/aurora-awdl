@@ -1,0 +1,9 @@
+[Nemo Action]
+Name=Send with AWDL
+Comment=Send to iPhones, iPads and Macs nearby
+Exec=aurora-awdl-gtk --send %F
+Icon-Name=org.aurora.Awdl
+Selection=notnone
+Extensions=any;
+Quote=double
+Dependencies=aurora-awdl-gtk;

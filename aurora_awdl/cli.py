@@ -100,6 +100,13 @@ def _prompt_accept(offer: IncomingOffer) -> bool:
     return reply in ("y", "yes")
 
 
+def cmd_doctor(args: argparse.Namespace) -> int:
+    from . import doctor
+    findings = doctor.examine(args.interface)
+    print(doctor.report(findings))
+    return 1 if any(f.state == doctor.BAD for f in findings) else 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     info = get_interface_info(args.interface)
     if not info:
@@ -893,6 +900,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("status", help="Show AWDL interface status")
+    sub.add_parser("doctor", help="Find out why AWDL does not work, and what to do about it")
 
     p_recv = sub.add_parser("receive", help="Run AWDL receiver daemon")
     p_recv.add_argument("-d", "--dir", default="~/Downloads/AWDL", help="Directory for received files")
@@ -1037,8 +1045,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         format="%(asctime)s.%(msecs)03d %(levelname)s: %(message)s",
         datefmt="%H:%M:%S",
     )
-    run = {"status": cmd_status, "receive": cmd_receive, "discover": cmd_discover, "send": cmd_send,
-           "airplay": cmd_airplay, "handoff": cmd_handoff, "clipboard": cmd_clipboard, "display": cmd_display}[args.command]
+    run = {"status": cmd_status, "doctor": cmd_doctor, "receive": cmd_receive, "discover": cmd_discover,
+           "send": cmd_send, "airplay": cmd_airplay, "handoff": cmd_handoff, "clipboard": cmd_clipboard, "display": cmd_display}[args.command]
     try:
         return run(args)
     except KeyboardInterrupt:

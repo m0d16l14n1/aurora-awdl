@@ -451,7 +451,7 @@ class Engine:
             self.status, self.status_detail = "starting", "Starting AWDL…"
         else:
             self.status = "unavailable"
-            self.status_detail = f"No {self.ifname} interface: this Wi-Fi driver has no AWDL support"
+            self.status_detail = _awdl.why_no_interface(self.ifname)[0]
 
     def _turn_off(self) -> None:
         with self._lock:
@@ -585,16 +585,22 @@ class Engine:
                 keep_failed_dir=None,
                 uploads=self._uploads,  # a sender may ask over one and upload over the other
             )
-            try:
-                quic_server = ShareQuicServer(
-                    info.ipv6_link_local, info.name, self.quic_port,
-                    server.cert_path, server.key_path, quic_ctx,
-                )
-                quic_server.start()
-                undo.append(quic_server.stop)
-            except Exception as exc:
-                LOG.warning("HTTP/3 (QUIC) receiver did not start (using HTTPS only): %s", exc)
-                quic_server, quic_ctx = None, None
+            # The number HTTPS has, so that a firewall needs one rule; any other if it is taken
+            for port in dict.fromkeys((self.quic_port or self.port, self.quic_port)):
+                try:
+                    quic_server = ShareQuicServer(
+                        info.ipv6_link_local, info.name, port,
+                        server.cert_path, server.key_path, quic_ctx,
+                    )
+                    quic_server.start()
+                    undo.append(quic_server.stop)
+                    break
+                except Exception as exc:
+                    LOG.warning("HTTP/3 (QUIC) receiver did not start on port %d: %s", port, exc)
+                    quic_server = None
+            if quic_server is None:
+                LOG.warning("Receiving over HTTPS only")
+                quic_ctx = None
         mdns = LinkLocalMdns(
             ifname=info.name, host_label=self.host_label, ipv6=info.ipv6_link_local,
             port=server.actual_port, flags=self.flags, on_peer=self._on_mdns_peer,

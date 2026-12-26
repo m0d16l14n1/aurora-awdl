@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Service
-MimeType=all/allfiles;
+MimeType=all/allfiles;inode/directory;
 Actions=sendAwdl;
 X-KDE-ServiceTypes=KonqPopupMenu/Plugin
 X-KDE-Priority=TopLevel
