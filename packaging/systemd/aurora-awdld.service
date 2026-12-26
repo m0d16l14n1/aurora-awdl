@@ -28,6 +28,9 @@ PrivateTmp=yes
 NoNewPrivileges=no
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_BLUETOOTH AF_PACKET
 SystemCallArchitectures=native
+# Whoever is nearby talks to this service: whatever they find to fill, the computer keeps its memory
+MemoryMax=2G
+TasksMax=512
 
 [Install]
 WantedBy=sys-subsystem-net-devices-awdl0.device

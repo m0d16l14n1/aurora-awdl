@@ -50,7 +50,11 @@ QUIC_SEND_AHEAD = 4 * 1024 * 1024
 # No acknowledgement for this long: the peer is gone
 QUIC_STALL_TIMEOUT = 60.0
 QUIC_CONGESTION_CONTROL = "cubic"
-_META_BODY_LIMIT = 32 * 1024 * 1024
+# Requests other than uploads are kept in memory: this much for all of one connection
+_META_BODY_LIMIT = 16 * 1024 * 1024
+# As many connections as the HTTPS server takes, in all and from one address
+QUIC_MAX_CONNECTIONS = 64
+QUIC_MAX_PER_PEER = 12
 
 
 def _probe_vendor_paths() -> None:
@@ -296,7 +300,7 @@ class _ShareH3Server(_BatchedProtocol):  # type: ignore[misc,valid-type]
             except Exception as exc:
                 self._fail_upload(stream_id, req, exc)
                 return
-        elif len(req.body) + len(event.data) <= _META_BODY_LIMIT:
+        elif sum(len(r.body) for r in self._requests.values()) + len(event.data) <= _META_BODY_LIMIT:
             req.body += event.data
         else:
             self._close_request(stream_id)
@@ -421,17 +425,45 @@ class _ShareH3Server(_BatchedProtocol):  # type: ignore[misc,valid-type]
             LOG.debug("could not keep the HTTP/3 request: %s", exc)
 
 
+class _NoRoom(Exception):
+    pass
+
+
 class _BatchedServer(QuicServer):  # type: ignore[misc,valid-type]
-    """aioquic's server, reading all the datagrams that are waiting in one go."""
+    """aioquic's server, reading all the datagrams that are waiting in one go, and with an end to the
+    connections it takes."""
+
+    def __init__(self, *, create_protocol, **kwargs) -> None:
+        self._sender = "?"
+
+        def create(*args, **kw):
+            self._check_room()
+            return create_protocol(*args, **kw)
+
+        super().__init__(create_protocol=create, **kwargs)
+
+    def _check_room(self) -> None:
+        """Before a new connection: _NoRoom if its sender, or everybody, has enough of them."""
+        open_now = set(self._protocols.values())
+        mine = sum(p._peer_addr() == self._sender for p in open_now)
+        if mine >= QUIC_MAX_PER_PEER or len(open_now) >= QUIC_MAX_CONNECTIONS:
+            raise _NoRoom(f"{mine} open from it, {len(open_now)} in all")
 
     def connection_made(self, transport) -> None:
         super().connection_made(transport)
         _big_buffers(transport)
 
     def datagram_received(self, data, addr) -> None:
-        super().datagram_received(data, addr)
+        self._take(data, addr)
         for more, src in _more_datagrams(self._transport):
-            super().datagram_received(more, src)
+            self._take(more, src)
+
+    def _take(self, data, addr) -> None:
+        self._sender = str(addr[0])
+        try:
+            super().datagram_received(data, addr)
+        except _NoRoom as exc:
+            LOG.debug("Refused a QUIC connection from %s: %s", addr[0], exc)
 
 
 class ShareQuicServer:
