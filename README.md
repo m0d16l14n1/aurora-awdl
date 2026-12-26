@@ -111,21 +111,26 @@ in TCP and UDP 8770 and UDP 5353 on `awdl0`; the doctor has the commands for ufw
 
 ## CLI Usage
 
+`on`, `off`, `discover` and `send` go through the service: they need no root and work next to the
+window. With several devices nearby and no `--to`, `send` asks which one. It ends with 0 once the
+files have arrived, 1 if they did not, and Ctrl-C takes the request back.
+
 ```bash
 # Find out why it does not work
 aurora-awdl doctor
 
-# Inspect awdl0
+# Inspect awdl0 and the service
 aurora-awdl status
 
-# Receive incoming files into ~/Downloads/AWDL
-aurora-awdl receive --interface awdl0 --dir ~/Downloads/AWDL
+# Turn AWDL on or off, list the devices nearby, send
+aurora-awdl on
+aurora-awdl discover
+aurora-awdl send --to "Anna" photo.jpg notes.md some-folder
+aurora-awdl send --to "Anna" --text https://example.com
 
-# Discover nearby peers
-aurora-awdl discover --interface awdl0
-
-# Send files or folders (transport: auto, quic, or https)
-aurora-awdl send --interface awdl0 --transport auto photo.jpg notes.md
+# Without the service, as root (for tests; see --help for the options)
+sudo aurora-awdl receive --dir ~/Downloads/AWDL
+sudo aurora-awdl send --direct --transport auto photo.jpg notes.md
 
 # Handoff & BLE Continuity monitor
 aurora-awdl handoff scan --duration 15

@@ -8,6 +8,7 @@ import faulthandler
 import hashlib
 import http.client
 import logging
+import os
 from pathlib import Path
 import secrets
 import signal
@@ -30,6 +31,8 @@ from .awdl import (
     ensure_peer_neighbor,
     get_interface_info,
     mac_to_eui64_link_local,
+    no_service,
+    Problem,
     read_awdl_link_peers,
     read_awdl_service_peers,
     read_awdl_status,
@@ -42,6 +45,7 @@ from .mdns import DEFAULT_SHARE_FLAGS, SharePeer, LinkLocalMdns
 from .trust import own_sender_id
 
 LOG = logging.getLogger("aurora-awdl")
+SERVICE_FIND_SECONDS = 20.0  # a phone has to be woken over Bluetooth first
 
 
 class BackgroundOnce:
@@ -107,15 +111,46 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 1 if any(f.state == doctor.BAD for f in findings) else 0
 
 
+def _by_service(args: argparse.Namespace):
+    """The running service for this command, or None: do it ourselves, as root.
+
+    Options that only make sense without the service say so, and so does --direct."""
+    if args.direct or args.interface != "awdl0" or any(getattr(args, k) != v for k, v in args.direct_options.items()):
+        return None
+    try:
+        from .service_cli import Service
+    except (ImportError, ValueError):  # no PyGObject
+        return None
+    svc = Service.running()
+    if svc is None and os.geteuid() != 0:
+        raise Problem(no_service(args.interface))
+    return svc
+
+
+def cmd_switch(args: argparse.Namespace) -> int:
+    from .service_cli import Service, switch
+    svc = Service.running()
+    if svc is None:
+        raise Problem(no_service(args.interface))
+    print(switch(svc, args.command == "on"))
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     info = get_interface_info(args.interface)
     if not info:
-        print(f"{args.interface}: not found")
+        print(f"{args.interface}: not found. {no_service(args.interface)}")
         return 1
     print(f"interface: {info.name} (ifindex={info.ifindex})")
     print(f"state:     {'up' if info.is_up else 'down'}")
     print(f"mac:       {info.mac}")
     print(f"ipv6:      {info.ipv6_link_local}")
+    try:
+        from .service_cli import Service, summary
+        svc = Service.running()
+        print("service:   " + (summary(svc.call("GetState")) if svc else "not running"))
+    except (ImportError, ValueError):  # no PyGObject
+        pass
     drv_status = read_awdl_status()
     if drv_status:
         print("driver:")
@@ -330,6 +365,10 @@ def _merge_discovered_peers(ifname: str, mdns_peers: list[SharePeer]) -> list[Sh
 
 
 def cmd_discover(args: argparse.Namespace) -> int:
+    svc = _by_service(args)
+    if svc is not None:
+        from .service_cli import discover
+        return discover(svc, args.timeout)
     info = ensure_interface_up(args.interface)
     if not info:
         LOG.error("AWDL interface %s is not available", args.interface)
@@ -439,6 +478,17 @@ def _discover_matches(reply: dict, want: str, answered: list) -> bool:
 
 def cmd_send(args: argparse.Namespace) -> int:
     paths = [Path(p) for p in args.files]
+    if (args.text is None) == (not paths):
+        raise Problem("Give files or folders to send, or --text")
+    svc = _by_service(args)
+    if svc is not None:
+        from .service_cli import send
+        text = sys.stdin.read() if args.text == "-" else args.text
+        return send(svc, paths, text, args.to or "", SERVICE_FIND_SECONDS if args.timeout is None else args.timeout)
+    if args.text is not None:
+        raise Problem("--text needs the service (aurora-awdld)")
+    args.timeout = 8.0 if args.timeout is None else args.timeout
+    args.to_model = args.to_model or args.to
     for p in paths:
         if not p.exists():
             LOG.error("File not found: %s", p)
@@ -890,6 +940,18 @@ def cmd_display(args: argparse.Namespace) -> int:
     return 2
 
 
+def _without_service(parser: argparse.ArgumentParser):
+    """The group for options that a command only has when it does not go through the service."""
+    group = parser.add_argument_group("without the service (as root; any of these means --direct)")
+    parser.add_argument("--direct", action="store_true",
+                        help="Do not go through the service, but use the interface from here (as root)")
+    return group
+
+
+def _defaults(group) -> dict:
+    return {a.dest: a.default for a in group._group_actions}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aurora-awdl",
@@ -899,6 +961,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    sub.add_parser("on", help="Turn AWDL on")
+    sub.add_parser("off", help="Turn AWDL off")
     sub.add_parser("status", help="Show AWDL interface status")
     sub.add_parser("doctor", help="Find out why AWDL does not work, and what to do about it")
 
@@ -939,33 +1003,41 @@ def build_parser() -> argparse.ArgumentParser:
                         help='Host name label for the SRV target, AAAA and AWDL arpa TLV (default: the computer '
                              'name; "random": a new UUID for this run)')
 
-    p_disc = sub.add_parser("discover", help="Wake and discover nearby AWDL peers")
-    p_disc.add_argument("-t", "--timeout", type=float, default=6.0, help="Discovery timeout in seconds")
-    p_disc.add_argument("--hci", type=int, default=0, help="Bluetooth adapter index for BLE wake")
-    p_disc.add_argument("--no-ble", action="store_true", help="Do not transmit BLE proximity wake")
-    p_disc.add_argument("--contacts", action="append", default=[], help="Contact email/phone to hash into BLE wake")
+    p_disc = sub.add_parser("discover", help="List the devices nearby")
+    p_disc.add_argument("-t", "--timeout", type=float, default=6.0, help="How long to look, in seconds (default: 6)")
+    alone = _without_service(p_disc)
+    alone.add_argument("--hci", type=int, default=0, help="Bluetooth adapter index for BLE wake")
+    alone.add_argument("--no-ble", action="store_true", help="Do not transmit BLE proximity wake")
+    alone.add_argument("--contacts", action="append", default=[], help="Contact email/phone to hash into BLE wake")
 
-    p_send = sub.add_parser("send", help="Send files or directories to a nearby AWDL peer")
-    p_send.add_argument("files", nargs="+", help="Files or directories to send")
-    p_send.add_argument("--peer-id", default=None, help="Target peer mDNS instance ID")
-    p_send.add_argument("--peer-ip", default=None, help="Direct target IPv6 address (skip mDNS)")
-    p_send.add_argument("--peer-port", type=int, default=8770, help="Target HTTPS port with --peer-ip")
-    p_send.add_argument("--name", default=None, help="Sender computer name")
-    p_send.add_argument("--model", default="MacBookAir", help="Sender model name (default: MacBookAir)")
-    p_send.add_argument("--host-label", default=None,
+    p_disc.set_defaults(direct_options=_defaults(alone))
+
+    p_send = sub.add_parser("send", help="Send files, folders or a text to a device nearby")
+    p_send.add_argument("files", nargs="*", help="Files or folders to send")
+    p_send.add_argument("--to", default=None, metavar="NAME", help="The device: its name, or a part of it")
+    p_send.add_argument("--text", default=None, help='Send this text or link instead of files ("-": from standard input)')
+    p_send.add_argument("-t", "--timeout", type=float, default=None,
+                        help="How long to look for the device, in seconds (default: 20; without the service 8)")
+    alone = _without_service(p_send)
+    alone.add_argument("--peer-id", default=None, help="Target peer mDNS instance ID")
+    alone.add_argument("--peer-ip", default=None, help="Direct target IPv6 address (skip mDNS)")
+    alone.add_argument("--peer-port", type=int, default=8770, help="Target HTTPS port with --peer-ip")
+    alone.add_argument("--name", default=None, help="Sender computer name")
+    alone.add_argument("--model", default="MacBookAir", help="Sender model name (default: MacBookAir)")
+    alone.add_argument("--host-label", default=None,
                         help='Host name label for the AWDL arpa TLV (default: the computer name; "random": a new UUID)')
-    p_send.add_argument("-t", "--timeout", type=float, default=8.0, help="Discovery timeout in seconds")
-    p_send.add_argument("--hci", type=int, default=0, help="Bluetooth adapter index for BLE wake")
-    p_send.add_argument("--no-ble", action="store_true", help="Do not transmit BLE proximity wake")
-    p_send.add_argument("--contacts", action="append", default=[], help="Contact email/phone to hash into BLE wake")
-    p_send.add_argument("--to-model", default=None,
+    alone.add_argument("--hci", type=int, default=0, help="Bluetooth adapter index for BLE wake")
+    alone.add_argument("--no-ble", action="store_true", help="Do not transmit BLE proximity wake")
+    alone.add_argument("--contacts", action="append", default=[], help="Contact email/phone to hash into BLE wake")
+    alone.add_argument("--to-model", default=None,
                         help="Send to the first peer whose /Discover model or computer name contains this "
                              "(an iPhone sends no model: give a part of its name)")
-    p_send.add_argument("--transport", choices=("tcp", "quic", "auto"), default="auto",
+    alone.add_argument("--transport", choices=("tcp", "quic", "auto"), default="auto",
                         help="Transfer transport: HTTPS, or HTTP/3 where that does not connect (auto, default), "
                              "HTTPS only (tcp), or HTTP/3 only (quic)")
-    p_send.add_argument("--upload-format", choices=("gzip", "framed"), default="framed",
+    alone.add_argument("--upload-format", choices=("gzip", "framed"), default="framed",
                         help="Upload body: the iPhone's DVZip frames (default, chunked) or one gzip CPIO stream")
+    p_send.set_defaults(direct_options=_defaults(alone))
 
     p_ap = sub.add_parser("airplay", help="AirPlay discovery, casting, and peer-to-peer receiver")
     ap_sub = p_ap.add_subparsers(dest="airplay_cmd", required=True)
@@ -1045,12 +1117,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         format="%(asctime)s.%(msecs)03d %(levelname)s: %(message)s",
         datefmt="%H:%M:%S",
     )
-    run = {"status": cmd_status, "doctor": cmd_doctor, "receive": cmd_receive, "discover": cmd_discover,
+    run = {"on": cmd_switch, "off": cmd_switch, "status": cmd_status, "doctor": cmd_doctor, "receive": cmd_receive, "discover": cmd_discover,
            "send": cmd_send, "airplay": cmd_airplay, "handoff": cmd_handoff, "clipboard": cmd_clipboard, "display": cmd_display}[args.command]
     try:
         return run(args)
     except KeyboardInterrupt:
         return 130
+    except Problem as exc:
+        print(f"aurora-awdl: {exc}", file=sys.stderr)
+        return 1
     except (OSError, RuntimeError, ValueError, http.client.HTTPException) as exc:
         # The other device said no, or went away: that is no crash. -v shows where it happened.
         LOG.error("%s", exc, exc_info=args.verbose)

@@ -281,6 +281,10 @@ def get_interface_info(ifname: str = "awdl0") -> Optional[InterfaceInfo]:
     )
 
 
+class Problem(Exception):
+    """Something the user has to know: its text is the whole message."""
+
+
 def why_no_interface(ifname: str = "awdl0", root: Path = Path("/")) -> tuple[str, str]:
     """Why there is no AWDL interface, and what to do about it."""
     driver = root / "sys/module/apple_centauri"

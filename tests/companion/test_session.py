@@ -86,9 +86,9 @@ class FakePeer(threading.Thread):
         tlv3 = crypto.tlv8_decode(crypto.opack_decode(body3)[0]["_pd"])
         self.m3_inner = crypto.tlv8_decode(
             crypto.chacha20poly1305_decrypt(key, protocol.nonce(b"PV-Msg03"), tlv3[0x05]))
+        self.authenticated = True                       # before the test can go on
         conn.sendall(protocol.frame(protocol.FRAME_PV, crypto.opack_encode(
             {"_pd": crypto.tlv8_encode([(0x06, b"\x04")])})))
-        self.authenticated = True
         # From here on everything is sealed; a "wrong key" peer proves the desync path.
         self.channel = protocol.ContentChannel(
             b"\x00" * 32 if self.wrong_key else shared, client_role=False)
