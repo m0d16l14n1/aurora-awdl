@@ -133,8 +133,9 @@ sudo aurora-awdl receive --dir ~/Downloads/AWDL
 sudo aurora-awdl send --direct --transport auto photo.jpg notes.md
 
 # Handoff & BLE Continuity monitor
-aurora-awdl handoff scan --duration 15
+aurora-awdl handoff scan --timeout 15
 aurora-awdl handoff push-url https://example.com
+aurora-awdl handoff daemon   # text and links between two Linux computers with the same passphrase
 
 # Shared clipboard (the AWDL app does the same while it runs)
 aurora-awdl clipboard pair
@@ -143,12 +144,12 @@ aurora-awdl clipboard run
 
 # Wireless Second Display (creates a KDE Plasma 6 virtual monitor)
 aurora-awdl display discover
-aurora-awdl display serve --extend --width 1920 --height 1200 --fps 30
+aurora-awdl display serve --width 1920 --height 1200 --fps 30
 
 # AirPlay (AWDL + LAN)
 aurora-awdl airplay discover --timeout 8
 aurora-awdl airplay info <host-or-ip>
-aurora-awdl airplay send <host-or-ip> /path/to/video.mp4
+aurora-awdl airplay send --target <name-or-ip> /path/to/video.mp4
 aurora-awdl airplay receive --name "Aurora Linux"
 ```
 

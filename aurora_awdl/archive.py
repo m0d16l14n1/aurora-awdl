@@ -17,6 +17,7 @@ from __future__ import annotations
 import errno
 import gzip
 import io
+import logging
 import os
 import re
 import stat
@@ -24,7 +25,9 @@ import threading
 import time
 import zlib
 from pathlib import Path, PurePosixPath
-from typing import Callable, Iterable, Iterator, Optional, Sequence
+from typing import Callable, Iterable, Iterator, Optional, Sequence, Union
+
+LOG = logging.getLogger(__name__)
 
 _EXTRACT_LOCK = threading.Lock()
 
@@ -329,7 +332,7 @@ def _sanitize_archive_path(raw_name: str) -> Optional[PurePosixPath]:
         return None
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
-    if not cleaned or cleaned.startswith("/") or "\\" in cleaned:
+    if not cleaned or cleaned.startswith("/"):
         raise ValueError(f"unsafe archive path: {raw_name!r}")
     parts = [p for p in PurePosixPath(cleaned).parts if p not in ("", ".")]
     if not parts or any(p == ".." for p in parts):
@@ -610,6 +613,8 @@ class StreamingArchiveExtractor:
         self._top_dir_remap: dict[str, Path] = {}
         self._made_files: list[Path] = []
         self._made_dirs: list[Path] = []
+        self._dir_times: dict[Path, int] = {}
+        self._links = 0
 
         # Outer HTTP Content-Encoding decompressor (if header specifies gzip/deflate).
         self._outer_dec = None
@@ -634,6 +639,7 @@ class StreamingArchiveExtractor:
         self._cpio_state = "magic"  # magic | hdr | name | pad_name | data | pad_data | done
         self._cpio_magic = b""
         self._cpio_mode = 0
+        self._cpio_mtime = 0
         self._cpio_namesize = 0
         self._cpio_filesize = 0
         self._cpio_pad_name = 0
@@ -805,11 +811,7 @@ class StreamingArchiveExtractor:
                     self.extracted_bytes += take
                 if self._cpio_data_rem == 0:
                     if self._cur_fh is not None:
-                        self._cur_fh.close()
-                        self._cur_fh = None
-                        if self._cur_target is not None:
-                            self.extracted.append(self._cur_target)
-                            self._cur_target = None
+                        self._end_file()
                     self._cpio_state = "pad_data" if self._cpio_pad_data else "magic"
                 continue
 
@@ -858,12 +860,14 @@ class StreamingArchiveExtractor:
                 self._cpio_buf.clear()
                 if self._cpio_magic == CPIO_ODC_MAGIC:
                     self._cpio_mode = int(hdr[18:24].decode("ascii"), 8)
+                    self._cpio_mtime = int(hdr[48:59].decode("ascii"), 8)
                     self._cpio_namesize = int(hdr[59:65].decode("ascii"), 8)
                     self._cpio_filesize = int(hdr[65:76].decode("ascii"), 8)
                     self._cpio_pad_name = 0
                     self._cpio_pad_data = 0
                 else:
                     self._cpio_mode = int(hdr[14:22].decode("ascii"), 16)
+                    self._cpio_mtime = int(hdr[46:54].decode("ascii"), 16)
                     self._cpio_filesize = int(hdr[54:62].decode("ascii"), 16)
                     self._cpio_namesize = int(hdr[94:102].decode("ascii"), 16)
                     self._cpio_pad_name = (4 - (CPIO_NEWC_HEADER_LEN + self._cpio_namesize) % 4) % 4
@@ -914,11 +918,17 @@ class StreamingArchiveExtractor:
         rel = PurePosixPath(*(_fit_name(part) for part in rel.parts))
 
         mode = self._cpio_mode
-        if stat.S_ISLNK(mode) or stat.S_ISFIFO(mode) or stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
+        if stat.S_ISLNK(mode):
+            # Could point anywhere here, and we send none either; the rest of the folder is fine
+            self._links += 1
+            return
+        if stat.S_ISFIFO(mode) or stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
             raise ValueError(f"special file type rejected: {name_raw!r}")
 
         if stat.S_ISDIR(mode):
-            self._make_dirs(self._place(rel))
+            folder = self._place(rel)
+            self._make_dirs(folder)
+            self._dir_times[folder] = self._cpio_mtime
         elif stat.S_ISREG(mode) or mode == 0:
             self._check_space(self._cpio_filesize)
             with _EXTRACT_LOCK:
@@ -965,14 +975,29 @@ class StreamingArchiveExtractor:
             raise OSError(errno.ENOSPC, f"not enough disk space: the file needs {size / 1e6:.0f} MB, "
                           f"{max(0, free - reserve) / 1e6:.0f} MB can be used")
 
+    def _end_file(self) -> None:
+        """The current file is complete: it gets the date it had on the other device."""
+        self._cur_fh.flush()
+        self._set_time(self._cur_fh.fileno(), self._cpio_mtime)
+        self._cur_fh.close()
+        self._cur_fh = None
+        self.extracted.append(self._cur_target)
+        self._cur_target = None
+
+    @staticmethod
+    def _set_time(what: Union[int, Path], mtime: int) -> None:
+        if not 0 < mtime <= time.time() + 86400:  # none, or a clock that is wrong
+            return
+        try:
+            os.utime(what, (mtime, mtime))
+        except OSError as exc:
+            LOG.debug("date of %s not set: %s", what, exc)
+
     def _begin_entry_data(self) -> None:
         self._cpio_data_rem = self._cpio_filesize
         if not self._cur_skip and self._cur_target is not None:
             if self._cpio_data_rem == 0:
-                self._cur_fh.close()
-                self._cur_fh = None
-                self.extracted.append(self._cur_target)
-                self._cur_target = None
+                self._end_file()
                 self._cpio_state = "pad_data" if self._cpio_pad_data else "magic"
                 return
         if self._cpio_data_rem > 0:
@@ -1007,6 +1032,10 @@ class StreamingArchiveExtractor:
                 self._flush_dv_zlib()
         if not self.complete:
             raise ValueError("unexpected EOF in CPIO archive (missing TRAILER!!!)")
+        for folder, mtime in self._dir_times.items():  # now that nothing more is put into them
+            self._set_time(folder, mtime)
+        if self._links:
+            LOG.warning("%d symbolic links in what came were left out", self._links)
         return list(self.extracted)
 
     def abort(self) -> None:
