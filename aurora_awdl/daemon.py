@@ -572,7 +572,7 @@ class Service:
     # ----------------------------------------------------------- persistence
 
     def _load_state(self) -> dict:
-        """What the switches were left at: AWDL on, discoverable, and whose Downloads get files."""
+        """What the switches were left at: AWDL on, who may send, and whose Downloads get files."""
         try:
             saved = json.loads((self.state_dir / "state.json").read_text())
             return saved if isinstance(saved, dict) else {}
@@ -586,8 +586,7 @@ class Service:
             tmp = self.state_dir / "state.json.tmp"
             tmp.write_text(json.dumps({
                 "enabled": bool(want_on),
-                "discoverable": bool(st["discoverable"]),
-                "receive_mode": st.get("receive_mode", "everyone" if st["discoverable"] else "off"),
+                "receive_mode": st["lasting_mode"],  # not "everyone" because of a time limit
                 "owner": self.deliver.owner_uid,
                 "name": self._custom_name,
             }))

@@ -451,13 +451,51 @@ class EngineTests(unittest.TestCase):
         self.on()
 
     def test_error_after_it_was_on(self):
-        self.e.discoverable = True
+        self.e.set_receive_mode("everyone")
         with mock.patch.object(self.e, "_open_window_locked", side_effect=RuntimeError("the window")):
             self.e.set_enabled(True)
             wait_for(lambda: self.e.status == "error", "the error")
         self.assertFalse(self.e.enabled)
         self.assertIn("down", self.calls)
         self.on()
+
+    def test_everyone_for_ten_minutes(self):
+        now = 1000.0
+        with mock.patch.object(engine_mod, "_boottime", lambda: now):
+            with self.assertRaises(RuntimeError):  # nothing to begin while AWDL is off
+                self.e.set_receive_mode("everyone", 600)
+            self.on()
+
+            def limited(before):
+                self.e.set_receive_mode(before)
+                self.e.set_receive_mode("everyone", 600)
+                st = self.e.state()
+                self.assertEqual((st["receive_mode"], st["remaining"]), ("everyone", 600))
+                self.assertAlmostEqual(st["until"], time.time() + 600, delta=5)
+                return st["lasting_mode"]
+            for before, after in (("off", "off"), ("contacts", "contacts"), ("everyone", "contacts")):
+                self.assertEqual(limited(before), after)
+                now += 599
+                self.e._tick()
+                self.assertEqual(self.e.state()["receive_mode"], "everyone")
+                self.events.clear()
+                now += 1
+                self.e._tick()
+                st = self.e.state()
+                self.assertEqual((st["receive_mode"], st["receiving"], st["until"]), (after, after != "off", 0))
+                self.assertEqual([v["receive_mode"] for k, v in self.events if k == "state"], [after])
+                t, out = self.ask()  # a stranger, once the time is up
+                t.join(3)
+                self.assertEqual(out, [False])
+            # changing one's mind, and turning AWDL off and on, both end the time limit
+            limited("contacts")
+            self.e.set_receive_mode("everyone")
+            self.assertEqual(self.e.state()["until"], 0)
+            limited("contacts")
+            self.e.set_enabled(False)
+            self.assertEqual(self.e.state()["receive_mode"], "contacts")
+            self.on()
+            self.assertEqual((self.e.state()["receive_mode"], self.e.state()["until"]), ("contacts", 0))
 
     def ask(self, sender="Phone", remote="fe80::1", gone=lambda: False, sid="", files=("a",), items=()):
         offer = SimpleNamespace(sender_name=sender, sender_model="iPhone", sender_id=sid,
@@ -646,6 +684,13 @@ class TrayTests(unittest.TestCase):
             self.transfers = [{"direction": "in", "done": n}]
             self.tray.rebuild()
         self.assertEqual(self.sent, [])
+
+    def test_a_time_limit(self):
+        self.state = {"enabled": True, "receive_mode": "everyone", "lasting_mode": "contacts",
+                      "until": int(time.mktime((2026, 1, 2, 14, 32, 0, 0, 0, -1)))}
+        self.tray.rebuild()
+        self.assertEqual(self.tray._status()[3], "On · Everyone until 14:32, then Known Devices Only")
+        self.assertEqual([it.label for it in self.tray.items if it.check], ["AWDL", "Receiving: Everyone for 10 Minutes"])
 
     def test_a_late_click_hits_nothing_else(self):
         same = {"sender": "Phone", "files": [{"name": "a.jpg"}]}

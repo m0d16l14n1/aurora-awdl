@@ -5,7 +5,7 @@ It does what the `receive`, `discover` and `send` commands do, but long-running 
 calls instead of flags, so a front-end can:
 
 - turn AWDL on and off (the AWDL interface goes up and down with it);
-- open a receiving window ("Everyone for 10 minutes") that closes by itself;
+- take files from known devices or from everyone, also for a time only ("Everyone for 10 Minutes");
 - hold an incoming request until someone accepts or declines it (or it times out);
 - browse for nearby devices, with the names and models their /Discover replies give;
 - send files to one of them, with progress, and cancel a send.
@@ -75,8 +75,6 @@ KEEP_FINISHED = 50
 MAX_WEBLOC = 64 * 1024
 # How long stopping waits for received files that are being moved to Downloads
 SAVE_ON_EXIT = 10.0
-# The receiving window the front-ends offer ("Everyone for 10 minutes", as on an iPhone).
-DEFAULT_WINDOW = 600
 # seconds; a device that has something to paste says so for two minutes
 COPY_REPEATS = 150.0
 
@@ -303,10 +301,11 @@ class Engine:
         self.starting = False
         self.status = "off"  # off, starting, on, unavailable, error
         self.status_detail = ""
-        self.receive_until: Optional[float] = None  # monotonic; None: not receiving; 0: no end
+        self.receive_until: Optional[float] = None  # _boottime(); None: not receiving; 0: no end
         self.receive_mode = "off"  # off | contacts | everyone
-        # Discoverable until turned off: kept while AWDL is off, applied whenever it comes on
-        self.discoverable = False
+        # What holds without a time limit: kept while AWDL is off, applied whenever it comes on
+        self.lasting_mode = "off"
+        self.until = 0  # when a time limit ends, as a time of day (time.time()); 0: there is none
         self._info = None
         self._server: Optional[ShareServer] = None
         self._quic_server: Optional[ShareQuicServer] = None
@@ -345,7 +344,7 @@ class Engine:
             elif until == 0:
                 receiving, remaining = True, -1
             else:
-                receiving, remaining = True, max(0, int(until - time.monotonic()))
+                receiving, remaining = True, max(0, int(until - _boottime()))
             return {
                 "available": self.available(),
                 "enabled": self.enabled,
@@ -353,8 +352,10 @@ class Engine:
                 "detail": self.status_detail,
                 "receiving": receiving,
                 "remaining": remaining,
-                "discoverable": self.discoverable or receiving,
-                "receive_mode": self.receive_mode if (self.discoverable or receiving) else "off",
+                "discoverable": self.lasting_mode != "off" or receiving,
+                "receive_mode": self.receive_mode if receiving else self.lasting_mode,
+                "lasting_mode": self.lasting_mode,
+                "until": self.until if receiving else 0,
                 "trusted_count": len(self.trust.devices()),
                 "name": self.computer_name,
                 "interface": self.ifname,
@@ -543,10 +544,9 @@ class Engine:
             self._neigh_learner = learner
             self.enabled, self.starting = True, False
             self.status, self.status_detail = "on", ""
-            if self.discoverable and self.receive_until is None:
+            self.receive_mode, self.until = self.lasting_mode, 0  # a time limit ended with the last run
+            if self.lasting_mode != "off":
                 self.receive_until = 0
-                if self.receive_mode == "off":
-                    self.receive_mode = "everyone"
                 self._open_window_locked()
             self._stop = threading.Event()  # a new one: the old loop must not go on with ours
             self._loop_thread = threading.Thread(target=self._loop, args=(self._stop,),
@@ -637,43 +637,55 @@ class Engine:
     # ------------------------------------------------------ receiving window
 
     def set_receive_mode(self, mode: str, seconds: int = 0) -> None:
-        """Set receiving mode: 'off', 'contacts' (Known Devices Only), or 'everyone'."""
+        """Who may send to us: 'off', 'contacts' (Known Devices Only) or 'everyone'.
+
+        With `seconds` only for that long, as "Everyone for 10 Minutes" on an iPhone; then what was
+        set before holds again. Where that was everyone too it is known devices, or the time would
+        end in nothing. Without, it is a setting that stays, also while AWDL is off.
+        """
         mode = mode.strip().lower()
         if mode not in RECEIVE_MODES:
             raise ValueError(f"unsupported receive mode: {mode!r} (expected one of {RECEIVE_MODES})")
         with self._lock:
-            if mode == "off":
-                self.receive_mode = "off"
-                self.discoverable = False
-                self._close_window_locked(announce=True)
-                self._send_state()
-                return
-            self.receive_mode = mode
-            if not self.enabled:
-                if seconds != 0:
+            limited = seconds > 0 and mode != "off"
+            if limited:
+                if not self.enabled:
                     raise RuntimeError("AWDL is off")
-                self.discoverable = True
-                self._send_state()
-                return
-            self.discoverable = seconds == 0
-            already = self.receive_until is not None
-            self.receive_until = 0 if seconds == 0 else time.monotonic() + seconds
-            if not already:
-                self._open_window_locked()
-        if already:
+                if self.lasting_mode == mode == "everyone":
+                    self.lasting_mode = "contacts"
+            else:
+                self.lasting_mode = mode
+            self.receive_mode = mode
+            self.until = int(time.time()) + seconds if limited else 0
+            was_open = self.receive_until is not None
+            if mode == "off":
+                self._close_window_locked(announce=True)
+            elif self.enabled:
+                self.receive_until = _boottime() + seconds if limited else 0
+                if not was_open:
+                    self._open_window_locked()
+        if was_open and mode != "off":
             self._trigger_wake_announce()
         self._send_state()
 
     def set_receiving(self, seconds: int) -> None:
-        """Be visible to everyone nearby for `seconds` (0: until turned off; negative: off now).
-
-        0 is a setting that stays: while AWDL is off it is remembered and applied when it comes on.
-        """
+        """Take files for `seconds` (0: until turned off; negative: off now)."""
         if seconds < 0:
             self.set_receive_mode("off")
         else:
-            mode = self.receive_mode if self.receive_mode in ("contacts", "everyone") else "everyone"
-            self.set_receive_mode(mode, seconds=seconds)
+            self.set_receive_mode(self.receive_mode if self.receive_mode != "off" else "everyone", seconds)
+
+    def _time_is_up_locked(self) -> bool:
+        """After the time limit: back to what holds without one. True if anything changed."""
+        if not self.receive_until or _boottime() < self.receive_until:
+            return False
+        self.receive_mode, self.until = self.lasting_mode, 0
+        if self.lasting_mode == "off":
+            self._close_window_locked(announce=True)
+        else:
+            self.receive_until = 0
+        LOG.info("Receiving: the time is up, now %s", self.receive_mode)
+        return True
 
     def _open_window_locked(self) -> None:
         # Keep AWDL beacon service TLVs compact (_airdrop._tcp only) for maximum iPadOS/iOS
@@ -1317,9 +1329,7 @@ class Engine:
         with self._lock:
             if not self.enabled:
                 return
-            window_closed = bool(self.receive_until and now >= self.receive_until)
-            if window_closed:
-                self._close_window_locked(announce=True)
+            time_is_up = self._time_is_up_locked()
             watch = self._session_watch
             browsing = self._browsers > 0
             busy = any(t.state in ("sending", "receiving") and not t.awaiting_since
@@ -1338,7 +1348,7 @@ class Engine:
                     lost.append(t)
         for t in lost:
             self._send_transfer(t)
-        if window_closed:
+        if time_is_up:
             self._send_state()
         if gone:
             self._send_peers()
@@ -1398,6 +1408,11 @@ def _links_in(paths: Sequence[Path]) -> list[tuple[str, str]]:
             if url:
                 out.append(("url", url))
     return out
+
+
+def _boottime() -> float:
+    """Seconds that go on while the computer sleeps: ten minutes must be over the next morning."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
 
 
 def _boot_id() -> str:

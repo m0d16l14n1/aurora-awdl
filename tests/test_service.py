@@ -283,6 +283,19 @@ class ServiceTests(unittest.TestCase):
         self.wait(lambda: not looking(), "the search to end", timeout=8)
         self.call("Browse", "(b)", True)
 
+    def test_6_a_time_limit_is_not_kept(self):
+        """A restart in the ten minutes must not make everyone permanent."""
+        def saved():
+            return json.loads((self.state / "state.json").read_text())["receive_mode"]
+        self.call("SetReceiveMode", "(si)", "contacts", 0)
+        out = subprocess.run([sys.executable, "-m", "aurora_awdl.applet_ctl", "set-mode", "everyone", "600"],
+                             capture_output=True, text=True, cwd=ROOT, timeout=10).stdout
+        st = json.loads(out)
+        self.assertEqual((st["receive_mode"], st["lasting_mode"], saved()), ("everyone", "contacts", "contacts"))
+        self.assertGreater(st["until"], time.time() + 500)
+        self.call("SetReceiveMode", "(si)", "everyone", 0)
+        self.assertEqual(saved(), "everyone")
+
     def test_7_off_and_on(self):
         self.call("SetEnabled", "(b)", False)
         self.assertFalse(self.call("GetState")["enabled"])

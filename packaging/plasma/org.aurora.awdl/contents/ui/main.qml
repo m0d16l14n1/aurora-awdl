@@ -33,6 +33,10 @@ PlasmoidItem {
 
     readonly property bool isOn: Boolean(st.enabled)
     readonly property string receiveMode: String(st.receive_mode || "off")
+    // "until 14:32, then Known Devices Only", or "" where receiving has no time limit
+    readonly property string timeLimit: !st.until ? "" : "until "
+        + new Date(st.until * 1000).toLocaleTimeString(Qt.locale(), Locale.ShortFormat) + ", then "
+        + ({ contacts: "Known Devices Only", everyone: "Everyone" }[st.lasting_mode] || "Off")
     readonly property bool hasOffers: (st.offers && st.offers.length > 0)
     readonly property var active: (st.transfers || []).filter(t => ["waiting", "sending", "receiving"].includes(t.state))
     readonly property bool hasActiveSend: active.some(t => t.direction === "out")
@@ -58,7 +62,7 @@ PlasmoidItem {
         if (hasActiveSend) return "Sending…";
         if (hasActiveRecv) return "Receiving…";
         if (receiveMode === "contacts") return "On · Known Devices Only (" + (st.trusted_count || 0) + ")";
-        if (receiveMode === "everyone") return "On · Everyone";
+        if (receiveMode === "everyone") return ("On · Everyone " + timeLimit).trim();
         return "On · Receiving Off";
     }
 
@@ -311,10 +315,19 @@ PlasmoidItem {
                             Layout.fillWidth: true
                             text: modelData.label
                             checkable: true
+                            autoExclusive: true  // a click on the chosen one leaves it chosen
                             checked: root.receiveMode === modelData.id
                             onClicked: root.runCtl("set-mode", modelData.id)
                         }
                     }
+                }
+
+                PlasmaComponents3.CheckBox {
+                    Layout.fillWidth: true
+                    visible: root.isOn && root.receiveMode === "everyone"
+                    checked: root.timeLimit !== ""
+                    text: root.timeLimit !== "" ? "Only " + root.timeLimit : "Only for 10 minutes"
+                    onToggled: root.runCtl("set-mode", "everyone", checked ? 600 : 0)
                 }
 
                 // Incoming offers

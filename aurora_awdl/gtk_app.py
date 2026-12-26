@@ -4,8 +4,8 @@
 One window for Plasma, GNOME and Hyprland alike:
 
 - a switch that turns AWDL (the awdl0 interface) on and off;
-- "Discoverable": one switch; on, everyone nearby can send to this computer until it is turned
-  off again (the service remembers it across restarts and AWDL off/on);
+- who may send to this computer: nobody, known devices, or everyone, for ten minutes or until it
+  is changed (the service remembers it across restarts and AWDL off/on);
 - the devices nearby as tiles: click one to pick files, or drop files on it; each tile shows
   Waiting / Sending n % / Sent / Declined;
 - incoming requests as an Accept / Decline dialog with the sender's preview, and as a
@@ -44,6 +44,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Graphene, Gsk, Gtk, Pango  # noqa
 
 from . import outbox  # noqa: E402
 from .clipboard import ClipboardService, LockWatch  # noqa: E402
+from .names import RECEIVE_NAMES, time_limit  # noqa: E402
 
 APP_ID = "org.aurora.Awdl"
 BUS_NAME = "org.aurora.Awdl1"
@@ -450,10 +451,12 @@ class AwdlWindow(Adw.ApplicationWindow):
         self.name_row = Adw.EntryRow(title="Name", show_apply_button=True)
         self.name_row.connect("apply", self._on_name_apply)
         recv.add(self.name_row)
-        self._modes = ("off", "contacts", "everyone")
+        # The choices: a mode, and for how many seconds (0: until it is changed)
+        self._modes = (("off", 0), ("contacts", 0), ("everyone", 600), ("everyone", 0))
         self.mode_row = Adw.ComboRow(
             title="Receiving",
-            model=Gtk.StringList.new(["Off", "Known Devices Only", "Everyone"]),
+            model=Gtk.StringList.new([RECEIVE_NAMES[mode] + (" for 10 Minutes" if seconds else "")
+                                      for mode, seconds in self._modes]),
         )
         self.mode_handler = self.mode_row.connect("notify::selected", self._on_mode)
         recv.add(self.mode_row)
@@ -586,14 +589,16 @@ class AwdlWindow(Adw.ApplicationWindow):
         if st.get("name") and self.name_row.get_text() != st["name"] and not self._name_focused():
             self.name_row.set_text(st["name"])
         mode = str(st.get("receive_mode") or ("everyone" if st.get("discoverable", st.get("receiving")) else "off"))
-        idx = self._modes.index(mode) if mode in self._modes else 0
+        limit = time_limit(st)
+        idx = next((i for i, (m, seconds) in enumerate(self._modes) if m == mode and bool(seconds) == bool(limit)), 0)
         self.mode_row.handler_block(self.mode_handler)
         self.mode_row.set_selected(idx)
         self.mode_row.handler_unblock(self.mode_handler)
         name = st.get("name") or "this computer"
         trusted_n = int(st.get("trusted_count") or 0)
         if mode == "everyone":
-            self.mode_row.set_subtitle(esc(f"Everyone nearby can send to “{name}”"))
+            # Short with a limit: a long subtitle leaves no room for the choice itself
+            self.mode_row.set_subtitle(esc(limit[0].upper() + limit[1:] if limit else f"Everyone nearby can send to “{name}”"))
         elif mode == "contacts":
             self.mode_row.set_subtitle(esc(f"Only your {trusted_n} known device(s) can send to “{name}”"))
         else:
@@ -783,9 +788,7 @@ class AwdlWindow(Adw.ApplicationWindow):
 
     def _on_mode(self, row, _p) -> None:
         idx = row.get_selected()
-        mode = self._modes[idx] if 0 <= idx < len(self._modes) else "off"
-        self.app.backend.call("SetReceiveMode", GLib.Variant("(si)", (mode, 0)),
-                              done=self._toast_error)
+        self.app.set_receive_mode(*(self._modes[idx] if 0 <= idx < len(self._modes) else ("off", 0)))
 
     def _on_contacts_apply(self, row) -> None:
         parts = [c.strip() for c in row.get_text().split(",") if c.strip()]
@@ -1315,11 +1318,12 @@ class AwdlApp(Adw.Application):
         except OSError:
             return False
 
-    def set_discoverable(self, on: bool) -> None:
-        self.backend.call("SetReceiving", GLib.Variant("(i)", (0 if on else -1,)), done=self.win._toast_error)
-
-    def set_receive_mode(self, mode: str) -> None:
-        self.backend.call("SetReceiveMode", GLib.Variant("(si)", (mode, 0)), done=self.win._toast_error)
+    def set_receive_mode(self, mode: str, seconds: int = 0) -> None:
+        def done(out, err) -> None:
+            self.win._toast_error(out, err)
+            if err is not None:
+                self.win.apply_state(self.win.state)  # the row shows what was chosen, not what holds
+        self.backend.call("SetReceiveMode", GLib.Variant("(si)", (mode, seconds)), done=done)
 
     def quit_tray(self) -> None:
         if self.tray is not None:

@@ -159,7 +159,8 @@ def main(argv: list[str] | None = None) -> int:
             # polkit may ask for a password first: five seconds were not enough to type one
             _call(p, "SetEnabled", GLib.Variant("(b)", (args[1] in ("1", "true", "on"),)), PROMPT_MS)
         elif cmd == "set-mode" and len(args) >= 2:
-            _call(p, "SetReceiveMode", GLib.Variant("(si)", (args[1], 0)), PROMPT_MS)
+            seconds = int(args[2]) if len(args) >= 3 else 0
+            _call(p, "SetReceiveMode", GLib.Variant("(si)", (args[1], seconds)), PROMPT_MS)
         elif cmd == "answer" and len(args) >= 3:
             oid, act = args[1], args[2]
             if act == "trust":
