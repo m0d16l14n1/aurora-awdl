@@ -270,6 +270,19 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(now["receive_mode"], "contacts")
         self.call("SetReceiveMode", "(si)", "everyone", 0)
 
+    def test_6_open_popup_looks_for_devices(self):
+        """One short process after another: the search must last from each to the next, and end."""
+        def looking():
+            return self.call("GetState")["browsing"]
+        self.call("Browse", "(b)", False)
+        self.assertFalse(looking())
+        p = subprocess.Popen([sys.executable, "-m", "aurora_awdl.applet_ctl", "wait", "none", "open"],
+                             stdout=subprocess.PIPE, text=True, cwd=ROOT)
+        self.assertTrue(json.loads(p.communicate(timeout=10)[0])["browsing"])
+        self.assertTrue(looking())
+        self.wait(lambda: not looking(), "the search to end", timeout=8)
+        self.call("Browse", "(b)", True)
+
     def test_7_off_and_on(self):
         self.call("SetEnabled", "(b)", False)
         self.assertFalse(self.call("GetState")["enabled"])

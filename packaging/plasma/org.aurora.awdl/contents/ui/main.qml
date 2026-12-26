@@ -34,22 +34,9 @@ PlasmoidItem {
     readonly property bool isOn: Boolean(st.enabled)
     readonly property string receiveMode: String(st.receive_mode || "off")
     readonly property bool hasOffers: (st.offers && st.offers.length > 0)
-    readonly property bool hasActiveSend: {
-        if (!st.transfers) return false;
-        for (let i = 0; i < st.transfers.length; i++) {
-            const t = st.transfers[i];
-            if (t.direction === "out" && (t.state === "waiting" || t.state === "sending")) return true;
-        }
-        return false;
-    }
-    readonly property bool hasActiveRecv: {
-        if (!st.transfers) return false;
-        for (let i = 0; i < st.transfers.length; i++) {
-            const t = st.transfers[i];
-            if (t.direction === "in" && t.state === "receiving") return true;
-        }
-        return false;
-    }
+    readonly property var active: (st.transfers || []).filter(t => ["waiting", "sending", "receiving"].includes(t.state))
+    readonly property bool hasActiveSend: active.some(t => t.direction === "out")
+    readonly property bool hasActiveRecv: active.some(t => t.direction === "in")
 
     readonly property string visualState: {
         if (hasOffers) return "attention";
@@ -103,23 +90,29 @@ PlasmoidItem {
         execSource.connectSource(command(words));
     }
 
-    function peerTransfers(peerName) {
-        let outT = null, inT = null;
-        const list = st.transfers || [];
-        for (let i = 0; i < list.length; i++) {
-            const t = list[i];
-            if (t.peer !== peerName) continue;
-            if (t.direction === "out") {
-                if (!outT || t.state === "sending" || t.state === "waiting") outT = t;
-            } else {
-                if (!inT || t.state === "receiving") inT = t;
-            }
-        }
-        return { outT: outT, inT: inT };
+    function size(n) {
+        const units = ["B", "KB", "MB", "GB"];
+        let i = 0;
+        for (; n >= 1000 && i < 3; i++) n /= 1000;
+        return n.toFixed(i ? 1 : 0) + " " + units[i];
+    }
+
+    // "photo.jpg" or "3 items"; a request has {name: ...} for each file, a transfer only the names
+    function whatFiles(files) {
+        const names = (files || []).map(f => typeof f === "string" ? f : f.name || "");
+        return names.length === 1 && names[0] ? names[0] : names.length > 1 ? names.length + " items" : "Files";
+    }
+
+    function howFar(t) {
+        if (t.state === "waiting") return "Waiting for them to accept…";
+        const verb = t.direction === "in" ? "Receiving" : "Sending";
+        if (t.total) return verb + " · " + size(t.done || 0) + " of " + size(t.total);
+        return t.done ? verb + " · " + size(t.done) : verb + "…";
     }
 
     // One `aurora-awdl-applet-ctl wait` at a time: it ends when there is something new to show, so
-    // nothing runs while nothing happens. Progress in bytes only counts while the popup is open.
+    // nothing runs while nothing happens. While the popup is open it also looks for devices, and
+    // progress in bytes counts as new.
     property string waiting: ""
     property int waitSerial: 0
 
@@ -160,10 +153,7 @@ PlasmoidItem {
         onTriggered: root.watch()
     }
 
-    onExpandedChanged: {
-        if (isOn) runCtl("browse", expanded ? "1" : "0");
-        watch();
-    }
+    onExpandedChanged: watch()
 
     compactRepresentation: MouseArea {
         id: compactRoot
@@ -295,187 +285,217 @@ PlasmoidItem {
             }
         }
 
-        ColumnLayout {
+        PlasmaComponents3.ScrollView {
+            id: scroll
             anchors.fill: parent
-            anchors.margins: Kirigami.Units.smallSpacing
-            spacing: Kirigami.Units.smallSpacing
+            contentWidth: availableWidth
 
-            // Receiving mode segmented row
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 4
-                visible: root.isOn
-                Repeater {
-                    model: [
-                        { id: "off", label: "Off" },
-                        { id: "contacts", label: "Known" },
-                        { id: "everyone", label: "Everyone" }
-                    ]
-                    delegate: PlasmaComponents3.Button {
-                        required property var modelData
-                        Layout.fillWidth: true
-                        text: modelData.label
-                        checkable: true
-                        checked: root.receiveMode === modelData.id
-                        onClicked: root.runCtl("set-mode", modelData.id)
-                    }
-                }
-            }
-
-            // Incoming offers
             ColumnLayout {
-                Layout.fillWidth: true
-                spacing: 4
-                visible: root.hasOffers
-                Repeater {
-                    model: root.st.offers || []
-                    delegate: Rectangle {
-                        required property var modelData
-                        Layout.fillWidth: true
-                        implicitHeight: offerCol.implicitHeight + 14
-                        radius: Kirigami.Units.smallSpacing
-                        color: Qt.rgba(Kirigami.Theme.highlightColor.r,
-                                       Kirigami.Theme.highlightColor.g,
-                                       Kirigami.Theme.highlightColor.b, 0.16)
-                        ColumnLayout {
-                            id: offerCol
-                            anchors.fill: parent
-                            anchors.margins: 7
-                            spacing: 4
-                            PlasmaComponents3.Label {
-                                Layout.fillWidth: true
-                                font.bold: true
-                                elide: Text.ElideRight
-                                textFormat: Text.PlainText
-                                text: (modelData.sender || "Nearby device") + " wants to share"
-                            }
-                            RowLayout {
-                                Layout.fillWidth: true
+                x: Kirigami.Units.smallSpacing * 2
+                width: scroll.availableWidth - 2 * x
+                spacing: Kirigami.Units.smallSpacing
+
+                // Receiving mode segmented row
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 4
+                    visible: root.isOn
+                    Repeater {
+                        model: [
+                            { id: "off", label: "Off" },
+                            { id: "contacts", label: "Known" },
+                            { id: "everyone", label: "Everyone" }
+                        ]
+                        delegate: PlasmaComponents3.Button {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            text: modelData.label
+                            checkable: true
+                            checked: root.receiveMode === modelData.id
+                            onClicked: root.runCtl("set-mode", modelData.id)
+                        }
+                    }
+                }
+
+                // Incoming offers
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 4
+                    visible: root.hasOffers
+                    Repeater {
+                        model: root.st.offers || []
+                        delegate: Rectangle {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            implicitHeight: offerCol.implicitHeight + 14
+                            radius: Kirigami.Units.smallSpacing
+                            color: Qt.rgba(Kirigami.Theme.highlightColor.r,
+                                           Kirigami.Theme.highlightColor.g,
+                                           Kirigami.Theme.highlightColor.b, 0.16)
+                            ColumnLayout {
+                                id: offerCol
+                                anchors.fill: parent
+                                anchors.margins: 7
                                 spacing: 4
-                                PlasmaComponents3.Button {
-                                    text: "Decline"
-                                    onClicked: root.runCtl("answer", modelData.id, "decline")
+                                PlasmaComponents3.Label {
+                                    Layout.fillWidth: true
+                                    font.bold: true
+                                    elide: Text.ElideRight
+                                    textFormat: Text.PlainText
+                                    text: (modelData.sender || "Nearby device") + " wants to share"
                                 }
-                                Item { Layout.fillWidth: true }
-                                PlasmaComponents3.Button {
-                                    text: "Accept"
-                                    onClicked: root.runCtl("answer", modelData.id, "accept")
+                                PlasmaComponents3.Label {
+                                    Layout.fillWidth: true
+                                    elide: Text.ElideMiddle
+                                    textFormat: Text.PlainText
+                                    text: root.whatFiles(modelData.files) + (modelData.total ? " · " + root.size(modelData.total) : "")
                                 }
-                                PlasmaComponents3.Button {
-                                    text: "Trust"
-                                    highlighted: true
-                                    visible: !modelData.trusted
-                                    onClicked: root.runCtl("answer", modelData.id, "trust")
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 4
+                                    PlasmaComponents3.Button {
+                                        text: "Decline"
+                                        onClicked: root.runCtl("answer", modelData.id, "decline")
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                    PlasmaComponents3.Button {
+                                        text: "Accept"
+                                        onClicked: root.runCtl("answer", modelData.id, "accept")
+                                    }
+                                    PlasmaComponents3.Button {
+                                        text: "Trust"
+                                        highlighted: true
+                                        visible: !modelData.trusted
+                                        onClicked: root.runCtl("answer", modelData.id, "trust")
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            PlasmaComponents3.Label {
-                visible: !root.st.available
-                Layout.fillWidth: true
-                wrapMode: Text.WordWrap
-                opacity: 0.75
-                textFormat: Text.PlainText
-                text: root.st.detail || "AWDL service is not running."
-            }
-
-            PlasmaComponents3.Label {
-                visible: root.isOn
-                text: "Nearby Devices"
-                font.bold: true
-                opacity: 0.75
-                font.pointSize: Kirigami.Theme.smallFont.pointSize
-            }
-
-            PlasmaComponents3.ScrollView {
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                visible: root.isOn
-
-                ListView {
-                    id: peerList
-                    model: root.st.peers || []
-                    spacing: 4
-                    clip: true
-
-                    PlasmaExtras.PlaceholderMessage {
-                        anchors.centerIn: parent
-                        width: parent.width - Kirigami.Units.largeSpacing * 2
-                        visible: peerList.count === 0
-                        iconName: "network-wireless-symbolic"
-                        text: "Looking for nearby devices…"
-                        explanation: "On iPhone or iPad, set AirDrop to Everyone for 10 Minutes to receive."
+                // What is on its way. The rows stay while the numbers in them change, or a click that
+                // began on one Cancel button would end on the next
+                Repeater {
+                    model: root.active.length
+                    delegate: ColumnLayout {
+                        id: xferRow
+                        required property int index
+                        readonly property var t: root.active[index] || ({})
+                        Layout.fillWidth: true
+                        spacing: 2
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: Kirigami.Units.smallSpacing
+                            Kirigami.Icon {
+                                Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                                Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                                source: xferRow.t.direction === "in" ? "folder-download-symbolic" : "document-send-symbolic"
+                            }
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 0
+                                PlasmaComponents3.Label {
+                                    Layout.fillWidth: true
+                                    elide: Text.ElideMiddle
+                                    textFormat: Text.PlainText
+                                    text: root.whatFiles(xferRow.t.files) + (xferRow.t.direction === "in" ? " from " : " to ") + (xferRow.t.peer || "")
+                                }
+                                PlasmaComponents3.Label {
+                                    Layout.fillWidth: true
+                                    elide: Text.ElideRight
+                                    opacity: 0.7
+                                    font.pointSize: Kirigami.Theme.smallFont.pointSize
+                                    text: root.howFar(xferRow.t)
+                                }
+                            }
+                            PlasmaComponents3.ToolButton {
+                                property string aimed: ""
+                                icon.name: "dialog-cancel-symbolic"
+                                PlasmaComponents3.ToolTip.text: "Cancel"
+                                PlasmaComponents3.ToolTip.visible: hovered
+                                onPressed: aimed = xferRow.t.id || ""
+                                onClicked: if (aimed !== "" && aimed === xferRow.t.id) root.runCtl("cancel", aimed)
+                            }
+                        }
+                        PlasmaComponents3.ProgressBar {
+                            Layout.fillWidth: true
+                            from: 0; to: 1
+                            indeterminate: !xferRow.t.total || xferRow.t.state === "waiting"
+                            value: xferRow.t.total ? (xferRow.t.done || 0) / xferRow.t.total : 0
+                        }
                     }
+                }
 
+                PlasmaComponents3.Label {
+                    visible: !root.st.available
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    opacity: 0.75
+                    textFormat: Text.PlainText
+                    text: root.st.detail || "AWDL service is not running."
+                }
+
+                PlasmaComponents3.Label {
+                    visible: root.isOn
+                    text: "Nearby Devices"
+                    font.bold: true
+                    opacity: 0.75
+                    font.pointSize: Kirigami.Theme.smallFont.pointSize
+                }
+
+                PlasmaExtras.PlaceholderMessage {
+                    Layout.fillWidth: true
+                    Layout.topMargin: Kirigami.Units.largeSpacing
+                    visible: root.isOn && peerList.count === 0
+                    iconName: "network-wireless-symbolic"
+                    text: "Looking for nearby devices…"
+                    explanation: "On iPhone or iPad, set AirDrop to Everyone for 10 Minutes to receive."
+                }
+
+                Repeater {
+                    id: peerList
+                    model: root.isOn ? (root.st.peers || []).length : 0
                     delegate: PlasmaComponents3.ItemDelegate {
-                        required property var modelData
-                        width: peerList.width
-                        readonly property var xfers: root.peerTransfers(modelData.name || "")
-                        readonly property bool outBusy: Boolean(xfers.outT && (xfers.outT.state === "sending" || xfers.outT.state === "waiting"))
-                        readonly property bool inBusy: Boolean(xfers.inT && xfers.inT.state === "receiving")
+                        id: peerRow
+                        required property int index
+                        readonly property var peer: (root.st.peers || [])[index] || ({})
+                        property string aimed: ""
+                        Layout.fillWidth: true
 
+                        onPressed: aimed = peer.id || ""
                         onClicked: {
+                            if (aimed === "" || aimed !== peer.id) return;
                             root.expanded = false;
-                            root.runCtl("send-to", modelData.id);
+                            root.runCtl("send-to", aimed);
                         }
 
-                        contentItem: ColumnLayout {
-                            spacing: 3
-                            RowLayout {
+                        contentItem: RowLayout {
+                            spacing: Kirigami.Units.smallSpacing
+                            Kirigami.Icon {
+                                Layout.preferredWidth: Kirigami.Units.iconSizes.medium
+                                Layout.preferredHeight: Kirigami.Units.iconSizes.medium
+                                source: peerRow.peer.kind === "phone" ? "smartphone"
+                                      : peerRow.peer.kind === "tablet" ? "tablet"
+                                      : "computer-laptop"
+                            }
+                            ColumnLayout {
                                 Layout.fillWidth: true
-                                spacing: Kirigami.Units.smallSpacing
-                                Kirigami.Icon {
-                                    Layout.preferredWidth: Kirigami.Units.iconSizes.medium
-                                    Layout.preferredHeight: Kirigami.Units.iconSizes.medium
-                                    source: modelData.kind === "phone" ? "smartphone"
-                                          : modelData.kind === "tablet" ? "tablet"
-                                          : "computer-laptop"
-                                }
-                                ColumnLayout {
+                                spacing: 1
+                                PlasmaComponents3.Label {
                                     Layout.fillWidth: true
-                                    spacing: 1
-                                    PlasmaComponents3.Label {
-                                        Layout.fillWidth: true
-                                        elide: Text.ElideRight
-                                        textFormat: Text.PlainText
-                                        text: modelData.name || "Apple device"
-                                    }
-                                    PlasmaComponents3.Label {
-                                        Layout.fillWidth: true
-                                        elide: Text.ElideRight
-                                        opacity: 0.7
-                                        font.pointSize: Kirigami.Theme.smallFont.pointSize
-                                        textFormat: Text.PlainText
-                                        text: {
-                                            let parts = [];
-                                            if (outBusy) {
-                                                const pct = xfers.outT.total ? Math.round(100 * (xfers.outT.done || 0) / xfers.outT.total) : 0;
-                                                parts.push(xfers.outT.state === "waiting" ? "↑ Waiting…" : ("↑ " + pct + "%"));
-                                            }
-                                            if (inBusy) {
-                                                const pct = xfers.inT.total ? Math.round(100 * (xfers.inT.done || 0) / xfers.inT.total) : 0;
-                                                parts.push("↓ " + pct + "%");
-                                            }
-                                            return parts.length ? parts.join("  ·  ") : (modelData.model || "Click to send files");
-                                        }
-                                    }
+                                    elide: Text.ElideRight
+                                    textFormat: Text.PlainText
+                                    text: peerRow.peer.name || "Apple device"
                                 }
-                            }
-                            PlasmaComponents3.ProgressBar {
-                                Layout.fillWidth: true
-                                visible: outBusy
-                                from: 0; to: 1
-                                indeterminate: outBusy && xfers.outT.state === "waiting"
-                                value: (outBusy && xfers.outT.total) ? ((xfers.outT.done || 0) / xfers.outT.total) : 0
-                            }
-                            PlasmaComponents3.ProgressBar {
-                                Layout.fillWidth: true
-                                visible: inBusy
-                                from: 0; to: 1
-                                value: (inBusy && xfers.inT.total) ? ((xfers.inT.done || 0) / xfers.inT.total) : 0
+                                PlasmaComponents3.Label {
+                                    Layout.fillWidth: true
+                                    elide: Text.ElideRight
+                                    opacity: 0.7
+                                    font.pointSize: Kirigami.Theme.smallFont.pointSize
+                                    textFormat: Text.PlainText
+                                    text: peerRow.peer.model || "Click to send files"
+                                }
                             }
                         }
                     }

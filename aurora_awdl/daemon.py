@@ -43,6 +43,7 @@ OBJECT_PATH = "/org/aurora/Awdl1"
 IFACE = "org.aurora.Awdl1"
 POLKIT_ACTION = "org.aurora.awdl.use"
 STATE_DIR = Path("/var/lib/aurora-awdl")
+BROWSE_LINGER = 4000  # ms; how long we go on looking for devices for a client that left
 
 INTROSPECTION = f"""
 <node>
@@ -292,8 +293,15 @@ class Service:
         if not new and name.startswith(":"):
             self._auth_cache.pop(name, None)
             refs = self.browsers.pop(name, 0)
-            for _ in range(refs):
-                self.engine.browse(False)
+            if refs:
+                # Not at once: the panel popup looks through one short process after another, and
+                # starting over each time would mean new Bluetooth adverts every second
+                self.GLib.timeout_add(BROWSE_LINGER, self._stop_browsing, refs)
+
+    def _stop_browsing(self, refs: int) -> bool:
+        for _ in range(refs):
+            self.engine.browse(False)
+        return False
 
     def _emit(self, kind: str, payload: dict) -> None:
         """From engine threads: hand the signal to the main loop."""

@@ -4,7 +4,8 @@
 QML in a plasmoid has no D-Bus, only commands to run. `status` prints the state once; `wait REV`
 prints it as soon as it differs from the one the popup has (its "rev"), and otherwise sleeps on
 the service's signals. The popup runs one `wait` after another, so nothing runs while nothing
-happens, and a request shows up at once.
+happens, and a request shows up at once. `wait REV open`, while the popup is open, also has the
+service look for devices for as long as it runs.
 """
 
 from __future__ import annotations
@@ -75,8 +76,16 @@ def cmd_wait(rev: str, progress: bool, timeout: float = 240.0, interval: float =
     p.connect("g-signal", lambda *_: loop.quit())
     p.connect("notify::g-name-owner", lambda *_: loop.quit())
     start = time.monotonic()
+    looking = ""  # the service we asked to look for devices; it stops soon after this process ends
     while True:
         st = _status(p)
+        if progress and st["enabled"] and looking != p.get_name_owner():
+            looking = p.get_name_owner()
+            try:
+                _call(p, "Browse", GLib.Variant("(b)", (True,)))
+            except GLib.Error as exc:
+                print(exc.message, file=sys.stderr)
+            st = _status(p)
         st["rev"] = revision(st, progress)
         left = start + timeout - time.monotonic()
         if st["rev"] != rev or left <= 0:
@@ -151,8 +160,6 @@ def main(argv: list[str] | None = None) -> int:
             _call(p, "SetEnabled", GLib.Variant("(b)", (args[1] in ("1", "true", "on"),)), PROMPT_MS)
         elif cmd == "set-mode" and len(args) >= 2:
             _call(p, "SetReceiveMode", GLib.Variant("(si)", (args[1], 0)), PROMPT_MS)
-        elif cmd == "browse" and len(args) >= 2:
-            _call(p, "Browse", GLib.Variant("(b)", (args[1] in ("1", "true", "on"),)))
         elif cmd == "answer" and len(args) >= 3:
             oid, act = args[1], args[2]
             if act == "trust":
