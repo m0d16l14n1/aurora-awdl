@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import faulthandler
+import getpass
 import hashlib
 import http.client
 import logging
@@ -793,11 +794,17 @@ def cmd_handoff(args: argparse.Namespace) -> int:
             ble.stop()
 
     if args.handoff_cmd == "daemon":
+        passphrase = args.passphrase or os.environ.get("AURORA_AWDL_PASSPHRASE", "")
+        if not passphrase and sys.stdin.isatty():
+            passphrase = getpass.getpass("Passphrase (the same on both computers): ")
+        if not passphrase:
+            raise Problem("handoff daemon needs a passphrase, the same on both computers: everything you copy "
+                          "goes to the computers that know it.\nSet AURORA_AWDL_PASSPHRASE, or use --passphrase.")
         svc = HandoffPeerService(
             ifname=args.interface,
             name=args.name,
             port=args.port,
-            passphrase=args.passphrase or "",
+            passphrase=passphrase,
             poll_clipboard=not args.no_clipboard,
         )
         svc.start()
@@ -1075,7 +1082,8 @@ def build_parser() -> argparse.ArgumentParser:
     ho_d = ho_sub.add_parser("daemon", help="Run peer-to-peer Universal Clipboard & Handoff over AWDL")
     ho_d.add_argument("-p", "--port", type=int, default=8774)
     ho_d.add_argument("--name", default=None)
-    ho_d.add_argument("--passphrase", default="", help="Shared HMAC passphrase for peer authentication")
+    ho_d.add_argument("--passphrase", default="", 
+                      help="The same on both computers (default: $AURORA_AWDL_PASSPHRASE, or it asks)")
     ho_d.add_argument("--no-clipboard", action="store_true", help="Do not watch local clipboard")
 
     p_clip = sub.add_parser("clipboard", help="Share the clipboard with your iPhone, iPad or Mac")
