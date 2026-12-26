@@ -3,6 +3,9 @@
 
 import contextlib
 import io
+from pathlib import Path
+import re
+import shlex
 import unittest
 from unittest import mock
 
@@ -140,6 +143,21 @@ class WithoutServiceTests(unittest.TestCase):
             with contextlib.redirect_stderr(out):
                 self.assertEqual(cli.main(argv), 1)
             self.assertIn("files or folders to send, or --text", out.getvalue())
+
+
+class Documentation(unittest.TestCase):
+    def test_every_command_in_the_readme_exists(self) -> None:
+        from aurora_awdl.cli import build_parser
+        text = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        found = re.findall(r"^(?:sudo )?aurora-awdl (.*)$", text, re.M) + re.findall(r"`aurora-awdl ([^`]*)`", text)
+        self.assertGreater(len(found), 15)
+        for command in found:
+            words = shlex.split(command, comments=True)
+            with self.subTest(command), contextlib.redirect_stderr(io.StringIO()) as err:
+                try:
+                    build_parser().parse_args(words)
+                except SystemExit:
+                    self.fail(err.getvalue())
 
 
 if __name__ == "__main__":

@@ -389,11 +389,44 @@ class TestArchive(unittest.TestCase):
             self.assertEqual(len(extracted2), 2)
             self.assertTrue((dest / "hello-1.txt").exists())
 
-    def test_reject_path_traversal_and_symlinks(self) -> None:
+    def test_a_link_is_left_out_and_the_rest_arrives(self) -> None:
+        raw = io.BytesIO()
+        for ino, (name, mode, data) in enumerate([
+                ("./App", stat.S_IFDIR | 0o755, b""), ("./App/Current", stat.S_IFLNK | 0o777, b"/etc"),
+                ("./App/Current/passwd", stat.S_IFREG | 0o644, b"text"),
+                ("./App/AC\\DC.txt", stat.S_IFREG | 0o644, b"loud")]):
+            _write_odc_entry(raw, name, ino, mode, 0, data)
+        _write_odc_entry(raw, "TRAILER!!!", 0, 0, 0, b"")
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertLogs("aurora_awdl.archive", "WARNING"):
+                out = extract_share_archive(raw.getvalue(), Path(tmp))
+            self.assertEqual([str(p.relative_to(tmp)) for p in out], ["App/Current/passwd", "App/AC\\DC.txt"])
+            self.assertFalse((Path(tmp) / "App" / "Current").is_symlink())
+            self.assertEqual(out[0].read_bytes(), b"text")
+
+    def test_files_and_folders_keep_their_date(self) -> None:
+        then, now = 1_500_000_000, time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Trip" / "Day 1").mkdir(parents=True)
+            (root / "Trip" / "Day 1" / "a.jpg").write_bytes(b"x" * 300_000)
+            (root / "Trip" / "empty").touch()
+            (root / "future").write_text("clock is wrong")
+            for n, p in enumerate([root / "Trip" / "Day 1" / "a.jpg", root / "Trip" / "Day 1",
+                                   root / "Trip" / "empty", root / "Trip"]):
+                os.utime(p, (then + n, then + n))
+            os.utime(root / "future", (now + 1e6, now + 1e6))
+            extract_share_archive(pack_share_archive([root / "Trip", root / "future"]), root / "out")
+            for name in ("Trip/Day 1/a.jpg", "Trip/Day 1", "Trip/empty", "Trip"):
+                self.assertEqual((root / "out" / name).stat().st_mtime, (root / name).stat().st_mtime, name)
+            self.assertLess(abs((root / "out" / "future").stat().st_mtime - now), 60)
+
+    def test_reject_path_traversal_and_devices(self) -> None:
         for bad_name, mode in [
             ("../escape.txt", stat.S_IFREG | 0o644),
             ("/etc/passwd", stat.S_IFREG | 0o644),
-            ("./link", stat.S_IFLNK | 0o777),
+            ("./pipe", stat.S_IFIFO | 0o644),
+            ("./disk", stat.S_IFBLK | 0o644),
         ]:
             buf = io.BytesIO()
             with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz:
