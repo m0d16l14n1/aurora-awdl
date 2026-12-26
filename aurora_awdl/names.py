@@ -10,6 +10,7 @@ ARPA label, the TLS certificate) is far stricter: ASCII letters, digits and hyph
 from __future__ import annotations
 
 import re
+import time
 import unicodedata
 
 MAX_NAME_CHARS = 63
@@ -40,6 +41,18 @@ def shown_name(name: object, fallback: str = "", limit: int = MAX_NAME_CHARS) ->
     # Cut before cleaning too: a name may be megabytes long
     text = printable(name[:4 * limit]) if isinstance(name, str) else ""
     return (text if len(text) <= limit else text[:limit - 1].rstrip() + "…") or fallback
+
+
+RECEIVE_NAMES = {"off": "Off", "contacts": "Known Devices Only", "everyone": "Everyone"}
+
+
+def time_limit(state: dict) -> str:
+    """"until 14:32, then Known Devices Only", or "" where receiving has no time limit."""
+    until = int(state.get("until") or 0)
+    if not until:
+        return ""
+    after = RECEIVE_NAMES.get(str(state.get("lasting_mode")), "Off")
+    return f"until {time.strftime('%H:%M', time.localtime(until))}, then {after}"
 
 
 def clean_display_name(name: object) -> str:

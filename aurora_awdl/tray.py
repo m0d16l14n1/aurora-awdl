@@ -4,7 +4,7 @@
 A StatusNotifierItem with a com.canonical.dbusmenu menu, both over GDBus, so it needs nothing
 beyond what the window already uses. Plasma's system tray and Waybar's tray (Omarchy, Hyprland)
 show it natively; GNOME shows it with the AppIndicator extension (Ubuntu and some Fedora spins
-ship it on). Click: open the window. Menu: AWDL on/off, Discoverable, the requests waiting for an
+ship it on). Click: open the window. Menu: AWDL on/off, who may send, the requests waiting for an
 answer (Accept / Decline), Open, Quit.
 
 The item lives in the background instance of the app (`aurora-awdl-gtk --background`, the
@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from gi.repository import Gio, GLib
+
+from .names import time_limit
 
 LOG = logging.getLogger("aurora-awdl.tray")
 
@@ -231,7 +233,7 @@ class MenuItem:
 
 class Tray:
     """The panel icon. `app` gives: state (dict), offers (dict id -> offer), show_window(),
-    set_enabled(bool), set_discoverable(bool), answer(id, bool), quit()."""
+    set_enabled(bool), set_receive_mode(str, seconds), answer(id, bool), quit()."""
 
     def __init__(self, app) -> None:
         self.app = app
@@ -316,7 +318,7 @@ class Tray:
         if mode == "contacts":
             return "Active", ICON_ON, "contacts", f"On · Known Devices ({st.get('trusted_count', 0)})"
         if mode == "everyone":
-            return "Active", ICON_ON, "everyone", "On · Everyone"
+            return "Active", ICON_ON, "everyone", f"On · Everyone {time_limit(st)}".rstrip()
         return "Active", ICON_ON, "on", "On · Receiving Off"
 
     def rebuild(self) -> None:
@@ -327,20 +329,19 @@ class Tray:
         on = bool(st.get("enabled"))
         usable = st.get("available", True) and st.get("status") not in ("unavailable",)
         mode = str(st.get("receive_mode") or ("everyone" if st.get("discoverable", st.get("receiving")) else "off"))
-        set_mode = getattr(self.app, "set_receive_mode", None)
+        limited = bool(time_limit(st))
+        set_mode = self.app.set_receive_mode
         items = [MenuItem("Open AWDL", self.app.show_window),
                  MenuItem(separator=True),
                  MenuItem("AWDL", lambda: self.app.set_enabled(not on), check=on, enabled=bool(usable))]
-        if set_mode is not None:
-            items += [
-                MenuItem("Receiving: Off", lambda: set_mode("off"), check=(mode == "off"), enabled=on),
-                MenuItem("Receiving: Known Devices Only", lambda: set_mode("contacts"), check=(mode == "contacts"), enabled=on),
-                MenuItem("Receiving: Everyone", lambda: set_mode("everyone"), check=(mode == "everyone"), enabled=on),
-            ]
-        else:
-            items.append(MenuItem("Discoverable", lambda d=bool(st.get("discoverable", st.get("receiving"))):
-                                  self.app.set_discoverable(not d),
-                                  check=bool(st.get("discoverable", st.get("receiving"))), enabled=on))
+        items += [
+            MenuItem("Receiving: Off", lambda: set_mode("off"), check=(mode == "off"), enabled=on),
+            MenuItem("Receiving: Known Devices Only", lambda: set_mode("contacts"), check=(mode == "contacts"), enabled=on),
+            MenuItem("Receiving: Everyone for 10 Minutes", lambda: set_mode("everyone", 600),
+                     check=(mode == "everyone" and limited), enabled=on),
+            MenuItem("Receiving: Everyone", lambda: set_mode("everyone"),
+                     check=(mode == "everyone" and not limited), enabled=on),
+        ]
         offers = list(self.app.offers.values())
         if offers:
             items.append(MenuItem(separator=True))

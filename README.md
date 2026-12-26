@@ -14,7 +14,7 @@ Wi-Fi link) and Bluetooth Low Energy.
 - **HTTPS + HTTP/3 over QUIC (`_asquic._udp`):** advertises and serves HTTP/3 alongside legacy
   HTTPS `8770`, with automatic fast fallback to HTTPS for unpaired Apple peers.
 - **Known Devices / Contacts-Only mode:** persistent trust store (`/var/lib/aurora-awdl/trusted.json`)
-  with **Off / Known Devices Only / Everyone** receive modes, **Accept & Trust**, per-device
+  with **Off / Known Devices Only / Everyone for 10 Minutes / Everyone** receive modes, **Accept & Trust**, per-device
   auto-accept, and BLE contact-hash wake configuration.
 - **Bidirectional Clipboard & URL Handoff:**
   - Incoming URLs from iPhone/iPad/Mac copy to the Wayland/KDE clipboard and open directly in your
@@ -168,8 +168,9 @@ transfer, with MAC addresses removed. Leave out file names and device names.
 
 - **Main window (`aurora-awdl-gtk`):**
   - **AWDL** power switch, editable **Name** (up to 63 printable characters), **Receiving** mode
-    selector (**Off** / **Known Devices Only** / **Everyone**), and **Contact Emails / Phones** for
-    BLE wake hashing.
+    selector (**Off** / **Known Devices Only** / **Everyone for 10 Minutes** / **Everyone**), and
+    **Contact Emails / Phones** for BLE wake hashing. When the ten minutes are over, what was set
+    before holds again (or known devices, if that was everyone).
   - **Nearby Devices** tiles: click a tile to pick files or drop files onto it; simultaneous send +
     receive with the same device renders **two concentric progress rings** (outer blue = sending,
     inner green = receiving) and two stacked status lines (`↑ %` / `↓ %`).
@@ -182,9 +183,9 @@ transfer, with MAC addresses removed. Leave out file names and device names.
     **Open**, and **Show in Folder**.
 - **KDE Plasma 6 panel popup (`org.aurora.awdl`):**
   - Anchored system-tray popup right next to Wi-Fi and Bluetooth (no separate window needed): toggle
-    AWDL ON/OFF (or middle-click the icon), switch **Off / Known / Everyone**, answer incoming
-    requests (**Accept / Trust / Decline**), see nearby devices with dual send/receive progress
-    bars, trigger **Send Clipboard**, or open the full window.
+    AWDL ON/OFF (or middle-click the icon), switch **Off / Known / Everyone** (with
+    **Only for 10 minutes**), answer incoming requests (**Accept / Trust / Decline**), see nearby
+    devices, follow and cancel transfers, trigger **Send Clipboard**, or open the full window.
   - Dynamic panel icon color: grey + slash (**Off**), white (**On · Receiving Off**), emerald
     (**Known Devices Only**), blue (**Everyone**), dual blue+emerald (**Active Transfer**), amber
     badge (**Incoming Request**).
