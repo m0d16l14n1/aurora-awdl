@@ -22,6 +22,7 @@ All the work is in the service; this talks to org.aurora.Awdl1 on the system bus
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import shutil
@@ -308,9 +309,6 @@ class DeviceTile(Gtk.Box):
         self.state_second.add_css_class("dim-label")
         self.state_second.add_css_class("awdl-tile-state")
         self.append(self.state_second)
-        click = Gtk.GestureClick()
-        click.connect("released", lambda *_: self.win.pick_and_send(self.peer))
-        self.add_controller(click)
         drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
         drop.connect("enter", lambda *_: (self.add_css_class("drop-hover"), Gdk.DragAction.COPY)[1])
         drop.connect("leave", lambda *_: self.remove_css_class("drop-hover"))
@@ -401,12 +399,22 @@ class DeviceTile(Gtk.Box):
         return True
 
 
+@dataclass
+class Sent:
+    """What went into a transfer: files, or a text with its title."""
+
+    files: list = field(default_factory=list)
+    text: Optional[tuple[str, str]] = None
+    cleanup_dir: Optional[Path] = None  # ours, to be removed once nobody needs the files
+
+
 class AwdlWindow(Adw.ApplicationWindow):
     def __init__(self, app: "AwdlApp") -> None:
         super().__init__(application=app, title="AWDL", default_width=560, default_height=680)
         self.app = app
         self.tiles: dict[str, DeviceTile] = {}
-        self.peer_transfers: dict[str, dict[str, dict]] = {}  # peer name -> {"out": ..., "in": ..., "latest": ...}
+        self.transfers: dict[str, dict] = {}  # by ID, the one that changed last at the end
+        self.sent: dict[str, Sent] = {}  # what we sent and may have to send again, by transfer ID
         self.active_transfers: dict[str, dict] = {}  # transfer id -> transfer dict
         self.transfer_rows: dict[str, Adw.ActionRow] = {}
         self.rates: dict[str, RateMeter] = {}
@@ -485,6 +493,8 @@ class AwdlWindow(Adw.ApplicationWindow):
                                 valign=Gtk.Align.START,
                                 max_children_per_line=4, min_children_per_line=2,
                                 column_spacing=6, row_spacing=6)
+        # A click, or Enter and Space on the tile the keyboard is at
+        self.flow.connect("child-activated", lambda _f, child: self.pick_and_send(child.get_child().peer))
         holder = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         holder.append(self.send_banner)
         holder.append(hint_box)
@@ -655,7 +665,7 @@ class AwdlWindow(Adw.ApplicationWindow):
                 tile = DeviceTile(self, p)
                 self.tiles[p["id"]] = tile
                 self.flow.append(tile)
-            tile.update(p, self.peer_transfers.get(p.get("name")))
+            tile.update(p, self._transfers_with(p))
         for pid in list(self.tiles):
             if pid not in seen:
                 tile = self.tiles.pop(pid)
@@ -679,16 +689,29 @@ class AwdlWindow(Adw.ApplicationWindow):
             self.transfers_group.remove(row)
         self.active_transfers.pop(tid, None)
         self.rates.pop(tid, None)
-        for pname, bucket in list(self.peer_transfers.items()):
-            gone = [k for k, t in bucket.items() if str(t.get("id") or "") == tid]
-            for k in gone:
-                del bucket[k]
-            if gone:
-                for tile in self.tiles.values():
-                    if tile.peer.get("name") == pname:
-                        tile.update(tile.peer, bucket)
-            if not bucket:
-                del self.peer_transfers[pname]
+        self._forget_sent(tid)
+        t = self.transfers.pop(tid, None)
+        if t is not None:
+            self._update_tiles(t)
+
+    @staticmethod
+    def _is_with(t: dict, peer: dict) -> bool:
+        """This transfer is with that device. Its name only if the service did not know better: two
+        devices may have the same one."""
+        return t["peer_id"] == peer["id"] if t.get("peer_id") else t.get("peer") == peer.get("name")
+
+    def _transfers_with(self, peer: dict) -> dict:
+        """What the tile of a device shows: a transfer under way in each direction, and the latest."""
+        mine = [t for t in self.transfers.values() if self._is_with(t, peer)]
+        out = {"out" if t.get("direction") == "out" else "in": t for t in mine if t.get("state") in ACTIVE}
+        if mine:
+            out["latest"] = mine[-1]
+        return out
+
+    def _update_tiles(self, t: dict) -> None:
+        for tile in self.tiles.values():
+            if self._is_with(t, tile.peer):
+                tile.update(tile.peer, self._transfers_with(tile.peer))
 
     def apply_transfer(self, t: dict, announce: bool = True) -> None:
         tid = str(t.get("id") or "")
@@ -697,18 +720,11 @@ class AwdlWindow(Adw.ApplicationWindow):
             self.active_transfers[tid] = t
         else:
             self.active_transfers.pop(tid, None)
-        pname = t.get("peer") or ""
-        if pname:
-            bucket = self.peer_transfers.setdefault(pname, {})
-            direction = "in" if t.get("direction") == "in" else "out"
-            cur = bucket.get(direction)
-            # Don't let an older finished transfer overwrite a newer active one in the same direction.
-            if cur is None or cur.get("id") == tid or st in ACTIVE or cur.get("state") not in ACTIVE:
-                bucket[direction] = t
-            bucket["latest"] = t
-            for tile in self.tiles.values():
-                if tile.peer.get("name") == pname:
-                    tile.update(tile.peer, bucket)
+        self.transfers.pop(tid, None)
+        self.transfers[tid] = t
+        self._update_tiles(t)
+        if st == "done":
+            self._forget_sent(tid)
         row = self.transfer_rows.get(tid)
         if row is None:
             row = Adw.ActionRow()
@@ -753,7 +769,7 @@ class AwdlWindow(Adw.ApplicationWindow):
         row.set_subtitle(esc(sub))
         # New buttons only when they differ: with a new Cancel button several times a second, a click
         # on it began on one button and ended on the next, and did nothing
-        shown = "active" if st in ACTIVE else (st, tuple(t.get("paths") or ()))
+        shown = "active" if st in ACTIVE else (st, tuple(t.get("paths") or ()), tid in self.sent)
         if shown == row.shown:
             return
         row.shown = shown
@@ -766,6 +782,11 @@ class AwdlWindow(Adw.ApplicationWindow):
             b = Gtk.Button(icon_name="process-stop-symbolic", tooltip_text="Cancel")
             b.add_css_class("flat")
             b.connect("clicked", lambda *_: self.app.backend.call("Cancel", GLib.Variant("(s)", (tid,))))
+            row.buttons.append(b)
+        elif tid in self.sent:  # declined, failed or cancelled
+            b = Gtk.Button(label="Try Again")
+            b.add_css_class("flat")
+            b.connect("clicked", lambda *_: self.send_again(tid))
             row.buttons.append(b)
         if st == "done" and t["direction"] == "in" and t.get("paths"):
             paths = list(t["paths"])
@@ -1129,10 +1150,7 @@ class AwdlWindow(Adw.ApplicationWindow):
         if self.pending_text:
             text, title = self.pending_text
             self._clear_pending()
-            self.app.backend.call(
-                "SendText", GLib.Variant("(sss)", (peer["id"], text, title)),
-                done=self._toast_error,
-            )
+            self.send_text(peer, text, title)
             return
         if self.pending_send:
             files, self.pending_send = self.pending_send, []
@@ -1152,18 +1170,75 @@ class AwdlWindow(Adw.ApplicationWindow):
             self.send_files(peer, [f for f in files if f.get_path()])
         dialog.open_multiple(self, None, _picked)
 
+    def _remember(self, out, what: "Sent") -> None:
+        """The service took it: keep what is needed to send it again, until it has arrived."""
+        tid = str(out[0]) if out else ""
+        t = self.transfers.get(tid)
+        self.sent[tid] = what
+        if not tid or (t is not None and t.get("state") == "done"):
+            self._forget_sent(tid)
+        elif t is not None:  # over before we heard its ID
+            self.apply_transfer(t, announce=False)
+
+    def _forget_sent(self, tid: str) -> None:
+        what = self.sent.pop(tid, None)
+        if what is not None and what.cleanup_dir is not None:
+            shutil.rmtree(what.cleanup_dir, ignore_errors=True)
+
+    def send_again(self, tid: str) -> None:
+        """The same to the same device, once more."""
+        what, t = self.sent.get(tid), self.transfers.get(tid)
+        if what is None or t is None or t.get("state") in ACTIVE:
+            return
+        near = [p for p in self.app.peers if self._is_with(t, p)]
+        if not near:  # an iPhone comes back under a new ID
+            near = [p for p in self.app.peers if p.get("name") == t.get("peer")]
+        if len(near) != 1:
+            self.toasts.add_toast(Adw.Toast(title=esc(f"{t.get('peer')} is not nearby"), timeout=4))
+            return
+        del self.sent[tid]
+        self.apply_transfer(t, announce=False)  # the button goes: the new transfer has it from here on
+        self._send(near[0], what, instead_of=tid)
+
+    def send_text(self, peer: dict, text: str, title: str) -> None:
+        self._send(peer, Sent(text=(text, title)))
+
     def send_files(self, peer: dict, files: list, cleanup_dir: Optional[Path] = None) -> None:
-        """Hand files and folders over to the service, which must not open paths of ours itself."""
-        paths = [Path(f.get_path()) for f in files if f.get_path()]
+        self._send(peer, Sent(files=[f for f in files if f.get_path()], cleanup_dir=cleanup_dir))
+
+    def _send(self, peer: dict, what: Sent, instead_of: str = "") -> None:
+        problems: list[str] = []
+        worker: Optional[threading.Thread] = None
+
+        def _done(out, err) -> None:
+            if err is None:
+                self._remember(out, what)
+                return
+            if worker is not None:
+                worker.join(1.0)  # it knows better which file it was
+            if instead_of in self.transfers:  # it can be tried once more
+                self.sent[instead_of] = what
+                self.apply_transfer(self.transfers[instead_of], announce=False)
+            elif what.cleanup_dir is not None:
+                shutil.rmtree(what.cleanup_dir, ignore_errors=True)
+            if problems:
+                self.toasts.add_toast(Adw.Toast(title=esc(problems[0]), timeout=5))
+            else:
+                self._toast_error(out, err)
+
+        if what.text is not None:
+            self.app.backend.call("SendText", GLib.Variant("(sss)", (peer["id"], *what.text)), done=_done)
+            return
+        # Hand files and folders over to the service, which must not open paths of ours itself
+        paths = [Path(f.get_path()) for f in what.files]
         if not paths:
-            if cleanup_dir is not None:
-                shutil.rmtree(cleanup_dir, ignore_errors=True)
+            if what.cleanup_dir is not None:
+                shutil.rmtree(what.cleanup_dir, ignore_errors=True)
             return
         ours, theirs = outbox.socket_pair()
         fdlist = Gio.UnixFDList()
         handle = fdlist.append(theirs.fileno())
         theirs.close()
-        problems: list[str] = []
 
         def _hand_over() -> None:
             try:
@@ -1178,17 +1253,6 @@ class AwdlWindow(Adw.ApplicationWindow):
                 problems.append(str(exc))
 
         worker = threading.Thread(target=_hand_over, name="awdl-offer", daemon=True)
-
-        def _done(out, err) -> None:
-            if err is not None:
-                worker.join(1.0)  # it knows better which file it was
-            if cleanup_dir is not None:
-                shutil.rmtree(cleanup_dir, ignore_errors=True)
-            if problems:
-                self.toasts.add_toast(Adw.Toast(title=esc(problems[0]), timeout=5))
-            else:
-                self._toast_error(out, err)
-
         self.app.backend.call("SendFiles", GLib.Variant("(sh)", (peer["id"], handle)),
                               fdlist=fdlist, done=_done)
         worker.start()
@@ -1228,6 +1292,9 @@ class AwdlApp(Adw.Application):
         link = Gio.SimpleAction.new("open-link", GLib.VariantType.new("s"))
         link.connect("activate", lambda _a, url: self.open_link(url.get_string()))
         self.add_action(link)
+        again = Gio.SimpleAction.new("send-again", GLib.VariantType.new("s"))
+        again.connect("activate", lambda _a, tid: self.win.send_again(tid.get_string()))
+        self.add_action(again)
         show = Gio.SimpleAction.new("show", None)
         show.connect("activate", lambda *_: self.show_window())
         self.add_action(show)
@@ -1267,6 +1334,8 @@ class AwdlApp(Adw.Application):
         if self.backend is not None:
             self.lock_watch.stop()
             self.clipboard.stop(wait=1.0)
+            for tid in list(self.win.sent):
+                self.win._forget_sent(tid)
         Adw.Application.do_shutdown(self)
 
     # ------------------------------------------------------- the clipboard
@@ -1444,7 +1513,10 @@ class AwdlApp(Adw.Application):
                 self.win.toasts.add_toast(Adw.Toast(title="A request timed out", timeout=4))
         elif name == "TransferChanged":
             t = v_unpack(params.unpack()[0])
+            before = self.win.transfers.get(str(t.get("id") or ""), {}).get("state")
             self.win.apply_transfer(t)
+            if t.get("direction") == "out" and t.get("state") != before and not self.win.is_active():
+                self.notify_sent(t)
             if t.get("direction") == "in" and t.get("state") == "done":
                 paths = list(t.get("paths") or [])
                 tid = str(t.get("id") or "")
@@ -1466,6 +1538,21 @@ class AwdlApp(Adw.Application):
             self.on_handoff(v_unpack(params.unpack()[0]))
         elif name == "CopyNearby":
             self.clipboard.hint()
+
+    def notify_sent(self, t: dict) -> None:
+        """How it ended, for somebody who went on with something else."""
+        tid, peer, files = str(t.get("id") or ""), t.get("peer"), t.get("files") or []
+        what = files[0] if len(files) == 1 else f"{len(files)} items"
+        text = {"done": f"Sent {what} to {peer}", "declined": f"{peer} declined {what}",
+                "failed": f"Couldn’t send {what} to {peer}: {t.get('error') or 'unknown error'}"}.get(t.get("state"))
+        if text is None:  # under way, or cancelled here
+            return
+        n = Gio.Notification.new("AWDL")
+        n.set_body(body_text(text))
+        n.set_default_action("app.show")
+        if tid in self.win.sent:
+            n.add_button_with_target("Try Again", "app.send-again", GLib.Variant("s", tid))
+        self.send_notification(f"done-{tid}", n)
 
     def copy_files_to_clipboard(self, paths: list[str]) -> bool:
         """Copy received files (and decoded image pixels for single photos) to the Wayland clipboard."""

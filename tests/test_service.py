@@ -367,8 +367,8 @@ class ServiceTests(unittest.TestCase):
         self.wait(lambda: not self.call("GetState")["enabled"], "the service to notice", 15)
         self.assertTrue(self.call("GetState")["wanted"])
         self.wait(lambda: self.call("GetState")["enabled"] and self.near(), "the peer again")
-        tid = self.send_files([ROOT / "README.md"])
-        self.assertEqual(self.ended(tid)["state"], "done")
+        end = self.ended(self.send_files([ROOT / "README.md"]))
+        self.assertEqual((end["state"], end["peer_id"]), ("done", self.near()[0]["id"]))
 
 
 if __name__ == "__main__":

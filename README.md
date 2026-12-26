@@ -180,7 +180,8 @@ transfer, with MAC addresses removed. Leave out file names and device names.
   - **Wireless Second Display**: 1-click **Extend Screen** (KDE Plasma 6 virtual monitor) +
     **Send to Device** (pushes the one-time paired link straight to an iPad over AWDL).
   - **Recent Transfers**: live progress with speed and time left, Cancel, **Copy** (copies files/photos to the clipboard),
-    **Open**, and **Show in Folder**.
+    **Open**, and **Show in Folder**; **Try Again** for what was declined or did not get through.
+    With the window closed or behind others, a notification says how a send ended.
 - **KDE Plasma 6 panel popup (`org.aurora.awdl`):**
   - Anchored system-tray popup right next to Wi-Fi and Bluetooth (no separate window needed): toggle
     AWDL ON/OFF (or middle-click the icon), switch **Off / Known / Everyone** (with

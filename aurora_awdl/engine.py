@@ -194,6 +194,7 @@ class Transfer:
     direction: str  # "in" or "out"
     peer: str
     files: list[str]
+    peer_id: str = ""  # in the list of peers; "" if it was not in there. Two may have the same name.
     state: str = "waiting"  # waiting, sending, receiving, done, declined, failed, cancelled
     done_bytes: int = 0
     total_bytes: int = 0
@@ -218,8 +219,8 @@ class Transfer:
 
     def as_dict(self) -> dict:
         return {
-            "id": self.id, "direction": self.direction, "peer": self.peer, "files": self.files,
-            "state": self.state, "done": self.done_bytes, "total": self.total_bytes,
+            "id": self.id, "direction": self.direction, "peer": self.peer, "peer_id": self.peer_id,
+            "files": self.files, "state": self.state, "done": self.done_bytes, "total": self.total_bytes,
             "error": self.error, "paths": self.paths, "transport": self.transport,
             "trusted": self.trusted,
         }
@@ -914,6 +915,7 @@ class Engine:
             self._offers.pop(held.id, None)
             if held.decision:
                 t = Transfer(id=f"t{next(self._ids)}", direction="in", peer=held.sender,
+                             peer_id=self._sender_locked(norm_remote)["peer_id"],
                              files=[f["name"] for f in held.as_dict()["files"]],
                              state="done" if items_only else "receiving",
                              total_bytes=held.total_bytes, remote=norm_remote,
@@ -958,7 +960,7 @@ class Engine:
             t = self._transfers.get(ask)
             # "failed": an upload that broke off, and the sender tries again on the same yes
             if t is None or t.cancelled or t.state not in ("receiving", "failed"):
-                t = Transfer(id=f"t{next(self._ids)}", direction="in", peer=self._peer_name_locked(norm_remote),
+                t = Transfer(id=f"t{next(self._ids)}", direction="in", **self._sender_locked(norm_remote),
                              files=[], remote=norm_remote)
                 self._add_transfer_locked(t)
             t.state, t.error, t.done_bytes = "receiving", "", 0
@@ -970,12 +972,12 @@ class Engine:
             self._upload_map[upload_id] = t.id
         self._send_transfer(t)
 
-    def _peer_name_locked(self, norm_remote: str) -> str:
-        """What to call a sender we know only by its address."""
+    def _sender_locked(self, norm_remote: str) -> dict:
+        """What we call the sender at an address, and which of the peers it is."""
         for p in self._peers.values():
             if peer_key(p.ipv6) == norm_remote:
-                return p.as_dict()["name"]
-        return "Unknown device"
+                return {"peer": p.as_dict()["name"], "peer_id": p.id}
+        return {"peer": "Unknown device", "peer_id": ""}
 
     def _add_transfer_locked(self, t: Transfer) -> None:
         finished = [k for k, x in self._transfers.items() if x.finished]
@@ -1016,7 +1018,7 @@ class Engine:
             tid = self._upload_map.get(upload_id)
             t = self._transfers.get(tid) if tid else None
             if t is None:
-                t = Transfer(id=f"t{next(self._ids)}", direction="in", peer=self._peer_name_locked(norm_remote),
+                t = Transfer(id=f"t{next(self._ids)}", direction="in", **self._sender_locked(norm_remote),
                              files=[p.name for p in paths], state="receiving", remote=norm_remote)
                 self._add_transfer_locked(t)
             elif paths:  # what came, which need not be what the request said
@@ -1198,7 +1200,7 @@ class Engine:
             peer = self._peers.get(peer_id)
             if peer is None:
                 raise UnknownPeer(peer_id)
-            t = Transfer(id=f"t{next(self._ids)}", direction="out", peer=peer.as_dict()["name"],
+            t = Transfer(id=f"t{next(self._ids)}", direction="out", peer=peer.as_dict()["name"], peer_id=peer.id,
                          files=list(names) if names else [p.name for p in paths],
                          total_bytes=total)
             self._add_transfer_locked(t)

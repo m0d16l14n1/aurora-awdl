@@ -458,8 +458,8 @@ class EngineTests(unittest.TestCase):
             self.fake_mdns.return_value.start.side_effect = [OSError("busy"), OSError("busy"), None]
             self.e.set_enabled(True)
             wait_for(lambda: self.e.enabled, "AWDL to be on")
-            self.assertEqual([v["status"] for k, v in self.events if k == "state"],
-                             ["starting", "error"] * 2 + ["starting", "on"])
+            told = ["starting", "error"] * 2 + ["starting", "on"]
+            wait_for(lambda: [v["status"] for k, v in self.events if k == "state"] == told, "it to say so")
             # turned off between two tries, it stays off
             self.e.set_enabled(False)
             self.fake_mdns.return_value.start.side_effect = OSError("busy")
