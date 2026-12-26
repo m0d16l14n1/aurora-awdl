@@ -53,12 +53,25 @@ polkit, fuse3), the code into `/usr/lib/aurora-awdl` (including vendored `aioqui
 `aurora-awdl`, `aurora-awdld`, `aurora-awdl-gtk` and `aurora-awdl-applet-ctl` commands, the
 service, D-Bus and polkit files, the app entry, the autostart entry, the native KDE Plasma 6 system
 tray plasmoid (`/usr/share/plasma/plasmoids/org.aurora.awdl`), symbolic icons, and the udev rule
-that keeps NetworkManager off `awdl0`. It lets the user who ran `sudo` use the service without a
+that keeps NetworkManager off `awdl0`. It also tells the Wi-Fi driver to make `awdl0`
+(`options apple_centauri awdl_enable=1` in `/etc/modprobe.d/aurora-awdl.conf`), which takes a restart
+the first time, and adds "Send with AWDL" to Dolphin, Nautilus (with `nautilus-python`), Nemo and
+Thunar. It lets the user who ran `sudo` use the service without a
 polkit prompt, starts the service and puts the panel icon in the running session.
 
 Remove it with `... | sudo bash -s -- --uninstall` (add `--purge` to drop the saved settings in
 `/var/lib/aurora-awdl`). From a checkout: `sudo ./install.sh [--uninstall] [--no-deps]`. NixOS:
 not with this script.
+
+### When it does not work
+
+```bash
+aurora-awdl doctor
+```
+
+It looks at everything AWDL needs (the Wi-Fi driver, `awdl0`, the service, Bluetooth, the firewall)
+and says what to do about what is missing. It changes nothing and needs no root. A firewall has to let
+in TCP and UDP 8770 and UDP 5353 on `awdl0`; the doctor has the commands for ufw and firewalld.
 
 ## Components
 
@@ -99,6 +112,9 @@ not with this script.
 ## CLI Usage
 
 ```bash
+# Find out why it does not work
+aurora-awdl doctor
+
 # Inspect awdl0
 aurora-awdl status
 
@@ -275,7 +291,8 @@ mDNS, BLE parsing, trust, the shared clipboard (in a KWin of its own, if there i
 of a paired Mac, whose pasteboard is a stand-in), the AirPlay
 and second-display servers, and (`test_service.py`, in a
 network namespace of its own) the service driven over D-Bus: sending folders, declining, cancelling
-and switching off and on.
+and switching off and on, and (`test_window.py`, in a display of its own, needs `gtk4-broadwayd`) the
+window.
 
 `tests/bench/bench_transfer.py` measures transfer speed over a link with a chosen delay, loss or
 AWDL-like on/off pattern.

@@ -281,6 +281,31 @@ def get_interface_info(ifname: str = "awdl0") -> Optional[InterfaceInfo]:
     )
 
 
+def why_no_interface(ifname: str = "awdl0", root: Path = Path("/")) -> tuple[str, str]:
+    """Why there is no AWDL interface, and what to do about it."""
+    driver = root / "sys/module/apple_centauri"
+    if not driver.is_dir():
+        return "The Wi-Fi driver with AWDL (apple_centauri) is not loaded: it is for Macs with Apple's N1 chip", ""
+    try:
+        on = (driver / "parameters/awdl_enable").read_text().strip() in ("Y", "1")
+    except OSError:
+        return "The Wi-Fi driver of this kernel has no AWDL", "Install a newer kernel (aurora-silicon/linux#3462)"
+    if on:
+        return f"The Wi-Fi driver did not make {ifname}", "sudo dmesg | grep -i awdl"
+    why = "AWDL is turned off in the Wi-Fi driver"
+    if (root / "etc/modprobe.d/aurora-awdl.conf").exists():
+        return why, ("Restart: /etc/modprobe.d/aurora-awdl.conf turns it on. If it was there at the last start "
+                     "already, add apple_centauri.awdl_enable=1 to the kernel's command line")
+    return why, ("Turn it on, then restart:\n"
+                 "echo 'options apple_centauri awdl_enable=1' | sudo tee /etc/modprobe.d/aurora-awdl.conf")
+
+
+def no_service(ifname: str = "awdl0") -> str:
+    """For the window and the panel, when the service does not answer."""
+    why = "The AWDL service (aurora-awdld) is not running" if link_state(ifname)[0] else why_no_interface(ifname)[0]
+    return f"{why}. “aurora-awdl doctor” in a terminal says what to do."
+
+
 def _pause(seconds: float, stop: Optional[threading.Event]) -> bool:
     """Sleep; True if stop was set meanwhile."""
     if stop is None:

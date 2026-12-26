@@ -49,11 +49,15 @@ FILES=(
   /usr/share/applications/org.aurora.Awdl.desktop
   /etc/xdg/autostart/org.aurora.Awdl-autostart.desktop
   /usr/share/kio/servicemenus/awdl-servicemenu.desktop
+  /usr/share/nautilus-python/extensions/aurora-awdl.py
+  /usr/share/nemo/actions/aurora-awdl.nemo_action
+  /usr/share/Thunar/sendto/aurora-awdl.desktop
   /usr/share/icons/hicolor/scalable/apps/org.aurora.Awdl.svg
   /usr/share/icons/hicolor/symbolic/apps/org.aurora.Awdl-symbolic.svg
   /usr/share/icons/hicolor/symbolic/apps/org.aurora.Awdl-off-symbolic.svg
   /usr/share/icons/hicolor/symbolic/apps/org.aurora.Awdl-attention-symbolic.svg
   /etc/udev/rules.d/80-centauri-awdl.rules
+  /etc/modprobe.d/aurora-awdl.conf
 )
 
 refresh_caches() {
@@ -73,6 +77,8 @@ if [ "$ACTION" = uninstall ]; then
   as_user systemctl --user disable --now aurora-awdl.service
   rm -f "${FILES[@]}"
   rm -rf /usr/share/plasma/plasmoids/org.aurora.awdl
+  rmdir -p --ignore-fail-on-non-empty /usr/share/nautilus-python/extensions /usr/share/nemo/actions \
+    /usr/share/Thunar/sendto 2>/dev/null || true
   rmdir /etc/systemd/system/aurora-awdld.service.d 2>/dev/null || true
   rm -rf "$LIB"
   [ "$PURGE" = yes ] && rm -rf /var/lib/aurora-awdl
@@ -96,6 +102,13 @@ if [ "$DEPS" = yes ]; then
       || warn "dnf could not install everything"
   else
     warn "unknown package manager: install Python 3 with PyGObject, GTK 4, libadwaita, iproute2, openssl, BlueZ, fuse3"
+  fi
+  # HTTP/3 for faster transfers. On its own: where there is no such package, the rest must still go in
+  if ! python3 -c 'import aioquic' 2>/dev/null; then
+    { command -v pacman >/dev/null && pacman -S --needed --noconfirm python-aioquic; } \
+      || { command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y python3-aioquic; } \
+      || { command -v dnf >/dev/null && dnf install -y python3-aioquic; } \
+      || warn "no HTTP/3 (aioquic): files go over HTTPS"
   fi
 fi
 python3 -c 'import gi; gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1")
@@ -141,12 +154,19 @@ install -Dm644 "$P/dbus/org.aurora.Awdl1.service" /usr/share/dbus-1/system-servi
 install -Dm644 "$P/polkit/org.aurora.awdl.policy" /usr/share/polkit-1/actions/org.aurora.awdl.policy
 install -Dm644 "$P/desktop/org.aurora.Awdl.desktop" /usr/share/applications/org.aurora.Awdl.desktop
 install -Dm644 "$P/desktop/org.aurora.Awdl-autostart.desktop" /etc/xdg/autostart/org.aurora.Awdl-autostart.desktop
-install -Dm644 "$P/desktop/awdl-servicemenu.desktop" /usr/share/kio/servicemenus/awdl-servicemenu.desktop
+# "Send with AWDL" in file managers: Dolphin, Nautilus (with nautilus-python), Nemo and Thunar
+install -Dm644 "$P/file-managers/dolphin.desktop" /usr/share/kio/servicemenus/awdl-servicemenu.desktop
+install -Dm644 "$P/file-managers/nautilus.py" /usr/share/nautilus-python/extensions/aurora-awdl.py
+install -Dm644 "$P/file-managers/nemo.nemo_action" /usr/share/nemo/actions/aurora-awdl.nemo_action
+install -Dm644 "$P/file-managers/thunar.desktop" /usr/share/Thunar/sendto/aurora-awdl.desktop
 install -Dm644 "$P/icons/org.aurora.Awdl.svg" /usr/share/icons/hicolor/scalable/apps/org.aurora.Awdl.svg
 for i in "$P"/icons/*-symbolic.svg; do
   install -Dm644 "$i" "/usr/share/icons/hicolor/symbolic/apps/$(basename "$i")"
 done
 install -Dm644 "$P/80-centauri-awdl.rules" /etc/udev/rules.d/80-centauri-awdl.rules
+# The driver makes awdl0 only when asked to; the rule above keeps NetworkManager from using it
+printf '%s\n' "# written by aurora-awdl's install.sh: the Wi-Fi driver makes the AWDL interface awdl0" \
+  'options apple_centauri awdl_enable=1' > /etc/modprobe.d/aurora-awdl.conf
 if [ -d "$P/plasma/org.aurora.awdl" ] && [ -d /usr/share/plasma/plasmoids ]; then
   rm -rf /usr/share/plasma/plasmoids/org.aurora.awdl
   cp -r "$P/plasma/org.aurora.awdl" /usr/share/plasma/plasmoids/org.aurora.awdl
@@ -175,7 +195,8 @@ if have_systemd; then
   if [ -e /sys/class/net/awdl0 ]; then
     systemctl restart aurora-awdld.service
   else
-    warn "no awdl0 interface yet (needs a kernel with the N1 AWDL driver): the service starts once it appears"
+    warn "no awdl0 interface yet: the service starts once it appears. What is missing:"
+    /usr/bin/aurora-awdl doctor || true
   fi
 fi
 
@@ -191,5 +212,5 @@ if [ -n "$USER_UID" ] && [ -d "/run/user/$USER_UID" ]; then
   fi
 fi
 
-say "Installed. Open \"AWDL\" from the app menu or the panel icon; turn it on, then switch on Discoverable to receive."
+say "Installed. Open \"AWDL\" from the app menu or the panel icon; turn it on, then choose who may send to you. If something does not work: aurora-awdl doctor"
 have_systemd && systemctl --no-pager --lines=0 status aurora-awdld.service 2>/dev/null | sed -n '1,3p' || true

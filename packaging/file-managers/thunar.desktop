@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Devices nearby (AWDL)
+Comment=Send to iPhones, iPads and Macs nearby
+Exec=aurora-awdl-gtk --send %F
+Icon=org.aurora.Awdl

@@ -44,6 +44,7 @@ gi.require_version("Gsk", "4.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Graphene, Gsk, Gtk, Pango  # noqa: E402
 
 from . import outbox  # noqa: E402
+from .awdl import no_service  # noqa: E402
 from .clipboard import ClipboardService, LockWatch  # noqa: E402
 from .names import RECEIVE_NAMES, time_limit  # noqa: E402
 
@@ -1421,7 +1422,7 @@ class AwdlApp(Adw.Application):
             self.win.apply_peers([])
             self.win.sync_transfers([])
             self.win.apply_state({"available": False, "status": "unavailable",
-                                  "detail": "The AWDL service (aurora-awdld) is not running."})
+                                  "detail": no_service()})
             self.update_tray()
             return
         try:
