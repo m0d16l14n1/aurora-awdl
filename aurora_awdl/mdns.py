@@ -8,7 +8,9 @@ an interface (such as awdl0) over multicast ff02::fb port 5353.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import partial
 import logging
+import re
 import socket
 import struct
 import threading
@@ -92,6 +94,27 @@ def encode_txt_record(entries: dict[str, str]) -> bytes:
     return bytes(out)
 
 
+# Between here and the wire a name is text with dots between its labels. A dot inside a label (the
+# name of a computer, "Air 15.3") is written "\." and a backslash "\\", as DNS tools do.
+_LABEL_RE = re.compile(r"((?:[^.\\]|\\.)*)(\.|$)", re.S)
+
+
+def escape_label(label: str) -> str:
+    """One label, as it is written inside a dotted name."""
+    return label.replace("\\", "\\\\").replace(".", "\\.")
+
+
+def unescape_label(text: str) -> str:
+    return re.sub(r"\\(.)", r"\1", text, flags=re.S)
+
+
+def instance_label(name: str) -> str:
+    """A name people gave their computer, as the instance name of a service: one label, so at most
+    63 bytes, and not empty."""
+    raw = " ".join(name.split()).encode("utf-8", "replace")[:63]
+    return raw.decode("utf-8", "ignore").strip() or "Linux"
+
+
 def build_generic_service_announcement(
     service_type: str,
     instance_name: str,
@@ -104,7 +127,7 @@ def build_generic_service_announcement(
 ) -> bytes:
     """Build an mDNS response advertising any DNS-SD service (PTR+SRV+TXT+AAAA[+A]+NSEC)."""
     svc = service_type if service_type.endswith(".") else service_type + "."
-    full_instance = f"{instance_name}.{svc}"
+    full_instance = f"{escape_label(instance_label(instance_name))}.{svc}"
     host_fqdn = f"{host_label}.local."
     txt_rdata = encode_txt_record(txt or {})
     srv_rdata = struct.pack("!HHH", 0, 0, port) + encode_dns_name(host_fqdn)
@@ -131,7 +154,14 @@ def build_generic_service_announcement(
 def encode_dns_name(name: str) -> bytes:
     """Encode a dotted DNS domain name into length-prefixed labels."""
     out = bytearray()
-    for label in name.rstrip(".").split("."):
+    pos, labels = 0, []
+    while pos < len(name) or not labels:
+        m = _LABEL_RE.match(name, pos)
+        if m is None or m.end() == pos:
+            raise ValueError(f"invalid DNS name: {name!r}")
+        labels.append(unescape_label(m[1]))
+        pos = m.end()
+    for label in labels:
         raw = label.encode("utf-8")
         if not (1 <= len(raw) <= 63):
             raise ValueError(f"invalid DNS label length: {label!r}")
@@ -173,7 +203,7 @@ def decode_dns_name(packet: bytes, offset: int) -> tuple[str, int]:
         cur += 1
         if cur + length > len(packet):
             raise ValueError("truncated DNS label")
-        labels.append(packet[cur : cur + length].decode("utf-8", errors="replace"))
+        labels.append(escape_label(packet[cur : cur + length].decode("utf-8", errors="replace")))
         cur += length
     return ".".join(labels) + ".", end_offset
 
@@ -295,6 +325,8 @@ class ParsedMdnsPacket:
     unicast_questions: list[tuple[str, int]] = field(default_factory=list)
     nsecs: dict[str, set[int]] = field(default_factory=dict)
     as_records: dict[str, tuple[str, int]] = field(default_factory=dict)
+    # Names are compared in lower case; this is how the sender wrote those of its services
+    spelling: dict[str, str] = field(default_factory=dict)
 
 
 def parse_mdns_packet(packet: bytes) -> Optional[ParsedMdnsPacket]:
@@ -312,6 +344,7 @@ def parse_mdns_packet(packet: bytes) -> Optional[ParsedMdnsPacket]:
     aaaas: dict[str, tuple[str, int]] = {}
     as_records: dict[str, tuple[str, int]] = {}
     nsecs: dict[str, set[int]] = {}
+    spelling: dict[str, str] = {}
 
     try:
         for _ in range(qdcount):
@@ -340,10 +373,12 @@ def parse_mdns_packet(packet: bytes) -> Optional[ParsedMdnsPacket]:
             if rtype == TYPE_PTR:
                 target, _ = decode_dns_name(packet, rdata_start)
                 ptrs.setdefault(lname, []).append((target.lower(), ttl))
+                spelling[target.lower()] = target
             elif rtype == TYPE_SRV and rdlen >= 6:
                 _prio, _weight, port = struct.unpack_from("!HHH", packet, rdata_start)
                 target, _ = decode_dns_name(packet, rdata_start + 6)
                 srvs[lname] = (target.lower(), port, ttl)
+                spelling[lname] = name
             elif rtype == TYPE_TXT:
                 txts[lname] = (parse_txt_record(rdata), ttl)
             elif rtype == TYPE_AAAA and rdlen == 16:
@@ -374,6 +409,7 @@ def parse_mdns_packet(packet: bytes) -> Optional[ParsedMdnsPacket]:
         unicast_questions=unicast_questions,
         nsecs=nsecs,
         as_records=as_records,
+        spelling=spelling,
     )
 
 
@@ -385,6 +421,7 @@ def extract_service_records(
     known_ipv4: Optional[dict[str, str]] = None,
     known_srvs: Optional[dict[str, tuple[str, int]]] = None,
     known_txts: Optional[dict[str, dict[str, str]]] = None,
+    known_spelling: Optional[dict[str, str]] = None,
 ) -> list[ServiceRecord]:
     """Assemble generic ServiceRecord objects for `service_type` from a packet + cache."""
     svc = service_type.lower()
@@ -428,7 +465,8 @@ def extract_service_records(
         ipv4 = host_v4.get(host_name, "")
         if not ipv6 and not ipv4:
             continue
-        inst = full_name.removesuffix(suffix)
+        written = parsed.spelling.get(full_name) or (known_spelling or {}).get(full_name, full_name)
+        inst = unescape_label(written[:-len(suffix)])
         records.append(ServiceRecord(
             service_type=svc,
             instance=inst,
@@ -505,6 +543,16 @@ def extract_share_peers(
     return peers
 
 
+@dataclass
+class _Extra:
+    """A service of ours besides the file sharing one, and how to announce it."""
+
+    service_type: str
+    full_name: str  # these two in lower case, as questions are compared
+    host: str
+    build: Callable[..., bytes]
+
+
 class LinkLocalMdns:
     """Background IPv6 link-local mDNS advertiser and browser bound to one interface."""
 
@@ -553,7 +601,8 @@ class LinkLocalMdns:
         self._services: dict[str, ServiceRecord] = {}
         self._expires: dict[tuple[str, str], float] = {}  # (kind, name) -> monotonic
         self._next_sweep = 0.0
-        self._extra_announcements: list[tuple[str, str, bytes]] = []  # (svc_type, full_inst, packet)
+        self._spelling: dict[str, str] = {}  # of the names in _srvs
+        self._extras: list[_Extra] = []
         self._last_announce = 0.0
         self._pktinfo_enabled = False
 
@@ -584,11 +633,20 @@ class LinkLocalMdns:
         self._stop.clear()
         self._thread = threading.Thread(target=self._loop, name=f"mdns-{self.ifname}", daemon=True)
         self._thread.start()
-        if self._can_advertise():
-            self.announce_burst(count=2, interval=0.2)
+        self.announce_burst(count=2, interval=0.2)
 
     def _can_advertise(self) -> bool:
         return bool(self.instance_id and self.host_label and self.ipv6 and self.port)
+
+    def _announces(self) -> bool:
+        return self._can_advertise() or bool(self._extras)
+
+    def _announcements(self, ttl: int = 120) -> list[bytes]:
+        """Everything we announce; with ttl 0, the goodbye of it all."""
+        packets = [self._build_announcement(ttl=ttl)] if self._can_advertise() else []
+        with self._lock:
+            extras = list(self._extras)
+        return packets + [e.build(ttl=ttl) for e in extras]
 
     def _build_announcement(self, ttl: int = 120) -> bytes:
         return build_service_announcement(
@@ -612,15 +670,17 @@ class LinkLocalMdns:
     ) -> None:
         """Register an additional DNS-SD service to advertise on this link."""
         svc = service_type.lower() if service_type.endswith(".") else f"{service_type.lower()}."
-        full_inst = f"{instance_name}.{svc}".lower()
-        pkt = build_generic_service_announcement(
-            service_type=svc, instance_name=instance_name,
-            host_label=self.host_label or socket.gethostname(),
+        host = self.host_label or socket.gethostname().split(".")[0]
+        build = partial(
+            build_generic_service_announcement,
+            service_type=svc, instance_name=instance_name, host_label=host,
             ipv6=self.ipv6 or "::1", port=port, txt=txt, ipv4=ipv4,
         )
+        pkt = build()  # raises here, not later in the responder, if it can't be announced
+        extra = _Extra(svc, f"{escape_label(instance_label(instance_name))}.{svc}".lower(),
+                       f"{host}.local.".lower(), build)
         with self._lock:
-            self._extra_announcements = [e for e in self._extra_announcements if e[1] != full_inst]
-            self._extra_announcements.append((svc, full_inst, pkt))
+            self._extras = [e for e in self._extras if e.full_name != extra.full_name] + [extra]
         if self._sock is not None:
             self._send_multicast(pkt)
 
@@ -634,11 +694,8 @@ class LinkLocalMdns:
         return [r for r in vals if r.service_type == want]
 
     def announce(self, ttl: int = 120, unicast_to: Optional[tuple] = None) -> None:
-        """Broadcast (or unicast-reply) our _airdrop._tcp.local. service announcement."""
-        packets = [self._build_announcement(ttl=ttl)] if self._can_advertise() else []
-        with self._lock:
-            packets += [pkt for _, _, pkt in self._extra_announcements]
-        for pkt in packets:
+        """Broadcast (or unicast-reply) the announcement of our services."""
+        for pkt in self._announcements(ttl):
             if unicast_to is not None:
                 self._send(pkt, (unicast_to[0], unicast_to[1], 0, self.ifindex))
             self._send_multicast(pkt)
@@ -649,15 +706,12 @@ class LinkLocalMdns:
         if time.monotonic() - self._last_announce >= ANSWER_INTERVAL:
             self.announce(unicast_to=unicast_to)
         elif unicast_to is not None:
-            packets = [self._build_announcement()] if self._can_advertise() else []
-            with self._lock:
-                packets += [pkt for _, _, pkt in self._extra_announcements]
-            for pkt in packets:
+            for pkt in self._announcements():
                 self._send(pkt, (unicast_to[0], unicast_to[1], 0, self.ifindex))
 
     def announce_burst(self, count: int = 3, interval: float = 0.25) -> None:
         """Send a short burst of mDNS announcements (e.g. on startup or BLE wake)."""
-        if self._sock is None or not self._can_advertise():
+        if self._sock is None or not self._announces():
             return
         for idx in range(max(1, count)):
             if idx and self._stop.wait(interval):
@@ -697,7 +751,7 @@ class LinkLocalMdns:
 
     def stop(self) -> None:
         """Send goodbye (TTL=0) if advertising and close the socket."""
-        if self._can_advertise():
+        if self._announces():
             self.announce(ttl=0)
         self._stop.set()
         if self._thread:
@@ -749,7 +803,7 @@ class LinkLocalMdns:
         while not self._stop.is_set():
             try:
                 if (
-                    self._can_advertise()
+                    self._announces()
                     and self.reannounce_interval > 0
                     and time.monotonic() - self._last_announce >= self.reannounce_interval
                 ):
@@ -800,6 +854,7 @@ class LinkLocalMdns:
     def _forget_locked(self, svc_name: str) -> list[str]:
         """Drop a service instance; the instance ID in a list if it was a peer of ours."""
         self._srvs.pop(svc_name, None)
+        self._spelling.pop(svc_name, None)
         self._expires.pop(("srv", svc_name), None)
         self._txts.pop(svc_name, None)
         self._expires.pop(("txt", svc_name), None)
@@ -829,7 +884,7 @@ class LinkLocalMdns:
 
     def _reply_if_asked(self, parsed: ParsedMdnsPacket, src_addr: tuple) -> None:
         with self._lock:
-            wanted = {n for svc_t, full_i, _ in self._extra_announcements for n in (svc_t, full_i)}
+            wanted = {n for e in self._extras for n in (e.service_type, e.full_name, e.host)}
         if self._can_advertise():
             wanted |= {SHARE_SERVICE, f"{self.instance_id}.{SHARE_SERVICE}".lower(),
                        f"{self.host_label}.local.".lower()}
@@ -864,6 +919,8 @@ class LinkLocalMdns:
                     gone += self._forget_locked(svc_name)
                 elif port > 0:
                     self._keep("srv", self._srvs, svc_name, (host_name, port), ttl)
+                    if svc_name in self._srvs:
+                        self._spelling[svc_name] = parsed.spelling[svc_name]
                     if host_name not in self._hosts and host_name not in self._hosts_v4:
                         questions.append((host_name, TYPE_AAAA))
             for svc_name, (txt_map, ttl) in parsed.txts.items():
@@ -897,6 +954,7 @@ class LinkLocalMdns:
                     known_ipv4=self._hosts_v4,
                     known_srvs=self._srvs,
                     known_txts=self._txts,
+                    known_spelling=self._spelling,
                 ):
                     if rec.full_name in heard and rec.full_name in self._srvs:
                         self._services[rec.full_name] = rec
