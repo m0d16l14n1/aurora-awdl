@@ -9,8 +9,8 @@ Provides two interoperable layers:
      or `.webloc` files) -> desktop clipboard + optional browser open.
    - Outgoing URL handoff to iPhone/iPad/Mac by sending a `.webloc` bookmark over AWDL.
 2. Peer-to-peer Linux <-> Linux Handoff & Universal Clipboard over AWDL (`_aurora-handoff._tcp.local.`):
-   - Syncs UTF-8 clipboard snippets and active URLs over TLS on `awdl0` with optional
-     shared passphrase authentication and loop suppression.
+   - Syncs UTF-8 clipboard snippets and active URLs over TLS on `awdl0` between computers that
+     prove to each other that they know the same passphrase, with loop suppression.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Callable, Optional
+from typing import BinaryIO, Callable, Optional
 
 from .awdl import ensure_interface_up, ensure_peer_neighbor
 from .ble import (
@@ -65,7 +65,8 @@ def get_clipboard_text() -> str:
     ):
         if shutil.which(cmd[0]):
             try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=2, check=False)
+                proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
+                                      timeout=2, check=False)
                 if proc.returncode == 0:
                     return proc.stdout
             except (OSError, subprocess.SubprocessError):
@@ -260,10 +261,43 @@ class ContinuityMonitor:
 # ---------------------------------------------------------------- AWDL peer-to-peer Handoff & Clipboard
 
 
-def _sign_message(payload_bytes: bytes, secret: str) -> str:
-    if not secret:
-        return ""
-    return hmac.new(secret.encode("utf-8"), payload_bytes, hashlib.sha256).hexdigest()
+# The conversation, one JSON object a line, inside TLS:
+#   sender:   {"nonce"}
+#   receiver: {"nonce", "proof"}    the sender says nothing more to one that can't prove itself
+#   sender:   {"payload", "proof"}
+# A proof covers both nonces (it is no use a second time) and the certificate this connection is
+# encrypted with (it is no use to somebody in the middle, whose certificate is another one).
+PROTOCOL = "2"
+_MAX_LINE = MAX_CLIPBOARD_BYTES * 6 + 4096  # a character may take six bytes in JSON
+
+
+def _passphrase_key(passphrase: str) -> bytes:
+    """Slow on purpose: a stranger can ask for a proof and then try passphrases against it."""
+    return hashlib.scrypt(passphrase.encode("utf-8"), salt=b"aurora-handoff-2", n=2**14, r=8, p=1)
+
+
+def _proof(key: bytes, who: str, nonces: tuple[str, str], cert: bytes, payload: bytes = b"") -> str:
+    parts = (who.encode(), nonces[0].encode(), nonces[1].encode(), hashlib.sha256(cert).digest(), payload)
+    msg = b"".join(len(part).to_bytes(4, "big") + part for part in parts)
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def _payload_bytes(payload: dict) -> bytes:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _write_line(tls: ssl.SSLSocket, value: dict) -> None:
+    tls.sendall(json.dumps(value).encode("utf-8") + b"\n")
+
+
+def _read_line(lines: BinaryIO, limit: int = 4096) -> dict:
+    line = lines.readline(limit + 1)
+    if not line.endswith(b"\n"):
+        raise ValueError("the message is cut off or too long")
+    value = json.loads(line)
+    if not isinstance(value, dict):
+        raise ValueError("not a message of ours")
+    return value
 
 
 class HandoffPeerService:
@@ -281,9 +315,12 @@ class HandoffPeerService:
         poll_clipboard: bool = True,
     ) -> None:
         self.ifname = ifname
+        if not passphrase:
+            # Anyone can announce this service: without one, every stranger nearby gets what is copied
+            raise ValueError("a passphrase is needed, the same on both computers")
         self.name = name or socket.gethostname()
         self.port = port
-        self.passphrase = passphrase
+        self._key = _passphrase_key(passphrase)
         self.cert_dir = cert_dir
         self.on_clipboard = on_clipboard
         self.on_url = on_url
@@ -294,8 +331,6 @@ class HandoffPeerService:
         self._tmp_cert: Optional[tempfile.TemporaryDirectory] = None
         self._sock: Optional[socket.socket] = None
         self._mdns: Optional[LinkLocalMdns] = None
-        self._peers: dict[str, ServiceRecord] = {}
-        self._lock = threading.Lock()
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._last_clip_hash = ""
@@ -313,6 +348,7 @@ class HandoffPeerService:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(str(cert_path), str(key_path))
+        self._cert = ssl.PEM_cert_to_DER_cert(cert_path.read_text(encoding="ascii"))
 
         srv = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -342,7 +378,7 @@ class HandoffPeerService:
             HANDOFF_SERVICE,
             self.instance_id,
             self.actual_port,
-            txt={"name": self.name, "auth": "1" if self.passphrase else "0", "v": "1"},
+            txt={"name": self.name, "auth": "1", "v": PROTOCOL},
         )
         self._mdns.start()
 
@@ -377,19 +413,16 @@ class HandoffPeerService:
             self._tmp_cert = None
 
     def peers(self) -> list[ServiceRecord]:
-        with self._lock:
-            return list(self._peers.values())
+        """The other computers that are there now, the ones heard last first."""
+        mdns = self._mdns
+        found = [] if mdns is None else [
+            rec for rec in mdns.services(HANDOFF_SERVICE)
+            if rec.instance != self.instance_id and rec.txt.get("v") == PROTOCOL]
+        return sorted(found, key=lambda rec: rec.last_seen, reverse=True)[:MAX_PEERS]
 
     def _on_service(self, rec: ServiceRecord) -> None:
-        if rec.service_type != HANDOFF_SERVICE or rec.instance == self.instance_id:
-            return
-        if rec.ipv6:
+        if rec.instance != self.instance_id and rec.ipv6:
             ensure_peer_neighbor(self._info.name, rec.ipv6)
-        with self._lock:
-            self._peers.pop(rec.instance, None)  # to the end: the one longest unheard goes first
-            self._peers[rec.instance] = rec
-            while len(self._peers) > MAX_PEERS:
-                del self._peers[next(iter(self._peers))]
 
     def _browse_loop(self) -> None:
         while not self._stop.wait(2.0):
@@ -425,30 +458,22 @@ class HandoffPeerService:
             self._free_conns.release()
 
     def _read_message(self, raw_sock: socket.socket, remote_ip: str) -> None:
+        raw_sock.settimeout(5.0)
         try:
-            raw_sock.settimeout(5.0)
-            with self._ssl_ctx.wrap_socket(raw_sock, server_side=True) as tls:
-                buf = bytearray()
-                while len(buf) < MAX_CLIPBOARD_BYTES + 4096:
-                    chunk = tls.recv(65536)
-                    if not chunk:
-                        break
-                    buf.extend(chunk)
-                msg = json.loads(buf.decode("utf-8"))
-        except Exception as exc:
+            with self._ssl_ctx.wrap_socket(raw_sock, server_side=True) as tls, tls.makefile("rb") as lines:
+                nonces = (str(_read_line(lines).get("nonce", "")), secrets.token_hex(16))
+                _write_line(tls, {"nonce": nonces[1], "proof": _proof(self._key, "receiver", nonces, self._cert)})
+                msg = _read_line(lines, _MAX_LINE)
+        except (OSError, ValueError) as exc:
             LOG.debug("Handoff incoming from %s failed: %s", remote_ip, exc)
-            return
-        if not isinstance(msg, dict):
             return
         body = msg.get("payload")
         if not isinstance(body, dict):
             return
-        if self.passphrase:
-            raw_payload = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
-            expected = _sign_message(raw_payload, self.passphrase)
-            if not hmac.compare_digest(str(msg.get("sig", "")), expected):
-                LOG.warning("Handoff message from %s rejected: bad passphrase signature", remote_ip)
-                return
+        expected = _proof(self._key, "sender", nonces, self._cert, _payload_bytes(body))
+        if not hmac.compare_digest(str(msg.get("proof", "")).encode(), expected.encode()):
+            LOG.warning("Handoff message from %s rejected: it has another passphrase", remote_ip)
+            return
         sender = str(body.get("sender") or remote_ip)
         kind = str(body.get("kind") or "")
         text = str(body.get("text") or "")
@@ -473,36 +498,37 @@ class HandoffPeerService:
         if len(text.encode("utf-8")) > MAX_CLIPBOARD_BYTES:
             return 0
         payload = {"sender": self.name, "kind": kind, "text": text, "ts": int(time.time())}
-        raw_payload = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        envelope = json.dumps({
-            "payload": payload,
-            "sig": _sign_message(raw_payload, self.passphrase),
-        }).encode("utf-8")
         sent = 0
         for peer in self.peers():
             if not peer.ipv6:
                 continue
-            if self._send_envelope(peer.ipv6, peer.port, envelope):
+            if self._send_to(peer.ipv6, peer.port, payload):
                 sent += 1
         return sent
 
-    def _send_envelope(self, ipv6: str, port: int, data: bytes) -> bool:
+    def _send_to(self, ipv6: str, port: int, payload: dict) -> bool:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        raw = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-        raw.settimeout(4.0)
+        ctx.verify_mode = ssl.CERT_NONE  # the proof says who it is, and covers the certificate
         try:
-            raw.connect((ipv6, port, 0, self._info.ifindex))
-            with ctx.wrap_socket(raw, server_hostname=ipv6) as tls:
-                tls.sendall(data)
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as raw:
+                raw.settimeout(4.0)
+                raw.connect((ipv6, port, 0, self._info.ifindex))
+                with ctx.wrap_socket(raw, server_hostname=ipv6) as tls, tls.makefile("rb") as lines:
+                    cert = tls.getpeercert(binary_form=True) or b""
+                    mine = secrets.token_hex(16)
+                    _write_line(tls, {"nonce": mine})
+                    answer = _read_line(lines)
+                    nonces = (mine, str(answer.get("nonce", "")))
+                    expected = _proof(self._key, "receiver", nonces, cert)
+                    if not hmac.compare_digest(str(answer.get("proof", "")).encode(), expected.encode()):
+                        LOG.warning("%s has another passphrase: nothing sent", ipv6)
+                        return False
+                    _write_line(tls, {"payload": payload, "proof": _proof(
+                        self._key, "sender", nonces, cert, _payload_bytes(payload))})
             return True
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             LOG.debug("Handoff send to [%s]:%d failed: %s", ipv6, port, exc)
-            try:
-                raw.close()
-            except OSError:
-                pass
             return False
 
     def _clipboard_loop(self) -> None:
