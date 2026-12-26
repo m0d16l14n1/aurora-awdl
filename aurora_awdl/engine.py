@@ -28,6 +28,7 @@ import hashlib
 import itertools
 import logging
 from pathlib import Path
+import re
 import shutil
 import socket
 import tempfile
@@ -51,7 +52,7 @@ from .ble import (
 from .continuity import build_webloc_bytes, extract_handoff_items, parse_webloc_bytes
 from .http_proto import ShareClient, ShareServer, IncomingOffer
 from .mdns import ASQUIC_SERVICE, DEFAULT_SHARE_FLAGS, SharePeer, LinkLocalMdns
-from .names import clean_display_name, dns_label
+from .names import clean_display_name, dns_label, shown_name
 from .quic import ShareQuicServer, make_quic_client, quic_available
 from .trust import RECEIVE_MODES, TrustStore, own_sender_id
 from .upload import PART_PREFIX, UploadGrants, peer_key
@@ -99,6 +100,15 @@ def device_kind(model: str, name: str) -> str:
     return "computer"
 
 
+def peer_id(instance: str) -> str:
+    """What front-ends call a device: its mDNS instance if that is a plain word, as Apple's always
+    are, else a word made from it. The device chooses the instance, and it may hold anything; an ID
+    ends up on command lines and in object paths."""
+    if re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z-]{0,62}", instance):
+        return instance
+    return "x" + hashlib.sha256(instance.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
 @dataclass
 class Peer:
     """A nearby device that offers AWDL."""
@@ -124,7 +134,7 @@ class Peer:
     def as_dict(self) -> dict:
         return {
             "id": self.id,
-            "name": self.name or self.host.split(".")[0] or "Apple device",
+            "name": self.name or shown_name(self.host.split(".")[0], "Apple device"),
             "model": self.model,
             "kind": self.kind,
             "resolved": self.resolved,
@@ -153,13 +163,13 @@ class Offer:
     done: threading.Event = field(default_factory=threading.Event)
 
     def as_dict(self) -> dict:
-        files_out = [{"name": str(f.get("FileName", "")), "type": str(f.get("FileType", "")),
+        files_out = [{"name": shown_name(f.get("FileName"), limit=255), "type": str(f.get("FileType", "")),
                       "is_dir": bool(f.get("FileIsDirectory", False))} for f in self.files]
         if not files_out and self.items:
             for item in self.items:
                 label = (str(item.get("URL") or item.get("String") or item.get("Title") or "Link")
                          if isinstance(item, dict) else str(item))
-                files_out.append({"name": label[:120], "type": "public.url", "is_dir": False})
+                files_out.append({"name": shown_name(label, limit=120), "type": "public.url", "is_dir": False})
         return {
             "id": self.id,
             "sender": self.sender,
@@ -785,7 +795,8 @@ class Engine:
                 LOG.warning("Ask from %s: %d requests wait already (%d from it): declined",
                             offer.sender_name, len(self._offers), same)
                 return False
-            held = Offer(id=f"o{next(self._ids)}", sender=offer.sender_name, model=offer.sender_model,
+            held = Offer(id=f"o{next(self._ids)}", sender=shown_name(offer.sender_name, "Unknown"),
+                         model=shown_name(offer.sender_model, "Unknown"),
                          files=list(offer.files), items=list(offer.items), remote=offer.remote_addr,
                          icon=offer.icon, total_bytes=offer.total_bytes, sender_id=offer.sender_id,
                          trusted=trusted_dev is not None,
@@ -1018,13 +1029,14 @@ class Engine:
             return
         self._neighbor(peer.ipv6, register=False)
         qport = self._quic_port_of(peer.host_name)
+        pid = peer_id(peer.instance_id)
         with self._lock:
             if not self.enabled:
                 return
-            known = self._peers.get(peer.instance_id)
+            known = self._peers.get(pid)
             if known is None:
-                self._peers[peer.instance_id] = Peer(id=peer.instance_id, ipv6=peer.ipv6, port=peer.port,
-                                                     host=peer.host_name, flags=peer.flags, quic_port=qport)
+                self._peers[pid] = Peer(id=pid, ipv6=peer.ipv6, port=peer.port,
+                                        host=peer.host_name, flags=peer.flags, quic_port=qport)
                 changed = True
             else:
                 qport = qport or known.quic_port
@@ -1038,7 +1050,7 @@ class Engine:
 
     def _on_mdns_peer_gone(self, instance_id: str) -> None:
         with self._lock:
-            known = self._peers.pop(instance_id, None)
+            known = self._peers.pop(peer_id(instance_id), None)
         if known is not None:
             self._send_peers()
 
@@ -1066,8 +1078,8 @@ class Engine:
                 peer = self._peers.get(peer_id)
                 if peer is None:
                     return
-                peer.name = str(reply.get("ReceiverComputerName") or peer.name)
-                peer.model = str(reply.get("ReceiverModelName") or peer.model)
+                peer.name = shown_name(reply.get("ReceiverComputerName"), peer.name)
+                peer.model = shown_name(reply.get("ReceiverModelName"), peer.model)
                 peer.takes_files = reply.get("IsAirDropable", True) is not False
                 peer.resolved = True
                 peer.resolve_fails = 0

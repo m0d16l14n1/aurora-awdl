@@ -18,11 +18,9 @@ MAX_NAME_CHARS = 63
 _KEEP_FORMAT = {"‍", "‌"}
 
 
-def clean_display_name(name: object) -> str:
-    """The name as other devices will show it; ValueError if nothing usable is left."""
-    if not isinstance(name, str):
-        raise ValueError("The name must be text")
-    text = unicodedata.normalize("NFC", name)
+def printable(text: str) -> str:
+    """One line of text without control and formatting characters, which can hide or reorder it."""
+    text = unicodedata.normalize("NFC", text)
     out = []
     for ch in text:
         cat = unicodedata.category(ch)
@@ -34,7 +32,21 @@ def clean_display_name(name: object) -> str:
             out.append(" ")
         else:
             out.append(ch)
-    text = re.sub(r" {2,}", " ", "".join(out)).strip()
+    return re.sub(r" {2,}", " ", "".join(out)).strip()
+
+
+def shown_name(name: object, fallback: str = "", limit: int = MAX_NAME_CHARS) -> str:
+    """What another device calls itself or its files, fit to be shown: it can send anything."""
+    # Cut before cleaning too: a name may be megabytes long
+    text = printable(name[:4 * limit]) if isinstance(name, str) else ""
+    return (text if len(text) <= limit else text[:limit - 1].rstrip() + "…") or fallback
+
+
+def clean_display_name(name: object) -> str:
+    """The name as other devices will show it; ValueError if nothing usable is left."""
+    if not isinstance(name, str):
+        raise ValueError("The name must be text")
+    text = printable(name)
     if not text:
         raise ValueError("The name can’t be empty")
     if len(text) > MAX_NAME_CHARS:

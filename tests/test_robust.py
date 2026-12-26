@@ -22,7 +22,7 @@ from aurora_awdl import archive, awdl, ble, engine as engine_mod, mdns as mdns_m
 from aurora_awdl.continuity import build_webloc_bytes
 from aurora_awdl.engine import Engine, MAX_OFFERS_PER_PEER, Transfer
 from aurora_awdl.http_proto import LocalHTTPServer, ShareClient, ShareServer
-from aurora_awdl.mdns import LinkLocalMdns, build_service_announcement
+from aurora_awdl.mdns import LinkLocalMdns, SharePeer, build_service_announcement
 from aurora_awdl.upload import PART_PREFIX, IncomingUpload, UploadGrants
 
 
@@ -524,6 +524,20 @@ class EngineTests(unittest.TestCase):
         self.e._on_received_upload("u1", paths, "fe80::1")
         self.e._on_upload_end("u1", "fe80::1", True, "")
         return next(x for x in self.e.transfers() if x["id"] == tid)
+
+    def test_a_device_with_an_odd_instance(self):
+        """The instance is the device's own word: it must not reach a command line as it is."""
+        self.on()
+        for i, inst in enumerate(("0a1b2c3d4e5f", "x;touch y", "-h", "a.b", "a'b")):
+            self.e._on_mdns_peer(SharePeer(instance_id=inst, service_name="", host_name="h.local.", port=1,
+                                           ipv6=f"fe80::{i + 1}"))
+        ids = [p["id"] for p in self.e.peers()]
+        self.assertEqual(len(set(ids)), 5)
+        self.assertIn("0a1b2c3d4e5f", ids)
+        for i in ids:
+            self.assertRegex(i, r"^[0-9a-z]+$")
+        self.e._on_mdns_peer_gone("x;touch y")
+        self.assertEqual(len(self.e.peers()), 4)
 
     def test_links_that_nobody_was_asked_about(self):
         self.on()
