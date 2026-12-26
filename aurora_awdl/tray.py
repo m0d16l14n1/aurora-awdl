@@ -307,7 +307,7 @@ class Tray:
         if not st.get("available", True) or st.get("status") in ("unavailable", "error"):
             return "Active", ICON_OFF, "off", st.get("detail") or "Not available"
         if not st.get("enabled"):
-            return "Active", ICON_OFF, "off", "Off"
+            return "Active", ICON_OFF, "off", "Starting…" if st.get("status") == "starting" else "Off"
         active_xfers = self.app.tray_active_transfers() if hasattr(self.app, "tray_active_transfers") else []
         if active_xfers:
             dirs = {t.get("direction") for t in active_xfers}
@@ -327,13 +327,14 @@ class Tray:
         second, and an open menu that is replaced that often cannot be used."""
         st = self.app.tray_state()
         on = bool(st.get("enabled"))
-        usable = st.get("available", True) and st.get("status") not in ("unavailable",)
+        wanted = bool(st.get("wanted", on))
+        usable = (st.get("available", True) and st.get("status") not in ("unavailable",)) or wanted
         mode = str(st.get("receive_mode") or ("everyone" if st.get("discoverable", st.get("receiving")) else "off"))
         limited = bool(time_limit(st))
         set_mode = self.app.set_receive_mode
         items = [MenuItem("Open AWDL", self.app.show_window),
                  MenuItem(separator=True),
-                 MenuItem("AWDL", lambda: self.app.set_enabled(not on), check=on, enabled=bool(usable))]
+                 MenuItem("AWDL", lambda: self.app.set_enabled(not wanted), check=wanted, enabled=bool(usable))]
         items += [
             MenuItem("Receiving: Off", lambda: set_mode("off"), check=(mode == "off"), enabled=on),
             MenuItem("Receiving: Known Devices Only", lambda: set_mode("contacts"), check=(mode == "contacts"), enabled=on),

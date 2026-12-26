@@ -193,7 +193,9 @@ transfer, with MAC addresses removed. Leave out file names and device names.
     colored icon via `StatusNotifierItem` `IconPixmap` and a full dbusmenu.
 - **System service (`aurora-awdld`):** runs as root on the system bus (`org.aurora.Awdl1`, polkit
   action `org.aurora.awdl.use`), receives files via user-owned `mover.py` into `~/Downloads`, and
-  persists state in `/var/lib/aurora-awdl/{state,trusted}.json`.
+  persists state in `/var/lib/aurora-awdl/{state,trusted}.json`. AWDL stays on until it is
+  turned off: after a start that failed, or when `awdl0` is lost, it starts again by itself. While
+  files are on their way the computer does not fall asleep on its own.
 
 ## Shared clipboard
 

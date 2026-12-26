@@ -381,6 +381,20 @@ def interface_admin_up(ifname: str = "awdl0") -> bool:
         return False
 
 
+def link_state(ifname: str = "awdl0") -> tuple[int, bool, bool]:
+    """(interface index, administratively up, has a carrier); index 0: there is no such interface."""
+    try:
+        index = socket.if_nametoindex(ifname)
+    except OSError:
+        return 0, False, False
+    up = interface_admin_up(ifname)
+    try:
+        carrier = Path(f"/sys/class/net/{ifname}/carrier").read_text().strip() == "1"
+    except OSError:  # as it answers for an interface that is down
+        carrier = False
+    return index, up, carrier
+
+
 def _set_ipv6_disabled(ifname: str, disabled: bool) -> None:
     try:
         Path(f"/proc/sys/net/ipv6/conf/{ifname}/disable_ipv6").write_text("1" if disabled else "0")

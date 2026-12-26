@@ -392,13 +392,15 @@ class EngineTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         d = Path(self.tmp.name)
         self.calls = []
-        info = SimpleNamespace(name="lo", ifindex=0, mac="02:00:00:00:00:01", ipv6_link_local="::1", is_up=True)
+        info = SimpleNamespace(name="lo", ifindex=1, mac="02:00:00:00:00:01", ipv6_link_local="::1", is_up=True)
         self.quiet = lambda *a, **k: None
+        self.link = (info.ifindex, True, True)
         for name, fake in {
             "get_interface_info": lambda *a, **k: info,
             "quiet_start": lambda *a, **k: self.quiet(*a, **k),
             "ensure_interface_up": lambda *a, **k: info,
             "bring_interface_down": lambda *a, **k: self.calls.append("down"),
+            "link_state": lambda *a, **k: self.link,
             "set_awdl_arpa": lambda *a, **k: None,
             "set_awdl_service_tlvs": lambda *a, **k: None,
             "clear_awdl_service_tlvs": lambda *a, **k: None,
@@ -449,6 +451,57 @@ class EngineTests(unittest.TestCase):
         self.assertIn("down", self.calls)
         self.fake_mdns.return_value.start.side_effect = None
         self.on()
+
+    def test_a_failed_start_is_tried_again(self):
+        """The radio was busy, or the port: nobody should have to notice and press the button again."""
+        with mock.patch.object(engine_mod, "RETRY_AFTER", (0.1, 0.1, 30)):
+            self.fake_mdns.return_value.start.side_effect = [OSError("busy"), OSError("busy"), None]
+            self.e.set_enabled(True)
+            wait_for(lambda: self.e.enabled, "AWDL to be on")
+            self.assertEqual([v["status"] for k, v in self.events if k == "state"],
+                             ["starting", "error"] * 2 + ["starting", "on"])
+            # turned off between two tries, it stays off
+            self.e.set_enabled(False)
+            self.fake_mdns.return_value.start.side_effect = OSError("busy")
+            self.e.set_enabled(True)
+            wait_for(lambda: self.e.status == "error", "the error")
+            self.assertTrue(self.e.state()["wanted"])
+            self.e.set_enabled(False)
+            time.sleep(0.3)
+            self.assertEqual((self.e.status, self.e.starting, self.e.state()["wanted"]), ("off", False, False))
+
+    def test_waits_for_the_interface(self):
+        with mock.patch.object(engine_mod, "LINK_CHECK", 0.05):
+            with mock.patch.object(awdl, "get_interface_info", lambda *a, **k: None):
+                self.e.set_enabled(True)
+                self.assertEqual((self.e.status, self.e.state()["wanted"]), ("unavailable", True))
+                time.sleep(0.2)
+                self.assertEqual(len(self.events), 1)  # and says so once
+            wait_for(lambda: self.e.enabled, "AWDL to be on")
+
+    def test_starts_again_when_the_interface_is_lost(self):
+        good = self.link
+        with mock.patch.object(engine_mod, "LINK_CHECK", 0.0), mock.patch.object(self.e, "_loop"):
+            for bad in ((0, False, False), (good[0] + 1, True, True), (good[0], False, False), (good[0], True, False)):
+                self.on()
+                first = self.e._server
+                self.e._last_link_check = self.e._last_query = self.e._last_poll = 0.0
+                for self.link in [bad] * (engine_mod.LINK_CHECKS_BAD - 1) + [good, bad]:  # a moment is nothing
+                    self.e._tick()
+                self.assertEqual((self.e._server, self.e.status), (first, "on"))
+                for _ in range(engine_mod.LINK_CHECKS_BAD - 1):
+                    self.e._tick()
+                wait_for(lambda: self.e.enabled and self.e._server not in (None, first), f"a new start after {bad}")
+                self.e.set_enabled(False)
+
+    def test_a_cancelled_start_leaves_the_next_one_alone(self):
+        self.on()
+        old = threading.Event()
+        old.set()
+        self.e._start(old)
+        self.assertTrue(self.e._start_once(old))
+        self.assertTrue(self.e.enabled)
+        self.assertEqual(self.calls, [])
 
     def test_error_after_it_was_on(self):
         self.e.set_receive_mode("everyone")
