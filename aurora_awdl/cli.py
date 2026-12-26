@@ -387,7 +387,7 @@ def cmd_discover(args: argparse.Namespace) -> int:
     )
     mdns.start()
     try:
-        deadline = time.monotonic() + args.timeout
+        deadline = time.monotonic() + (10.0 if args.timeout is None else args.timeout)
         while time.monotonic() < deadline:
             mdns.send_query()
             time.sleep(1.0)
@@ -1011,7 +1011,9 @@ def build_parser() -> argparse.ArgumentParser:
                              'name; "random": a new UUID for this run)')
 
     p_disc = sub.add_parser("discover", help="List the devices nearby")
-    p_disc.add_argument("-t", "--timeout", type=float, default=6.0, help="How long to look, in seconds (default: 6)")
+    p_disc.add_argument("-t", "--timeout", type=float, default=None,
+                        help="How long to look, in seconds (default: until nobody new answers, at most 20 "
+                             "for the first device; without the service 10)")
     alone = _without_service(p_disc)
     alone.add_argument("--hci", type=int, default=0, help="Bluetooth adapter index for BLE wake")
     alone.add_argument("--no-ble", action="store_true", help="Do not transmit BLE proximity wake")

@@ -673,6 +673,90 @@ class EngineTests(unittest.TestCase):
         self.e.shutdown()  # waits for it
         self.assertEqual([x["state"] for x in self.e.transfers()], ["done"])
 
+    @staticmethod
+    def phone_at(port):
+        return SharePeer(instance_id="abc", service_name="abc._airdrop._tcp.local.", host_name="iphone.local.",
+                         ipv6="::1", port=port, flags=1)
+
+    def sending_to(self, phone, wait=0.02, patience=5.0):
+        """Send a file to @phone, a function called with the port and on_asking for every try."""
+        class Client:
+            def __init__(self, ipv6, port, **_):
+                self.port = port
+
+            def send_files(self, _paths, on_asking, progress):
+                phone(self.port, on_asking)
+
+            def abort(self):
+                pass
+            close = abort
+        for name, value in (("ShareClient", Client), ("REFUSED_AGAIN", wait), ("REFUSED_FOR", patience)):
+            p = mock.patch.object(engine_mod, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.on()
+        self.e._on_mdns_peer(self.phone_at(8770))
+        f = Path(self.tmp.name) / "f"
+        f.write_text("x")
+        return self.e.send(self.e.peers()[0]["id"], [f])
+
+    def ended(self, tid):
+        return wait_for(lambda: [t for t in self.e.transfers() if t["id"] == tid and t["state"] not in
+                                 ("waiting", "sending")], "it to end")[0]
+
+    REFUSED = OSError("TCP connect to port 8770 failed after 0.3 s: [Errno 111] Connection refused")
+
+    def test_a_phone_that_is_still_waking_up(self):
+        """It is in the list already, but refuses connections until its receiver runs, on a new port here."""
+        ports = []
+
+        def phone(port, _asking):
+            ports.append(port)
+            if len(ports) == 3:
+                self.e._on_mdns_peer_gone("abc")
+                self.e._on_mdns_peer(self.phone_at(8771))
+            if port == 8770:
+                raise self.REFUSED
+        t = self.ended(self.sending_to(phone))
+        self.assertEqual((t["state"], t["error"], ports), ("done", "", [8770] * 3 + [8771]))
+
+    def test_a_phone_that_keeps_refusing(self):
+        tries = []
+
+        def phone(*_):
+            tries.append(1)
+            raise self.REFUSED
+        t = self.ended(self.sending_to(phone, patience=0.2))
+        self.assertEqual(t["state"], "failed")
+        self.assertIn("Everyone for 10 Minutes", t["error"])
+        self.assertGreater(len(tries), 2)
+
+    def test_no_second_question(self):
+        """Refused after the person at the other end was asked: once is enough."""
+        tries = []
+
+        def phone(_port, asking):
+            tries.append(1)
+            asking({})
+            raise self.REFUSED
+        self.assertEqual(self.ended(self.sending_to(phone))["state"], "failed")
+        self.assertEqual(len(tries), 1)
+
+    def test_cancel_and_off_while_a_phone_refuses(self):
+        for stop in (self.e.cancel, lambda _tid: self.e.set_enabled(False)):
+            tries = []
+
+            def phone(*_):
+                tries.append(1)
+                raise self.REFUSED
+            tid = self.sending_to(phone, wait=0.3)
+            wait_for(lambda: tries, "the first try")
+            t0 = time.monotonic()
+            stop(tid)
+            self.assertIn(self.ended(tid)["state"], ("cancelled", "failed"))
+            self.assertLess(time.monotonic() - t0, 2)
+            self.assertEqual(len(tries), 1)
+
     def test_history_is_bounded(self):
         with self.e._lock:
             for i in range(engine_mod.KEEP_FINISHED + 30):

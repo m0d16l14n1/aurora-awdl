@@ -77,6 +77,9 @@ MAX_WEBLOC = 64 * 1024
 SAVE_ON_EXIT = 10.0
 # seconds; a device that has something to paste says so for two minutes
 COPY_REPEATS = 150.0
+# An iPhone that has just been woken shows up in the list some seconds before it takes connections.
+REFUSED_FOR = 12.0  # seconds: so long a device may refuse us before we give up
+REFUSED_AGAIN = 1.2
 # After a start that failed: how long until the next try, the last one from then on
 RETRY_AFTER = (10.0, 30.0, 60.0, 120.0, 300.0)
 LINK_CHECK = 2.0  # seconds between looks at the interface
@@ -1260,17 +1263,23 @@ class Engine:
             self._neighbor(peer.ipv6, register=False)
             # HTTPS first. It is the faster of the two (the kernel's TCP against QUIC in Python), and
             # an Apple device takes HTTP/3 only from devices it is paired with.
+            stop, give_up = self._stop, time.monotonic() + REFUSED_FOR
             try:
-                try:
-                    _try("https")
-                except OSError as exc:
-                    if asked or t.cancelled or "Connection refused" not in str(exc):
-                        raise
+                while True:
+                    try:
+                        _try("https")
+                        break
+                    except OSError as exc:
+                        if (asked or t.cancelled or stop.is_set() or "Connection refused" not in str(exc)
+                                or time.monotonic() >= give_up):
+                            raise
+                        LOG.info("%s takes no connections yet: trying again", t.peer)
                     mdns = self._mdns
                     if mdns is not None:
                         mdns.send_query()  # it may have moved to another port
-                    self._stop.wait(1.2)
-                    _try("https")
+                    stop.wait(REFUSED_AGAIN)
+                    with self._lock:
+                        peer = self._peers.get(peer.id, peer)  # a new entry if it left the list and came back
             except PermissionError:
                 raise
             except Exception as exc:

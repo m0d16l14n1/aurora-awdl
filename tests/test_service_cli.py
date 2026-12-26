@@ -6,6 +6,7 @@ import io
 from pathlib import Path
 import re
 import shlex
+import time
 import unittest
 from unittest import mock
 
@@ -59,6 +60,28 @@ class WhichDeviceTests(unittest.TestCase):
         self.assertEqual(matching(near, "id-Büro"), [MAC])
         self.assertEqual(matching(near, ""), near)
         self.assertEqual(matching(near, "Otto"), [])
+
+    def test_the_list_waits_for_a_device_that_wakes_up(self):
+        class Slow(FakeService):
+            looks = 0
+
+            def call(self, method, *_):
+                self.looks += method == "GetPeers"
+                return [p for i, p in enumerate(self.peers) if self.looks > 3 * (i + 1)] if method == "GetPeers" else None
+
+            def pause(self):
+                time.sleep(0.01)
+        for look, settle, seconds, want in ((5, 0.2, None, ["Anna", "Büro"]), (0.02, 0.2, None, []),
+                                            (5, 0, None, ["Anna"]), (0, 0, 0.2, ["Anna", "Büro"])):
+            out, err = io.StringIO(), io.StringIO()
+            with self.subTest(look=look, settle=settle, seconds=seconds), \
+                    mock.patch.object(service_cli, "LOOK_SECONDS", look), \
+                    mock.patch.object(service_cli, "LIST_SETTLE_SECONDS", settle), \
+                    mock.patch.object(service_cli, "wait_until_on"), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                service_cli.discover(Slow(ANNA, MAC), seconds)
+                self.assertEqual([line.split()[0] for line in out.getvalue().splitlines()], want)
+                self.assertEqual("No devices found" in err.getvalue(), not want)
 
     def test_find(self):
         def never(_fits):
