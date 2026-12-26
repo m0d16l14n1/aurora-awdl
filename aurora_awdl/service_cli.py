@@ -24,6 +24,8 @@ from .names import RECEIVE_NAMES, time_limit
 
 START_SECONDS = 45.0  # AWDL keeps quiet for a while when it starts
 SETTLE_SECONDS = 2.0  # after the first device: the others answer a little later
+LOOK_SECONDS = 20.0  # an iPhone has to be woken first, which alone can take 10 s
+LIST_SETTLE_SECONDS = 5.0  # the list is complete if nobody new answers for so long
 TICK = 0.1
 
 
@@ -161,16 +163,21 @@ def describe(peer: dict) -> str:
     return peer["name"] + (f"  ({kind})" if kind else "")
 
 
-def discover(svc: Service, seconds: float) -> int:
-    """Print the devices nearby, each as soon as it answers."""
+def discover(svc: Service, seconds: Optional[float] = None) -> int:
+    """Print the devices nearby, each as soon as it answers.
+
+    For @seconds, or without: until nobody new answers any more, LOOK_SECONDS if nobody does at all.
+    """
     wait_until_on(svc)
     svc.call("Browse", "(b)", True)  # until we leave the bus
     told: set[str] = set()
-    end = time.monotonic() + seconds
+    end = time.monotonic() + (LOOK_SECONDS if seconds is None else seconds)
     while time.monotonic() < end:
         for p in svc.call("GetPeers"):
             if p["resolved"] and p["id"] not in told:
                 told.add(p["id"])
+                if seconds is None:
+                    end = time.monotonic() + LIST_SETTLE_SECONDS
                 print(describe(p) + ("" if p["takes_files"] else "  takes no files now"), flush=True)
         svc.pause()
     if not told:
