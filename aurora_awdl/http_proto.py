@@ -296,7 +296,9 @@ AFTER_UPLOAD_IDLE_TIMEOUT = 30.0
 # After answering an upload early, how long the end of its body may still take to arrive.
 UPLOAD_TAIL_WAIT = 5.0
 MAX_BODY = DEFAULT_MAX_EXTRACT_BYTES
-MAX_META_BODY = 32 * 1024 * 1024  # 32 MiB cap for /Discover and /Ask plists
+# For the plists of /Discover and /Ask, which are kept in memory. The largest hold a preview picture
+# and the names of thousands of files: a few MB.
+MAX_META_BODY = 16 * 1024 * 1024
 MAX_CHUNK_LINE = 8192
 
 

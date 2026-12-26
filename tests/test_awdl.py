@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import gzip
 import io
 import json
@@ -1002,6 +1004,68 @@ class QuicTransferLoopback(unittest.TestCase):
             self.assertFalse(kept[0]["stream_ended"])
             self.assertEqual(kept[0]["body_len"], 14)
             self.assertTrue((root / "h3" / "qlog").is_dir())
+
+    @contextlib.contextmanager
+    def _quic_server(self):
+        from aurora_awdl.quic import ShareQuicServer, quic_available
+        if not quic_available():
+            self.skipTest("aioquic not installed")
+        from aurora_awdl.http_proto import generate_self_signed_cert
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cert, key = generate_self_signed_cert(root / "tls", "R")
+            ctx = SimpleNamespace(computer_name="R", model_name="MacBookAir", receive_dir=root / "recv",
+                                  ask_callback=lambda o: True, on_received=None, keep_failed_dir=None)
+            server = ShareQuicServer("::1", "lo", 0, cert, key, ctx)
+            server.start()
+            try:
+                yield server
+            finally:
+                server.stop()
+
+    def test_one_peer_can_not_take_every_connection(self) -> None:
+        from aurora_awdl import quic
+        with mock.patch.object(quic, "QUIC_MAX_PER_PEER", 2), self._quic_server() as server:
+            first, second = (quic.H3Session("::1", "lo", server.actual_port) for _ in range(2))
+            try:
+                with self.assertRaises((TimeoutError, OSError)):
+                    quic.H3Session("::1", "lo", server.actual_port, connect_timeout=1.0)
+                self.assertEqual(len(set(server._server._protocols.values())), 2)
+                first.close()
+                deadline = time.monotonic() + 10  # it is counted until the end of its closing time
+                while len(set(server._server._protocols.values())) > 1 and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                quic.H3Session("::1", "lo", server.actual_port).close()
+            finally:
+                first.close()
+                second.close()
+
+    def test_what_one_connection_keeps_in_memory(self) -> None:
+        """Many half-sent requests together get no more than one large one does."""
+        from aurora_awdl import quic
+        with mock.patch.object(quic, "_META_BODY_LIMIT", 1000), self._quic_server() as server:
+            sess = quic.H3Session("::1", "lo", server.actual_port)
+            try:
+                c = sess._client
+
+                async def half(size: int) -> None:
+                    sid = c._quic.get_next_available_stream_id()
+                    c._waiters[sid] = asyncio.get_running_loop().create_future()
+                    c._http.send_headers(sid, [(b":method", b"POST"), (b":scheme", b"https"),
+                                               (b":authority", b"x"), (b":path", b"/Discover")])
+                    c._http.send_data(sid, bytes(size), end_stream=False)
+                    c.transmit()
+                    return c._waiters[sid]
+
+                waiting = [sess._call(half(600), 5.0) for _ in range(2)]
+                deadline = time.monotonic() + 5
+                while not waiting[1].done() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual([w.done() for w in waiting], [False, True])
+                headers = dict(waiting[1].result()[0])
+                self.assertEqual(headers.get(b":status", headers.get(":status")), b"413")
+            finally:
+                sess.close()
 
 
 if __name__ == "__main__":
