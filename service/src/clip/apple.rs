@@ -12,8 +12,10 @@
 //! The other direction is not possible this way: an Apple device asks only devices that its account knows.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
 use std::fs;
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,9 +26,10 @@ use std::time::Duration;
 use indexmap::IndexMap;
 use rustls::ClientConfig;
 
-use super::copy::{Content, HTML, RTF, Shelf};
-use super::data::{files_content, image_content, mark_secret, text_content};
+use super::copy::{Content, Data, HTML, RTF, Shelf};
+use super::data::{URI_LIST, files_content, image_content, mark_secret, paths_of, text_content};
 use super::pair::der;
+use super::wayland::SILENCE;
 use super::{Board, Latest, Told, now, private_dir, replace_private};
 use crate::cert::{Cert, write_private};
 use crate::companion::bulk::{Fetch, Note};
@@ -247,6 +250,64 @@ struct Copied {
     /// "text", "picture", the name of a file, "2 files"
     what: String,
     text: Option<String>,
+    files: Vec<PathBuf>,
+    /// Where they are
+    folder: Folder,
+}
+
+/// The folder of files that were fetched. It goes unless they get to the clipboard.
+#[derive(Default)]
+struct Folder(Option<PathBuf>);
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        if let Some(folder) = &self.0 {
+            let _ = fs::remove_dir_all(folder);
+        }
+    }
+}
+
+/// The same names with the same in them. `ours`: we have put the first ones there. If they are still on the device
+/// that they came from, they are not fetched for this.
+fn same_files(here: &[PathBuf], new: &[PathBuf], ours: bool) -> bool {
+    fn same(here: &Path, new: &Path, ours: bool) -> std::io::Result<bool> {
+        let (a, b) = (fs::metadata(here)?, fs::metadata(new)?);
+        if here.file_name() != new.file_name() || !a.is_file() || a.len() != b.len() {
+            return Ok(false);
+        }
+        if ours && is_mounted(here) {
+            return Ok(true);
+        }
+        let (mut a, mut b, mut left) = (fs::File::open(here)?, fs::File::open(new)?, a.len());
+        let (mut x, mut y) = (vec![0; 64 << 10], vec![0; 64 << 10]);
+        while left > 0 {
+            let n = left.min(x.len() as u64) as usize;
+            a.read_exact(&mut x[..n])?;
+            b.read_exact(&mut y[..n])?;
+            if x[..n] != y[..n] {
+                return Ok(false);
+            }
+            left -= n as u64;
+        }
+        Ok(true)
+    }
+    let sorted = |files: &[PathBuf]| {
+        let mut files = files.to_vec();
+        files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+        files
+    };
+    here.len() == new.len() && sorted(here).iter().zip(sorted(new)).all(|(a, b)| same(a, &b, ours).unwrap_or(false))
+}
+
+/// It is on a file system that a program makes, as `mount` does
+fn is_mounted(path: &Path) -> bool {
+    const FUSE: i64 = 0x6573_5546;
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else { return false };
+    // SAFETY: the path ends with a zero, and the other pointer leads to a statfs, which may be all zeros
+    unsafe {
+        let mut about: libc::statfs = std::mem::zeroed();
+        libc::statfs(path.as_ptr(), &mut about) == 0 && about.f_type as i64 == FUSE
+    }
 }
 
 /// None if there is nothing for us. The files have been fetched already.
@@ -255,9 +316,9 @@ fn read_copy(board: &Pasteboard, files: &[PathBuf]) -> Option<Copied> {
         [] => read_contents(board),
         [one] => {
             let name = shown(&one.file_name().unwrap_or_default().to_string_lossy(), "file", 63);
-            Copied { content: files_content(files, true, false), what: name, text: None }
+            Copied { content: files_content(files, true, false), what: name, text: None, files: files.into(), folder: Folder::default() }
         }
-        all => Copied { content: files_content(all, true, false), what: format!("{} files", all.len()), text: None },
+        all => Copied { content: files_content(all, true, false), what: format!("{} files", all.len()), text: None, files: all.into(), folder: Folder::default() },
     };
     if out.content.is_empty() {
         return None;
@@ -291,7 +352,7 @@ fn read_contents(board: &Pasteboard) -> Copied {
             content.extend([RTF, "application/rtf"].map(|mime| (mime.to_string(), rtf.clone().into())));
         }
     }
-    Copied { content, what: what.into(), text }
+    Copied { content, what: what.into(), text, files: Vec::new(), folder: Folder::default() }
 }
 
 fn decode(uti: &str, raw: &[u8]) -> String {
@@ -575,11 +636,24 @@ impl Shared {
         if self.state.hold().denied.contains(id) { Some(false) } else { allowed(&self.folder).contains_key(id).then_some(true) }
     }
 
-    /// The same text is on the clipboard already: it went from here to there.
+    /// The same is on the clipboard already: it went from here to there, or came another way. What is here may be
+    /// more than what comes back: a program's own form of it, or the files themselves.
     fn is_here(&self, copy: &Copied) -> bool {
-        let Some(text) = copy.text.as_ref().filter(|text| text.len() <= MAX_ECHO) else { return false };
         let there = self.board.selection();
-        !there.mimes.is_empty() && self.board.read_text(&there, MAX_ECHO).as_ref() == Some(text)
+        if there.mimes.is_empty() {
+            return false;
+        }
+        if let Some(text) = &copy.text {
+            return text.len() <= MAX_ECHO && self.board.read_text(&there, MAX_ECHO).as_ref() == Some(text);
+        }
+        let read = |mime, most| if there.has(mime) { self.board.read(&there, mime, most, SILENCE) } else { None };
+        if !copy.files.is_empty() {
+            return read(URI_LIST, MAX_ECHO).is_some_and(|list| same_files(&paths_of(&list), &copy.files, there.token().is_some()));
+        }
+        PICTURES.iter().any(|(_, mime)| match copy.content.get(*mime) {
+            Some(Data::Ready(raw)) => read(mime, raw.len()).as_ref() == Some(&**raw),
+            _ => false,
+        })
     }
 
     fn run(&self) -> Option<Arc<Run>> {
@@ -783,21 +857,25 @@ impl Talk<'_> {
         };
         let at = self.fresh.as_ref().map_or(asked, |fresh| fresh.at);
         let mut put = None;
-        if let Some(copy) = copy {
+        if let Some(mut copy) = copy {
             let _one = shared.one.hold();
             if device.stop.is_set() {
                 return Err(Fault::Stopped);
             }
             if !shared.is_here(&copy) {
                 match shared.latest.put(at, || shared.board.offer(copy.content)) {
-                    Ok(there) => put = there.map(|_| copy.what),
+                    Ok(Some(_)) => {
+                        put = Some(copy.what);
+                        copy.folder.0 = None;
+                        shared.shelf.prune();
+                    }
+                    Ok(None) => {}
                     Err(e) => {
                         // It will be tried again: this is not marked as done
                         log::warn!("What was copied on {name}: {e}");
                         return Ok(());
                     }
                 }
-                shared.shelf.prune();
             }
         }
         self.fresh = None;
@@ -836,16 +914,31 @@ impl Talk<'_> {
             Ok(note) => note,
             Err(e) => return useless(&e),
         };
-        let way = self.device.about.hold().ways[0].clone();
-        let copy = shared.shelf.new_box().map_err(Fault::from).and_then(|folder| {
-            let fetch = Fetch { tls: tls.clone(), folder: &folder, most: MAX_FETCH, room: &|size| shared.shelf.room(size), stop: &self.device.fetch };
-            let to = shared.look.stream(&note.name, &way).ok_or_else(|| Error::bad("the contents are not where they should be"));
-            let copy = to.map_err(Fault::from).and_then(|to| fetch.run(board, &note, to)).map(|got| (read_copy(&got.board, &got.files), got.missing));
-            if !matches!(copy, Ok((Some(_), _))) {
-                let _ = fs::remove_dir_all(&folder);
+        let ways = self.device.about.hold().ways.clone();
+        let mut copy = Err(Error::bad("no way to it").into());
+        for way in &ways {
+            if self.device.stop.is_set() {
+                return Err(Fault::Stopped);
             }
-            copy
-        });
+            copy = shared.shelf.new_box().map_err(Fault::from).and_then(|folder| {
+                let mut its = Folder(Some(folder.clone()));
+                let fetch = Fetch { tls: tls.clone(), folder: &folder, most: MAX_FETCH, room: &|size| shared.shelf.room(size), stop: &self.device.fetch };
+                let to = shared.look.stream(&note.name, way).ok_or_else(|| Error::bad("the contents are not where they should be"))?;
+                let got = fetch.run(board, &note, to)?;
+                let copy = read_copy(&got.board, &got.files).map(|mut copy| {
+                    if !copy.files.is_empty() {
+                        copy.folder = std::mem::take(&mut its); // else there is nothing in it
+                    }
+                    copy
+                });
+                Ok((copy, got.missing))
+            });
+            // It may be in reach over one of them only
+            match &copy {
+                Err(Fault::Other(e)) => log::debug!("{who}, {}: {e}", if way.awdl { "over AWDL" } else { "on the local network" }),
+                _ => break,
+            }
+        }
         match copy {
             Ok((Some(copy), missing)) => {
                 if missing > 0 {
@@ -1298,6 +1391,41 @@ pub(crate) mod tests {
         rig.wait_text("from a");
         b.copy(text("from b"));
         rig.wait_text("from b");
+    }
+
+    /// A picture and files that went from here to there do not come back in the place of what is here
+    #[test]
+    fn what_is_here_already_stays() {
+        let mac = Fake::start("My Mac", None);
+        let rig = rig(&[&mac]);
+        let cert = rig.with_certificate();
+        rig.air.add(&mac, "Studio", false);
+        rig.apple.start();
+        wait_for("device", || !rig.apple.devices().is_empty());
+        let here = |content: Content| rig.latest.copied(rig.desk.copy(content).at);
+        let mut picture = image_content(PNG, b"picture".to_vec().into());
+        picture.insert("application/x-layers".into(), b"more".to_vec().into());
+        here(picture);
+        mac.copy(things(&[&[("public.tiff", b"other"), ("public.png", b"picture")]]));
+        settle(&[&mac]);
+        assert_eq!(rig.desk.offers(), 0);
+        mac.copy(things(&[&[("public.png", b"another")]]));
+        wait_for("another", || rig.desk.offers() == 1);
+        assert_eq!(rig.said.recv().unwrap(), "picture from My Mac");
+
+        let file = rig.dir.path().join("a.txt");
+        fs::write(&file, "content").unwrap();
+        here(files_content(std::slice::from_ref(&file), true, true));
+        let shelf = || fs::read_dir(rig.dir.path().join("shelf")).map_or(0, Iterator::count);
+        for (n, (name, data, new)) in [("a.txt", "content", false), ("a.txt", "CONTENT", true), ("b.txt", "content", true)].into_iter().enumerate() {
+            here(files_content(std::slice::from_ref(&file), true, true));
+            let (offers, before) = (rig.desk.offers(), shelf());
+            let serving = rig.serve(&cert, vec![holder(5000 + n, name, data.as_bytes())]);
+            mac.copy(large(5000 + n));
+            serving.join().unwrap();
+            settle(&[&mac]);
+            assert_eq!((rig.desk.offers() - offers, shelf() - before), (new.into(), new.into()), "{name} {data}");
+        }
     }
 
     #[test]
