@@ -12,6 +12,8 @@ use awdl::archive::{self, Bundle, Extractor, Frames};
 use awdl::ble::{self, AirPlayTarget, Frame, Handoff, NearbyInfo, Wake};
 #[cfg(target_os = "linux")]
 use awdl::bluez;
+#[cfg(target_os = "linux")]
+use awdl::clip::{copy, data, pair};
 use awdl::companion::{crypto, identity::Identity, opack::{self, Value as Opack}, pasteboard::Pasteboard, session::Session};
 use awdl::dns::{self, Service};
 use awdl::h3;
@@ -238,6 +240,26 @@ fn call(v: &Value) -> Result<Value> {
             };
             run().unwrap_or_else(|e| json!({"fault": e.to_string(), "refused": matches!(e, awdl::companion::session::Fault::Refused(_))}))
         }
+        #[cfg(target_os = "linux")]
+        "clip_code" => json!([pair::commitment(s("a")), pair::code_for(s("a"), s("b"), s("c"), s("d"))]),
+        #[cfg(target_os = "linux")]
+        "clip_name" => pair::clean_name(s("text")).into(),
+        #[cfg(target_os = "linux")]
+        "clip_cert" => pair::to_pem(&pair::check_cert(s("text"))?).into(),
+        #[cfg(target_os = "linux")]
+        "clip_devices" => {
+            let known = pair::Devices::new(Path::new(s("path")));
+            if v["add"].is_string() {
+                known.add(&pair::check_cert(s("add"))?, s("name"), "mac")?;
+            }
+            known.all().into_iter().map(|d| json!([d.id, d.name, d.kind])).collect()
+        }
+        #[cfg(target_os = "linux")]
+        "clip_paths" => json!([data::paths_of(s("text").as_bytes()), data::file_uri(Path::new(s("text")))]),
+        #[cfg(target_os = "linux")]
+        "clip_split" => copy::split_path(s("text")).into(),
+        #[cfg(target_os = "linux")]
+        "clip_list" => copy::list_inside(Path::new(s("path")))?.iter().map(copy::Item::to_json).collect(),
         "random" => hex(&awdl::util::random::<16>()).into(),
         op => return Err(Error::bad(format!("no such call: {op}"))),
     })

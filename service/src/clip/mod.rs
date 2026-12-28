@@ -6,12 +6,41 @@
 //! - `wayland`: the clipboard itself
 //! - `mount`: files that are still on the other device, as files here
 //! - `pair`: which devices may take part, and how one becomes one of them
+//! - `share`: the clipboard shared with them
+//!
+//! ```no_run
+//! # use std::{path::Path, sync::Arc};
+//! # use awdl::{Result, clip::{Clipboard, Latest, Share, Told}};
+//! struct User;
+//! impl Told for User {
+//!     fn copied(&self, who: &str, what: &str) { println!("{what} from {who}") }
+//! }
+//! # fn main() -> Result<()> {
+//! let latest = Arc::new(Latest::default()); // one for all that puts something on this clipboard
+//! let (changes, changed) = std::sync::mpsc::channel();
+//! let clipboard = Arc::new(Clipboard::new(move |selection| { let _ = changes.send(selection.clone()); }, || {}));
+//! let share = Share::new(Path::new("paired"), clipboard.clone(), latest.clone(), Path::new("pasted"), Arc::new(User));
+//! clipboard.start()?;
+//! share.start();
+//! for selection in changed {
+//!     if selection.token().is_none() {
+//!         latest.copied(selection.at);
+//!         share.local_change(&selection);
+//!     }
+//! }
+//! # Ok(()) }
+//! ```
 
 pub mod copy;
 pub mod data;
 mod fd;
+pub mod lan;
 pub mod mount;
 pub mod pair;
+pub mod share;
+mod told;
+mod tree;
+mod want;
 pub mod wayland;
 
 use std::path::Path;
@@ -22,6 +51,9 @@ use crate::util::{Lock, since_boot};
 use crate::Result;
 
 pub use copy::{Content, Copy, Data};
+pub use pair::Device;
+pub use share::Share;
+pub use told::Told;
 pub use wayland::{Board, Clipboard, Selection};
 
 /// Seconds on a clock that goes on while the computer sleeps. All ages of copies are measured with it.

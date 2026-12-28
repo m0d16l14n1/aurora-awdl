@@ -53,6 +53,7 @@ POLL = 0.4
 MAX_FILES = 200 << 20  # files up to this size in all are fetched as soon as they are copied
 MAX_COUNT = 5000
 KEEP = 4
+ECHO = 2.0  # some programs put what was copied there once more, at once. Later the user has done it.
 
 
 class Board:
@@ -227,8 +228,11 @@ class Link:
     def _got(self, msg: dict) -> None:
         for ask in msg.get("wants") or []:
             ticket = str(ask.get("ticket") or "")
-            if ticket and ticket not in self._seen:
-                self._seen.append(ticket)
+            with self._lock:
+                new = bool(ticket) and ticket not in self._seen
+                if new:
+                    self._seen.append(ticket)
+            if new:
                 self._start(self._serve, ticket, ask)
         clip = msg.get("clip")
         if clip:
@@ -266,7 +270,12 @@ class Link:
 
     def _serve(self, ticket: str, ask: dict) -> None:
         """Somebody pastes over there what was copied here."""
-        fh, headers = None, {}
+        fh, headers, begun = None, {}, []
+
+        def noted(parts):
+            for part in parts:
+                begun.append(True)
+                yield part
         with self._slots:
             try:
                 copy, kind = self.hub.copy_of(str(ask.get("id"))), ask.get("kind")
@@ -284,11 +293,14 @@ class Link:
                 LOG.debug("%s asks for %s: %s", self.name, ask, exc)
                 size, body, headers = 0, iter(()), {"X-Gone": "it is no longer there"}
             try:
-                with request(self._addrs(False), self._ctx, "PUT", "/want/" + ticket, body,
+                with request(self._addrs(False), self._ctx, "PUT", "/want/" + ticket, noted(body),
                              {"Content-Length": str(size), **headers}, timeout=600.0) as r:
                     r.read()
             except OSError as exc:
                 LOG.debug("%s: sending a file: %s", self.name, exc)  # the paste was cancelled, mostly
+                with self._lock:
+                    if not begun and ticket in self._seen:
+                        self._seen.remove(ticket)  # it could not be reached: if it asks once more it gets it
             finally:
                 if fh is not None:
                     fh.close()
@@ -419,7 +431,7 @@ class ClipHub:
         self.newest = float("-inf")  # when what is on the clipboard was copied, here or there
         self.links: Dict[str, Link] = {}
         self._copies: Deque[Copy] = deque(maxlen=KEEP)
-        self._last = b""
+        self._last, self._last_at = b"", float("-inf")  # the last text, from here or there, and when
         self._lock = threading.RLock()
         self._stop = threading.Event()
 
@@ -472,7 +484,8 @@ class ClipHub:
             self.newest = copy.at
             text = copy.data.get(TEXT)
             digest = hashlib.sha256(text).digest() if text else b""
-            if digest and digest == self._last:
+            again, self._last_at = copy.at - self._last_at < ECHO, copy.at
+            if digest and digest == self._last and again:
                 return  # some other program put it there once more
             self._last = digest
             if copy:
@@ -488,6 +501,7 @@ class ClipHub:
                 return
             self.newest = at
             self._last = hashlib.sha256(data[TEXT]).digest() if TEXT in data else b""
+            self._last_at = now()
             self.board.put(data, files)
         for link in list(self.links.values()):
             link.tell(None)

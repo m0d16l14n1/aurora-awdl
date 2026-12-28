@@ -252,7 +252,7 @@ fn seen_by_others(routed: Option<Ipv4Addr>, networks: &[(Ipv4Addr, bool)]) -> Op
 }
 
 /// The networks we are in with others: the interface, and our address there
-fn networks() -> Vec<(String, Ipv4Addr)> {
+pub(crate) fn networks() -> Vec<(String, Ipv4Addr)> {
     const WANTED: libc::c_int = libc::IFF_UP | libc::IFF_RUNNING | libc::IFF_BROADCAST;
     let (mut out, mut list) = (Vec::new(), std::ptr::null_mut());
     // SAFETY: the list is good until freeifaddrs, and what it points to is only read before that. An address

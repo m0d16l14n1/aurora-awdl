@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from aurora_awdl import clipfs, cliplink, clipshare
 from aurora_awdl.clipcopy import HTML, PNG, TEXT, ClipError, Copy, list_inside, open_inside, split_path
@@ -248,6 +249,16 @@ class CopyTests(Pair):
         time.sleep(0.3)
         self.assertEqual(self.board.puts, 1)
 
+    def test_the_same_text_again(self):
+        """Later than any program would do it by itself: the user of the Mac has copied it once more."""
+        with mock.patch.object(cliplink, "ECHO", 0.3):
+            for n in (1, 2):
+                self.board.copy({TEXT: b"A"})
+                wait_for(lambda: len(self.copies) == n, "it")
+                self.board.copy({TEXT: b"A"})
+                time.sleep(0.4)
+                self.assertEqual(len(self.copies), n)
+
     def test_large_text_and_pictures(self):
         text = "line of text\n" * 60000
         self.desk.copy(text_content(text))
@@ -434,6 +445,22 @@ class FileTests(Pair):
         with self.assertRaises(OSError):
             big.read_bytes()
         self.assertLess(time.monotonic() - t0, 2)
+
+    @unittest.skipUnless(clipfs.available(), "needs fusermount3")
+    def test_a_ticket_gets_lost(self):
+        """The Mac cannot connect at the moment when it is to hand over a file."""
+        real, failed = cliplink.request, []
+
+        def flaky(addrs, ctx, method, path, *args, **kw):
+            if method == "PUT" and not failed:
+                failed.append(path)
+                raise OSError("no route for a moment")
+            return real(addrs, ctx, method, path, *args, **kw)
+        with mock.patch.object(cliplink, "request", flaky):
+            self.board.copy(files=[self.src / "big.bin"])
+            wait_for(lambda: self.copies, "the news")
+            self.assertEqual(paths_of(self.desk.content[URI_LIST])[0].read_bytes(), BLOB * 3)
+        self.assertEqual(len(failed), 1)
 
     def test_nothing_else_can_be_read(self):
         for bad in ("../src/big.bin", "/etc/passwd", "deep/../../big.bin", "link", "deep", "", "a.txt/x", "a\0b"):
