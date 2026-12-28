@@ -158,7 +158,7 @@ fn run(wanted: Wanted) -> Result<u8, Stop> {
                 }
                 _ => text,
             };
-            share::send(&mut connect(&link)?, paths, text, &to, time)
+            share::send(&mut connect(&link)?, paths, text, "", &to, time)
         }
     }
 }

@@ -307,12 +307,13 @@ pub fn whole_path(path: PathBuf) -> Result<PathBuf> {
     there.or_else(|_| problem(format!("File not found: {}", path.display())))
 }
 
-pub fn send(c: &mut Client, paths: Vec<PathBuf>, text: Option<String>, want: &str, time: Option<Duration>) -> Result<u8> {
+/// The paths, or a text or link; `title` is what the other device calls that
+pub fn send(c: &mut Client, paths: Vec<PathBuf>, text: Option<String>, title: &str, want: &str, time: Option<Duration>) -> Result<u8> {
     wait_until_on(c, false)?;
     let peer = find(c, want, time.unwrap_or(LOOK))?;
     let to = word(&peer, "id");
     let id = match text {
-        Some(text) => c.call("SendText", json!([to, text, ""]))?.as_str().unwrap_or_default().into(),
+        Some(text) => c.call("SendText", json!([to, text, title]))?.as_str().unwrap_or_default().into(),
         None => c.send_files(to, paths)?,
     };
     follow(c, &id, word(&peer, "name"))

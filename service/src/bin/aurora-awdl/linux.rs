@@ -15,9 +15,12 @@ use awdl_ui_core::client::Teller;
 
 use crate::doctor::{Finding, bad, ok, warn};
 
-/// What is still in Python: AirPlay, the second display and the shared clipboard
+#[path = "media.rs"]
+mod media;
+
+/// What is still in Python: the second display and the shared clipboard
 const TOOLS: &str = "/usr/lib/aurora-awdl/tools";
-const TOOL_COMMANDS: [&str; 4] = ["airplay", "clipboard", "display", "handoff"];
+const TOOL_COMMANDS: [&str; 2] = ["clipboard", "display"];
 /// TCP for HTTPS, UDP for HTTP/3
 const PORT: u16 = 8770;
 
@@ -26,7 +29,7 @@ More, each with a --help of its own:
   aurora-awdl airplay                       Send photos and videos to a TV, or receive them
   aurora-awdl clipboard                     Share the clipboard with your other devices
   aurora-awdl display                       Use an iPad as a second display
-  aurora-awdl handoff                       Pass a link on, or see what devices nearby announce
+  aurora-awdl handoff                       Pass links on, share texts between two Linux computers
 ";
 pub const DRIVER_HINT: &str = "Turn AWDL off and on. If that does not help: sudo dmesg | grep -i awdl";
 pub const LOG_HINT: &str = "journalctl -b -u aurora-awdld.service";
@@ -41,6 +44,9 @@ pub fn other_command(args: &[OsString]) -> Option<ExitCode> {
             word => break word,
         }
     };
+    if matches!(word, "airplay" | "handoff") {
+        return Some(media::run(args));
+    }
     if !TOOL_COMMANDS.contains(&word) {
         return None;
     }
@@ -49,26 +55,45 @@ pub fn other_command(args: &[OsString]) -> Option<ExitCode> {
     Some(ExitCode::FAILURE)
 }
 
-/// Ctrl-C ends what the client waits for. Again: ends us at once. Has to come before any other thread is
-/// started: each gets the mask of the one that starts it.
-pub fn on_interrupt(tell: Teller) {
-    // SAFETY: the set is made by sigemptyset, and lives until after the calls
-    let set = unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        libc::sigaddset(&mut set, libc::SIGINT);
-        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
-        set
-    };
-    let wait = move || {
+/// Signals that come to `wait` and no longer end us. Has to come before any other thread is started: each
+/// gets the mask of the one that starts it.
+pub struct Signals(libc::sigset_t);
+
+impl Signals {
+    pub fn hold(which: &[libc::c_int]) -> Signals {
+        // SAFETY: the set is made by sigemptyset, and lives until after the calls
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            for signal in which {
+                libc::sigaddset(&mut set, *signal);
+            }
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            Signals(set)
+        }
+    }
+
+    pub fn wait(&self) {
         let mut signal = 0;
         // SAFETY: as above
-        while unsafe { libc::sigwait(&set, &mut signal) } != 0 {}
-    };
+        while unsafe { libc::sigwait(&self.0, &mut signal) } != 0 {}
+    }
+
+    /// The same, but no longer than that
+    pub fn wait_for(&self, time: Duration) {
+        let time = libc::timespec { tv_sec: time.as_secs() as _, tv_nsec: time.subsec_nanos() as _ };
+        // SAFETY: as above; it wants no details of the signal
+        unsafe { libc::sigtimedwait(&self.0, std::ptr::null_mut(), &time) };
+    }
+}
+
+/// Ctrl-C ends what the client waits for. Again: ends us at once.
+pub fn on_interrupt(tell: Teller) {
+    let signals = Signals::hold(&[libc::SIGINT]);
     std::thread::spawn(move || {
-        wait();
+        signals.wait();
         tell.interrupt();
-        wait();
+        signals.wait();
         std::process::exit(130);
     });
 }
