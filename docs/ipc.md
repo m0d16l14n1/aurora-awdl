@@ -69,12 +69,14 @@ when nobody answered, `gone` when the sender gave up), `TransferChanged [transfe
   `starting`, `error`, `unavailable`), `detail` (why not, for the user), `receive_mode`, `until` (Unix time, 0: no limit), `name`.
 - **peer**: `id`, `name`, `model`, `kind` (`phone`, `tablet`, `laptop`, `desktop`, `computer` or `other`), `resolved` (it can be sent to),
   `silent` (it is near, but does not answer), `takes_files`.
-- **offer**: `id`, `sender`, `model`, `kind`, `trusted`, `files` (`[{name, type}]`), `total` (bytes), `icon` (a preview, JPEG or PNG in base64),
+- **offer**: `id`, `sender`, `model`, `kind`, `trusted`, `files` (`[{name, type}]`: of more than 100 only some, one of each type
+  and ending among them), `count` (how many files there are), `total` (bytes), `icon` (a preview, JPEG or PNG in base64),
   `expires_in` (seconds).
 - **transfer**: `id` (not used again, not even after a restart of the service), `direction` (`in`, `out`), `peer`, `peer_id`,
-  `files` (names), `state` (`waiting`, `sending`, `receiving`, `done`, `declined`, `cancelled`, `failed`), `done` and `total` (bytes),
-  `error`, `paths` (where received files are). Received files that could not all be saved make it `failed`, with those that were in
-  `paths`; the rest is tried again later, and it may still become `done`.
+  `files` (names), `count` (how many there are; `files` may have fewer), `state` (`waiting`, `sending`, `receiving`, `done`,
+  `declined`, `cancelled`, `failed`), `done` and `total` (bytes), `error`, `paths` (where received files are). Received files that
+  could not all be saved make it `failed`, with those that were in `paths`; the rest is tried again later, and it may still
+  become `done`.
 - **trusted device**: `id`, `name`, `model`, `auto_accept`.
 
 ## Trying it

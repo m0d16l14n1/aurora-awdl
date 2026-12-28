@@ -1241,7 +1241,7 @@ impl App {
         if bytes > 0 {
             line = if line.is_empty() { text::size(bytes) } else { format!("{} · {line}", text::size(bytes)) };
         }
-        json!({"count": names.len(), "title": text::describe_names(&names), "line": line, "kind": kind, "pictures": pictures})
+        json!({"count": names.len(), "title": text::describe_names(&names, 0), "line": line, "kind": kind, "pictures": pictures})
     }
 
     fn view_clip(&self) -> Value {
@@ -1433,27 +1433,33 @@ fn sender_of(o: &Value) -> String {
     }
 }
 
+/// How many files there are. The list of a request with very many has only some of them.
+fn count(v: &Value) -> usize {
+    usize::try_from(n(v, "count")).unwrap_or(0)
+}
+
 fn offer_what(o: &Value) -> String {
-    text::describe_files(&rows(&o["files"]))
+    text::describe_files(&rows(&o["files"]), count(o))
 }
 
 fn transfer_what(t: &Value) -> String {
     // As saved ("photo (1).jpg") if it is here already
     let saved = rows(&t["paths"]);
-    let names: Vec<String> = if s(t, "direction") == "in" && !saved.is_empty() {
-        saved.iter().filter_map(Value::as_str).map(|p| p.rsplit(['/', '\\']).next().unwrap_or(p).to_string()).collect()
-    } else {
-        rows(&t["files"]).iter().filter_map(Value::as_str).map(String::from).collect()
-    };
-    text::describe_names(&names)
+    if s(t, "direction") == "in" && !saved.is_empty() {
+        let names: Vec<String> = saved.iter().filter_map(Value::as_str).map(|p| p.rsplit(['/', '\\']).next().unwrap_or(p).to_string()).collect();
+        return text::describe_names(&names, 0);
+    }
+    let names: Vec<String> = rows(&t["files"]).iter().filter_map(Value::as_str).map(String::from).collect();
+    text::describe_names(&names, count(t))
 }
 
 fn view_offer(o: &Value) -> Value {
     let files = rows(&o["files"]);
     let names: Vec<String> = files.iter().take(5).map(|f| text::plain(s(f, "name"))).filter(|n| !n.is_empty()).collect();
     let mut line = names.join(", ");
-    if files.len() > names.len() && !names.is_empty() {
-        line += &format!(" and {} more", files.len() - names.len());
+    let all = count(o).max(files.len());
+    if all > names.len() && !names.is_empty() {
+        line += &format!(" and {} more", all - names.len());
     }
     if n(o, "total") > 0 {
         line = format!("{}{}{line}", text::size(n(o, "total")), if line.is_empty() { "" } else { " · " });

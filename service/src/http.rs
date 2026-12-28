@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::archive::{Bundle, Frames, MAX_EXTRACT};
 use crate::cert::Cert;
+use crate::names::{MAX_NAME_CHARS, shown};
 use crate::plist::{Plist, dict};
 use crate::serve::{self, Place, Places};
 use crate::sock::{self, Stop};
@@ -537,7 +538,34 @@ pub fn respond(host: &dyn Host, path: &str, body: &[u8], granted: &Granted, gone
     }
 }
 
+/// Longer than any name, path or ID that a real request has
+const MAX_WORD: usize = 1024;
+/// Links and texts that one request may bring
+const MAX_ITEMS: usize = 1000;
+/// A preview has some hundred kilobytes. All that wait for an answer have to fit into one message of the bus.
+const MAX_ICON: usize = 1 << 20;
+
+/// Files in a request: more than anybody shares in one go. Each takes memory until there is an answer.
+pub const MAX_FILES: usize = 40_000;
+
+/// Of a file in a request only what somebody asks for, as it is kept until there is an answer
+fn asked_file(file: &Plist) -> Value {
+    let kept = ["FileName", "FileType", "FileBomPath", "FileIsDirectory", "FileSize"].into_iter().filter_map(|key| {
+        let value = match file.get(key)? {
+            Plist::Text(t) => t[..t.floor_char_boundary(MAX_WORD)].into(),
+            one @ (Plist::Bool(_) | Plist::Int(_)) => one.to_json(),
+            _ => return None,
+        };
+        Some((key.to_string(), value))
+    });
+    Value::Object(kept.collect())
+}
+
+/// One request at a time is read: a small one can take a hundred times its size until that is done
+static READING: Mutex<()> = Mutex::new(());
+
 fn read_ask(body: &[u8], remote: &str) -> Result<Offer> {
+    let _alone = READING.hold();
     let req = if body.is_empty() { dict([]) } else { Plist::read(body)? };
     let Plist::Dict(entries) = &req else { return Err(bad_request("not a dictionary")) };
     let word = |key: &str| match req.get(key) {
@@ -545,17 +573,21 @@ fn read_ask(body: &[u8], remote: &str) -> Result<Offer> {
         Some(Plist::Int(n)) if *n != 0 => n.to_string(),
         _ => String::new(),
     };
-    let or_unknown = |s: String| if s.is_empty() { "Unknown".into() } else { s };
+    let name = |key: &str| shown(&word(key), "Unknown", MAX_NAME_CHARS);
+    let id = |key: &str| Some(word(key)).filter(|id| id.len() <= MAX_WORD).unwrap_or_default();
     let files: Vec<&Plist> = req.get("Files").map_or(&[][..], Plist::array).iter().filter(|f| matches!(f, Plist::Dict(_))).collect();
+    if files.len() > MAX_FILES {
+        return Err(bad_request("too many files"));
+    }
     let sizes = files.iter().filter_map(|f| if let Some(Plist::Int(n)) = f.get("FileSize") { Some((*n).max(0)) } else { None });
-    let icon = [&req].into_iter().chain(files.iter().copied()).filter_map(|p| p.get("FileIcon")?.data()).find(|d| !d.is_empty());
+    let icon = [&req].into_iter().chain(files.iter().copied()).filter_map(|p| p.get("FileIcon")?.data()).find(|d| !d.is_empty() && d.len() <= MAX_ICON);
     let offer = Offer {
-        sender: or_unknown(word("SenderComputerName")), model: or_unknown(word("SenderModelName")),
-        sender_id: word("SenderID"), transfer_id: word("TransferID"), remote: remote.into(),
+        sender: name("SenderComputerName"), model: name("SenderModelName"),
+        sender_id: id("SenderID"), transfer_id: id("TransferID"), remote: remote.into(),
         total: sizes.fold(0u64, |sum, n| sum.saturating_add(u64::try_from(n).unwrap_or(u64::MAX))),
         icon: icon.map(<[u8]>::to_vec).unwrap_or_default(),
-        files: files.iter().map(|f| f.to_json()).collect(),
-        items: req.get("Items").map_or(&[][..], Plist::array).iter().map(Plist::to_json).collect(),
+        files: files.iter().map(|f| asked_file(f)).collect(),
+        items: req.get("Items").map_or(&[][..], Plist::array).iter().take(MAX_ITEMS).map(Plist::to_json).collect(),
         grant: None,
     };
     if log::log_enabled!(log::Level::Info) {

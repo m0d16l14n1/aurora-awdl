@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! The engine on the loopback interface, with a radio that does as it is told.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::*;
 use crate::link::{State as LinkState, System};
 use crate::mdns::Listener;
@@ -19,6 +21,8 @@ struct Radio {
     looks: Option<LinkState>,
     /// It fails to turn on so many times
     refuse: u32,
+    /// The next look at it panics
+    broken: bool,
     services: Vec<u8>,
     /// It does not take so many of them
     refuse_services: u32,
@@ -33,7 +37,8 @@ impl System for Fake {
         r.there.then(|| Interface { name: "lo".into(), index: r.index, mac: [2, 0, 0, 0, 0, 1], ipv6: Ipv6Addr::LOCALHOST })
     }
     fn state(&self) -> LinkState {
-        let r = self.0.hold();
+        let mut r = self.0.hold();
+        assert!(!std::mem::take(&mut r.broken), "this is part of a test");
         r.looks.unwrap_or(LinkState { index: r.index, up: true, carrier: true })
     }
     fn why_not(&self) -> (String, String) {
@@ -114,7 +119,8 @@ fn air_with(change: impl FnOnce(&mut Options)) -> Air {
         },
     };
     change(&mut options);
-    let radio = Arc::new(Mutex::new(Radio { there: true, index: 1, up: false, looks: None, refuse: 0, services: vec![], refuse_services: 0, turned_off: 0 }));
+    let radio = Radio { there: true, index: 1, up: false, looks: None, refuse: 0, broken: false, services: vec![], refuse_services: 0, turned_off: 0 };
+    let radio = Arc::new(Mutex::new(radio));
     let told = Told::default();
     let to = told.clone();
     let tell: Tell = Box::new(move |signal, args| to.hold().push((signal, args)));
@@ -251,6 +257,39 @@ fn off_while_it_starts() {
     assert_eq!((air.state()["enabled"].clone(), air.state()["status"].clone()), (false.into(), "off".into()));
     air.radio.hold().up = true; // on already: nothing to begin quietly
     air.turn_on();
+}
+
+#[test]
+fn on_again_while_it_turns_off() {
+    let air = air();
+    air.turn_on();
+    std::thread::scope(|scope| {
+        let life = air.life.hold(); // nothing can end yet
+        scope.spawn(|| air.set_enabled(false));
+        wait_until("the switch", || air.state()["status"] == "off");
+        air.set_enabled(true);
+        drop(life);
+    });
+    wait_until("AWDL to be on", || air.state()["enabled"] == true);
+}
+
+#[test]
+fn an_off_that_comes_late() {
+    // One program turns it off, and has not taken it down yet when another one has turned it on again
+    let air = air();
+    air.turn_on();
+    let first = air.engine.state.hold().cancel.clone();
+    air.set_enabled(false);
+    air.turn_on();
+    air.stop_running(&first, false);
+    assert_eq!((air.state()["enabled"].clone(), air.state()["status"].clone()), (true.into(), "on".into()));
+    // Nor does a lost interface start it again while it is being turned off
+    let stop = air.stop_of_this_run();
+    air.engine.state.hold().status = Status::Off;
+    air.radio.hold().looks = Some(LinkState { index: 0, up: false, carrier: false });
+    let mut rounds = Rounds::default();
+    (0..2 * BAD_LOOKS).for_each(|_| air.watch_link(&mut rounds, &stop));
+    assert_eq!(air.state()["status"], "off");
 }
 
 #[test]
@@ -436,6 +475,17 @@ fn everyone_for_ten_minutes() {
 }
 
 #[test]
+fn a_time_limit_ends_after_a_bad_turn_too() {
+    let air = air_with(|o| o.times.link_check = Duration::ZERO);
+    air.turn_on();
+    air.set_receive_mode("everyone", 600).unwrap();
+    air.radio.hold().broken = true;
+    wait_until("the bad turn", || !air.radio.hold().broken);
+    air.engine.state.hold().window.as_mut().unwrap().until = Some(since_boot());
+    wait_until("the end", || air.state()["receive_mode"] == "off");
+}
+
+#[test]
 fn requests() {
     let air = air();
     air.turn_on();
@@ -461,6 +511,87 @@ fn requests() {
     assert!(began.elapsed() < Duration::from_secs(2));
     assert_eq!(air.told("OfferClosed").iter().map(|a| a[1].as_str().unwrap()).collect::<Vec<_>>(), ["gone"; MAX_OFFERS_PER_PEER]);
     assert!(!air.answer("o1", true, false));
+}
+
+#[test]
+fn a_request_with_very_many_files() {
+    let air = air();
+    air.turn_on();
+    air.set_receive_mode("everyone", 0).unwrap();
+    // The request as it comes from the network
+    let ask = |all: Plist| {
+        let (engine, body) = (air.engine.clone(), all.to_binary());
+        let asking = std::thread::spawn(move || http::respond(&*engine, "/Ask", &body, "fe80::1", &mut || false).0);
+        (wait_for("the request", || air.offers().first().cloned()), asking)
+    };
+    let file = |name: String, kind: &str| {
+        plist::dict([("FileName", name.into()), ("FileType", kind.into()), ("FileSize", Plist::Int(3 << 20)), ("FileIsDirectory", false.into())])
+    };
+    let mut files: Vec<Plist> = (0..2000).map(|i| file(format!("IMG_{i}.heic"), "public.heic")).collect();
+    let (shown, asking) = ask(plist::dict([("SenderComputerName", "Phone".into()), ("Files", Plist::Array(files.clone()))]));
+    assert_eq!((&shown["count"], &shown["total"]), (&2000.into(), &(2000u64 * (3 << 20)).into()));
+    assert_eq!(shown["files"].as_array().unwrap().len(), MAX_SHOWN);
+    air.say(true);
+    assert_eq!(asking.join().unwrap(), 200);
+    assert_eq!((&air.last()["count"], &air.last()["total"]), (&2000.into(), &shown["total"]));
+    assert!(air.grants.take("fe80::1").unwrap().max_bytes > 2000 * (3 << 20)); // there is room for all of them
+    // Something else among the photos is shown, wherever it is and whatever it is said to be
+    for kind in ["public.data", "public.heic"] {
+        files.push(file("tool.exe".into(), kind));
+        let (shown, asking) = ask(plist::dict([("Files", Plist::Array(files.clone()))]));
+        assert_eq!(shown["files"].as_array().unwrap().last().unwrap()["name"], "tool.exe");
+        air.say(false);
+        assert_eq!(asking.join().unwrap(), 401);
+        files.pop();
+    }
+    // The number of links is the true one too
+    let (shown, asking) = ask(plist::dict([("Items", Plist::Array(vec!["text".into(); 300]))]));
+    air.say(true);
+    assert_eq!((asking.join().unwrap(), &shown["count"], &air.last()["count"]), (200, &300.into(), &300.into()));
+    // So many that they would fill the memory while the question waits
+    let all = plist::dict([("Files", Plist::Array(vec![plist::dict([("FileName", "a".into())]); http::MAX_FILES + 1]))]);
+    assert_eq!(http::respond(&**air, "/Ask", &all.to_binary(), "fe80::1", &mut || false).0, 400);
+}
+
+#[test]
+fn very_many_files_arrive() {
+    let ((other, port), air) = (receiver(), air());
+    air.turn_on();
+    let (from, long) = (TempDir::new(), "Отпуск у моря ".repeat(8));
+    let live = (0..300).flat_map(|i| ["HEIC", "MOV"].map(|end| format!("{long}{i}.{end}")));
+    let paths: Vec<PathBuf> = live.chain(["Anna.vcf".into(), "Text.txt".into()]).map(|name| from.path().join(name)).collect();
+    for path in &paths {
+        std::fs::write(path, path.to_str().unwrap()).unwrap();
+    }
+    Listener::peer(&**air, &phone("abc", "::1", port));
+    let id = air.send("abc", Bundle::from_paths(&paths).unwrap()).unwrap();
+    let shown = wait_for("the request", || other.offers().first().cloned());
+    assert_eq!((&shown["count"], shown["files"].as_array().unwrap().len()), (&602.into(), MAX_SHOWN + 2));
+    other.say(true);
+    assert_eq!(air.ended(&id)["state"], "done");
+    let got = other.ended(other.last()["id"].as_str().unwrap());
+    assert_eq!((&got["state"], &got["count"], got["files"].as_array().unwrap().len()), (&"done".into(), &602.into(), 602));
+    let mut here: Vec<String> = got["paths"].as_array().unwrap().iter().map(|p| std::fs::read_to_string(p.as_str().unwrap()).unwrap()).collect();
+    here.sort();
+    let mut sent: Vec<&str> = paths.iter().map(|p| p.to_str().unwrap()).collect();
+    sent.sort();
+    assert_eq!(here, sent);
+}
+
+#[test]
+fn a_request_with_very_long_words() {
+    let air = air();
+    air.turn_on();
+    air.set_receive_mode("everyone", 0).unwrap();
+    let long = || Plist::from("x".repeat(3 << 20));
+    let file = plist::dict([("FileName", long()), ("FileType", long()), ("FileBomPath", long()), ("FileIcon", Plist::Data(vec![1; 3 << 20]))]);
+    let body = plist::dict([("SenderComputerName", long()), ("SenderModelName", long()), ("SenderID", long()), ("Files", Plist::Array(vec![file]))]).to_binary();
+    let engine = air.engine.clone();
+    let asking = std::thread::spawn(move || http::respond(&*engine, "/Ask", &body, "fe80::1", &mut || false).0);
+    let shown = wait_for("the request", || air.offers().first().cloned());
+    assert!(shown.to_string().len() < 5000, "{} bytes", shown.to_string().len()); // the bus closes the connection over a message that is too big
+    air.say(false);
+    assert_eq!(asking.join().unwrap(), 401);
 }
 
 #[test]
@@ -571,10 +702,11 @@ fn links_that_nobody_was_asked_about() {
     let air = air();
     air.turn_on();
     air.set_receive_mode("everyone", 0).unwrap();
-    let cases: [(&str, &[&str], &[(&str, bool)]); 3] = [
+    let cases: [(&str, &[&str], &[(&str, bool)]); 4] = [
         ("photo.jpg", &["photo.jpg", "x.webloc"], &[]),
         ("a.webloc", &["a.webloc"], &[("https://a.webloc.example", true)]),
         ("b.webloc", &["b.webloc", "c.webloc"], &[("https://b.webloc.example", false), ("https://c.webloc.example", false)]),
+        ("d.webloc", &["d.webloc", "photo.jpg"], &[("https://d.webloc.example", false)]),
     ];
     for (asked, sent, links) in cases {
         air.told.hold().clear();
@@ -732,7 +864,7 @@ fn a_request_that_is_too_long() {
         sender: long.clone(), model: long.clone(), sender_id: long.clone(), files: vec![json!({"FileName": long, "FileType": long})],
         ..http::Offer::default()
     };
-    assert!(shown_offer("o1", &offer, false).to_string().len() < 2000);
+    assert!(shown_offer(&offer, false).to_string().len() < 2000);
 }
 
 #[test]
@@ -765,6 +897,103 @@ fn a_device_with_an_odd_name_for_itself() {
     // Our own name is not in the list
     Listener::peer(&**air, &phone(&air.instance, "fe80::9", 1));
     assert_eq!(air.peers().len(), 4);
+}
+
+/// Takes connections and says nothing, as a phone that sleeps; its port, and how many there were
+fn silent() -> (u16, Arc<AtomicUsize>) {
+    let l = std::net::TcpListener::bind("[::1]:0").unwrap();
+    let (port, count) = (l.local_addr().unwrap().port(), Arc::new(AtomicUsize::new(0)));
+    let so_far = count.clone();
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        for link in l.incoming() {
+            kept.push(link);
+            so_far.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    (port, count)
+}
+
+fn a_peer() -> Peer {
+    Peer {
+        id: String::new(), ipv6: Ipv6Addr::LOCALHOST, port: 1, host: "iphone.local.".into(), name: String::new(), model: String::new(),
+        takes_files: true, resolved: false, resolving: false, fails: 0, ask_at: Instant::now(), quic_port: 0, last_seen: Instant::now(),
+    }
+}
+
+/// A turn of the loop now
+fn round(air: &Air) {
+    air.round(&mut Rounds::default(), &Event::default());
+}
+
+#[test]
+fn devices_that_go_and_come_back() {
+    let (air, (port, asked)) = (air(), silent());
+    air.turn_on();
+    for _ in 0..20 {
+        for i in 0..MAX_RESOLVING {
+            let name = format!("p{i}");
+            air.peer_gone(&name);
+            Listener::peer(&**air, &phone(&name, "::1", port));
+        }
+        round(&air);
+    }
+    wait_until("the questions", || asked.load(Ordering::Relaxed) >= MAX_RESOLVING);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(asked.load(Ordering::Relaxed), MAX_RESOLVING); // as many as may be asked at once
+}
+
+#[test]
+fn a_new_device_among_many_that_never_answer() {
+    let ((_phone, port), air, (bad, _)) = (receiver(), air(), silent());
+    air.turn_on();
+    {
+        let mut s = air.engine.state.hold(); // the loop sees them all at once
+        for i in 0..150 {
+            let id = format!("bad{i}");
+            s.peers.insert(id.clone(), Peer { id, port: bad, fails: 1, ..a_peer() });
+        }
+        s.peers.insert("good".into(), Peer { id: "good".into(), port, ..a_peer() });
+    }
+    round(&air);
+    let began = Instant::now();
+    wait_until("its name", || air.peers().iter().any(|p| p["name"] == "Phone"));
+    assert!(began.elapsed() < Duration::from_secs(2)); // the others take five seconds to fail
+}
+
+#[test]
+fn a_new_device_when_the_list_is_full() {
+    let air = air();
+    air.turn_on();
+    let (later, now) = (Instant::now() + Duration::from_secs(60), Instant::now());
+    for i in 0..MAX_PEERS {
+        let (id, fails) = (format!("p{i}"), if i == 7 { 3 } else { 1 });
+        air.engine.state.hold().peers.insert(id.clone(), Peer { id, fails, ask_at: later, last_seen: now, ..a_peer() });
+    }
+    let (_socket, port) = closed_port();
+    Listener::peer(&**air, &phone("new", "::1", port));
+    let there = |id: &str| air.peers().iter().any(|p| p["id"] == id);
+    assert_eq!((air.peers().len(), there("new"), there("p7")), (MAX_PEERS, true, false));
+    // Those that have a name stay
+    air.engine.state.hold().peers.values_mut().for_each(|p| p.resolved = true);
+    Listener::peer(&**air, &phone("newer", "::1", port));
+    assert_eq!((air.peers().len(), there("new"), there("newer")), (MAX_PEERS, true, false));
+}
+
+#[test]
+fn a_device_that_gives_its_name_later() {
+    let ((other, port), air) = (receiver(), air());
+    other.engine.state.hold().name.clear();
+    air.turn_on();
+    Listener::peer(&**air, &phone("abc", "::1", port));
+    round(&air);
+    wait_until("an answer", || air.peers()[0]["resolved"] == true);
+    assert_eq!(air.peers()[0]["name"], "iphone");
+    other.set_name("Anna").unwrap();
+    air.engine.state.hold().peers.get_mut("abc").unwrap().ask_at -= NAMELESS_AGAIN;
+    round(&air);
+    wait_until("its name", || air.peers()[0]["name"] == "Anna");
+    assert!(!air.engine.state.hold().peers["abc"].to_ask(Instant::now() + 2 * NAMELESS_AGAIN)); // and that is enough
 }
 
 // ------------------------------------------------------------------------------------------------ sending
@@ -912,7 +1141,8 @@ fn more_than_downloads_has_room_for() {
 fn a_device_that_does_not_answer() {
     let air = air();
     air.turn_on();
-    Listener::peer(&**air, &phone("abc", "::1", closed_port()));
+    let (_socket, port) = closed_port();
+    Listener::peer(&**air, &phone("abc", "::1", port));
     let silent = |air: &Air| air.peers().first().is_some_and(|p| p["silent"] == true && p["resolved"] == false);
     assert!(!silent(&air));
     wait_until("the device to count as silent", || {
@@ -1001,7 +1231,7 @@ fn small_things() {
     let items = [json!("https://a"), json!({"url": "b"}), json!({"String": "text"}), json!({"Title": "http://c", "URL": ""}), json!({}), json!(1)];
     let want = [("url", "https://a"), ("url", "b"), ("text", "text"), ("url", "http://c")];
     assert_eq!(handoff_items(&items), want.map(|(kind, text)| (kind, text.to_string())));
-    let shown = shown_offer("o1", &http::Offer { items: vec![json!({"String": "a\nb"})], ..http::Offer::default() }, false);
+    let shown = shown_offer(&http::Offer { items: vec![json!({"String": "a\nb"})], ..http::Offer::default() }, false);
     assert_eq!((&shown["files"][0]["name"], &shown["sender"]), (&"a b".into(), &"Unknown".into()));
     assert_eq!(&shown["files"][0]["size"], NONE);
     assert_ne!(token_hex(4), token_hex(4));

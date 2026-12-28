@@ -70,6 +70,11 @@ pub fn switch(c: &mut Client, on: bool) -> Result<String> {
     Ok(format!("AWDL is {}", summary(&c.state, awdl_ui_core::clock::local)))
 }
 
+/// Without an interface it only waits for one: that is there again seconds after a sleep
+fn failed(state: &Value) -> bool {
+    word(state, "status") == "error"
+}
+
 /// `starting`: it was just asked to
 fn wait_until_on(c: &mut Client, starting: bool) -> Result<()> {
     let end = Instant::now() + STARTS_WITHIN;
@@ -78,7 +83,7 @@ fn wait_until_on(c: &mut Client, starting: bool) -> Result<()> {
         if !starting && c.state["wanted"] != true {
             return problem("AWDL is turned off. Turn it on: aurora-awdl on");
         }
-        if matches!(word(&c.state, "status"), "error" | "unavailable") || Instant::now() >= end {
+        if failed(&c.state) || Instant::now() >= end {
             return problem(format!("AWDL did not start: {}", summary(&c.state, |_| (0, 0))));
         }
         if !told {
@@ -399,6 +404,13 @@ mod tests {
         assert_eq!(summary(&state, |_| (9, 5)), "on, as “Aurora Air”. Receiving: Everyone until 09:05, then Known Devices Only");
         assert_eq!(summary(&json!({"enabled": false, "status": "off", "detail": ""}), |_| (0, 0)), "off");
         assert_eq!(summary(&json!({"enabled": false, "status": "error", "detail": "No radio"}), |_| (0, 0)), "No radio");
+    }
+
+    #[test]
+    fn what_is_worth_waiting_for() {
+        for (status, over) in [("starting", false), ("unavailable", false), ("error", true)] {
+            assert_eq!(failed(&json!({"status": status})), over, "{status}");
+        }
     }
 
     #[test]

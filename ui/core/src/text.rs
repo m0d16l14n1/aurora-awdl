@@ -86,23 +86,26 @@ pub fn plain(text: &str) -> String {
     out.trim().to_string()
 }
 
-fn is_photo(kind: &str) -> bool {
+/// By its type, which is the sender's word: "tool.exe" is none, whatever type it is said to have
+fn is_photo(file: &Value) -> bool {
+    let (kind, end) = (file["type"].as_str().unwrap_or(""), ending(file["name"].as_str().unwrap_or("")));
     ["public.jpeg", "public.png", "public.heic", "public.heif", "public.image"].iter().any(|p| kind.starts_with(p))
+        && (end.is_empty() || PHOTO_ENDS.contains(&end.as_str()))
 }
 
-/// The files of a request: "a photo", "3 photos", "report.pdf", "2 items"
-pub fn describe_files(files: &[Value]) -> String {
-    let kind = |f: &Value| f["type"].as_str().unwrap_or("").to_string();
-    match files.len() {
-        0 => "something".into(),
-        1 if is_photo(&kind(&files[0])) => "a photo".into(),
-        1 if kind(&files[0]) == "public.url" => "a link".into(),
-        1 => match plain(files[0]["name"].as_str().unwrap_or("")) {
+/// The files of a request: "a photo", "3 photos", "report.pdf", "2 items". There are `count`; of very many
+/// `files` has only some, with one of each type and ending among them.
+pub fn describe_files(files: &[Value], count: usize) -> String {
+    match (count.max(files.len()), files) {
+        (0, _) => "something".into(),
+        (1, [one]) if is_photo(one) => "a photo".into(),
+        (1, [one]) if one["type"] == "public.url" => "a link".into(),
+        (1, _) => match plain(files.first().and_then(|f| f["name"].as_str()).unwrap_or("")) {
             name if name.is_empty() => "a file".into(),
             name => name,
         },
-        n if files.iter().all(|f| is_photo(&kind(f))) => format!("{n} photos"),
-        n => format!("{n} items"),
+        (n, [_, ..]) if files.iter().all(is_photo) => format!("{n} photos"),
+        (n, _) => format!("{n} items"),
     }
 }
 
@@ -127,12 +130,13 @@ pub fn file_kind(name: &str) -> &'static str {
 }
 
 /// File names, short: "photo.jpg", "3 photos", "4 items"
-pub fn describe_names(names: &[String]) -> String {
+pub fn describe_names(names: &[String], count: usize) -> String {
+    let count = count.max(names.len());
     match names {
         [] => "Nothing".into(),
-        [one] => plain(one),
-        all if all.iter().all(|n| file_kind(n) == "photo") => format!("{} photos", all.len()),
-        all => format!("{} items", all.len()),
+        [one] if count == 1 => plain(one),
+        all if all.iter().all(|n| file_kind(n) == "photo") => format!("{count} photos"),
+        _ => format!("{count} items"),
     }
 }
 
@@ -225,14 +229,20 @@ mod tests {
 
     #[test]
     fn files() {
-        assert_eq!(describe_files(&[json!({"name": "a.heic", "type": "public.heic"})]), "a photo");
+        assert_eq!(describe_files(&[json!({"name": "a.heic", "type": "public.heic"})], 0), "a photo");
         let two = [json!({"name": "a.heic", "type": "public.heic"}), json!({"name": "b", "type": "public.jpeg"})];
-        assert_eq!(describe_files(&two), "2 photos");
-        assert_eq!(describe_files(&[json!({"name": "x\u{202e}gpj.exe", "type": "public.data"})]), "xgpj.exe");
-        assert_eq!(describe_files(&[json!({}), json!({})]), "2 items");
-        assert_eq!(describe_files(&[json!({})]), "a file");
-        assert_eq!(describe_names(&["a.png".into(), "b.JPG".into()]), "2 photos");
-        assert_eq!(describe_names(&["a.png".into(), "b.txt".into()]), "2 items");
+        assert_eq!(describe_files(&two, 0), "2 photos");
+        assert_eq!(describe_files(&two, 2000), "2000 photos");
+        assert_eq!(describe_files(&[json!({"name": "x\u{202e}gpj.exe", "type": "public.data"})], 0), "xgpj.exe");
+        assert_eq!(describe_files(&[json!({}), json!({})], 0), "2 items");
+        assert_eq!(describe_files(&[json!({})], 0), "a file");
+        // A type is easily said, and so is a number
+        let not_one = json!({"name": "tool.exe", "type": "public.heic"});
+        assert_eq!(describe_files(&[two[0].clone(), not_one.clone()], 300), "300 items");
+        assert_eq!(describe_files(&[not_one], 0), "tool.exe");
+        assert_eq!([0, 1, 5].map(|n| describe_files(&[], n)), ["something", "a file", "5 items"]);
+        assert_eq!(describe_names(&["a.png".into(), "b.JPG".into()], 0), "2 photos");
+        assert_eq!(describe_names(&["a.png".into(), "b.txt".into()], 0), "2 items");
     }
 
     #[test]
