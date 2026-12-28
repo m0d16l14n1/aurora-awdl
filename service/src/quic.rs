@@ -32,7 +32,7 @@ use crate::plist::Plist;
 use crate::serve::{Place, Places};
 use crate::sock::{self, Stop};
 use crate::tls;
-use crate::upload::{Granted, Headers, IDLE_TIMEOUT, IncomingUpload, Receiver};
+use crate::upload::{Granted, Headers, IDLE_TIMEOUT, IncomingUpload, Receiver, UploadGrant};
 use crate::{Error, Result};
 
 const IDLE: Duration = Duration::from_secs(300);
@@ -453,16 +453,20 @@ async fn upload(caller: Arc<Caller>, mut send: SendStream, mut r: Reader, header
         }
         Err(e) => return log::info!("HTTP/3 upload from {}: {e}", caller.granted.place.remote),
     }
+    // Only one with a yes is worth a thread: there are not so many of those
+    let Some(grant) = caller.granted.take() else {
+        log::warn!("HTTP/3 upload from {} refused: it has no accepted request", caller.granted.place.remote);
+        return refuse(send, r, "/Upload", 401).await;
+    };
     let (rt, _busy) = (Handle::current(), caller.granted.place.busy());
-    let _ = spawn_blocking(move || take_upload(&rt, &caller, send, r, headers)).await;
+    if let Ok(Some((send, r, status))) = spawn_blocking(move || take_upload(&rt, &caller, grant, send, r, headers)).await {
+        refuse(send, r, "/Upload", status).await;
+    }
 }
 
-fn take_upload(rt: &Handle, caller: &Caller, mut send: SendStream, mut r: Reader, headers: Headers) {
+/// What to refuse it with, if it was not taken and not cancelled
+fn take_upload(rt: &Handle, caller: &Caller, grant: UploadGrant, mut send: SendStream, mut r: Reader, headers: Headers) -> Option<(SendStream, Reader, u16)> {
     let remote = &*caller.granted.place.remote;
-    let Some(grant) = caller.granted.take() else {
-        log::warn!("HTTP/3 upload from {remote} refused: it has no accepted request");
-        return rt.block_on(refuse(send, r, "/Upload", 401));
-    };
     let cancel = Arc::new(Notify::new());
     let to: Arc<dyn Receiver> = caller.host.clone();
     let stop = cancel.clone();
@@ -471,7 +475,7 @@ fn take_upload(rt: &Handle, caller: &Caller, mut send: SendStream, mut r: Reader
         Err(e) => {
             log::warn!("HTTP/3 upload from {remote}: no place for it: {e}");
             caller.host.grants().put_back(remote, grant);
-            return rt.block_on(refuse(send, r, "/Upload", if matches!(e, Error::Io(_)) { 507 } else { 400 }));
+            return Some((send, r, if matches!(e, Error::Io(_)) { 507 } else { 400 }));
         }
     };
     r.buf.resize(PIECE.max(r.buf.len()), 0);
@@ -493,9 +497,9 @@ fn take_upload(rt: &Handle, caller: &Caller, mut send: SendStream, mut r: Reader
         up.failed(&e);
         if up.check_cancelled().is_err() {
             let _ = (send.reset(CANCELLED), r.recv.stop(CANCELLED));
-            return;
+            return None;
         }
-        return rt.block_on(refuse(send, r, "/Upload", failure_status(&e)));
+        return Some((send, r, failure_status(&e)));
     }
     // The sender does not wait for the files to be moved to Downloads, nor for the end of its own body (some
     // hold it back until they are answered).
@@ -505,6 +509,7 @@ fn take_upload(rt: &Handle, caller: &Caller, mut send: SendStream, mut r: Reader
     if !ended {
         rt.spawn(r.drain(AFTER_UPLOAD_IDLE));
     }
+    None
 }
 
 // -------------------------------------------------------------------------------------------- sending files
