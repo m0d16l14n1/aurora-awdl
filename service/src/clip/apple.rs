@@ -430,7 +430,7 @@ impl Past {
 }
 
 struct About {
-    /// Never empty. The first one is in use, or the next one to be.
+    /// Never empty. The next session goes over the first one.
     ways: Vec<Endpoint>,
     name: String,
     /// What it says is its ID: two of them may have one name. Empty until it has answered.
@@ -453,6 +453,14 @@ impl About {
         self.ways.retain(|way| ways.contains(way));
         self.add(ways);
         self.ways.sort_by_key(|way| way.awdl); // the local network is the faster way
+    }
+
+    /// Try the others first.
+    fn put_last(&mut self, way: &Endpoint) {
+        if let Some(at) = self.ways.iter().position(|w| w == way) {
+            let way = self.ways.remove(at);
+            self.ways.push(way);
+        }
     }
 
     fn add(&mut self, ways: Vec<Endpoint>) {
@@ -609,7 +617,7 @@ impl Shared {
                 let device = Arc::new(Device::new(ways, is_known));
                 let (shared, on, its) = (self.clone(), run.clone(), device.clone());
                 let started = thread::Builder::new().name("clip-apple".into()).spawn(move || {
-                    let mut talk = Talk { shared: &shared, run: &on, device: &its, session: None, fresh: None };
+                    let mut talk = Talk { shared: &shared, run: &on, device: &its, session: None, over: None, fresh: None };
                     if catch_unwind(AssertUnwindSafe(|| talk.go())).is_err() {
                         log::error!("asking an Apple device for its clipboard failed");
                         on.refuse(&its, false, &shared.pace);
@@ -739,6 +747,8 @@ struct Talk<'a> {
     run: &'a Run,
     device: &'a Arc<Device>,
     session: Option<Session<'a>>,
+    /// The way that the session goes, or the last one went
+    over: Option<Endpoint>,
     fresh: Option<Fresh>,
 }
 
@@ -790,9 +800,9 @@ impl Talk<'_> {
     /// Ask it once. The answer is how long to wait until the next time.
     fn turn(&mut self) -> Result<Duration, Fault> {
         let (shared, pace) = (self.shared, &self.shared.pace);
-        let (to, id, ours) = {
+        let (way, id, ours) = {
             let about = self.device.about.hold();
-            (about.ways[0].at, about.id.clone(), about.ours)
+            (about.ways[0].clone(), about.id.clone(), about.ours)
         };
         if !ours && !id.is_empty() {
             match shared.may(&id) {
@@ -808,7 +818,11 @@ impl Talk<'_> {
         let new = self.session.is_none();
         let session = match &mut self.session {
             Some(session) => session,
-            none => none.insert(Session::open(to, &self.run.setup.me, &computer_name(), &self.device.stop)?),
+            none => {
+                let session = Session::open(way.at, &self.run.setup.me, &computer_name(), &self.device.stop)?;
+                self.over = Some(way);
+                none.insert(session)
+            }
         };
         let answer = session.clipboard()?;
         if new && !self.welcome()? {
@@ -829,7 +843,7 @@ impl Talk<'_> {
         let said = session.peer_id.clone().unwrap_or_else(|| name.clone());
         let id = match &said[..] {
             // It has proven that it is the user's: that is enough, whatever it is called
-            "" if proven => self.device.about.hold().ways[0].key(),
+            "" if proven => self.over.as_ref().map(Endpoint::key).unwrap_or_default(),
             "" => return Err(Error::bad("it does not say who it is").into()),
             said => said.into(),
         };
@@ -972,31 +986,21 @@ impl Talk<'_> {
             Ok(note) => note,
             Err(e) => return useless(&e),
         };
-        let ways = self.device.about.hold().ways.clone();
-        let mut copy = Err(Error::bad("no way to it").into());
-        for way in &ways {
-            if self.device.stop.is_set() {
-                return Err(Fault::Stopped);
-            }
-            copy = shared.shelf.new_box().map_err(Fault::from).and_then(|folder| {
-                let mut its = Folder(Some(folder.clone()));
-                let fetch = Fetch { tls: tls.clone(), folder: &folder, most: MAX_FETCH, room: &|size| shared.shelf.room(size), stop: &self.device.fetch };
-                let to = shared.look.stream(&note.name, way).ok_or_else(|| Error::bad("the contents are not where they should be"))?;
-                let got = fetch.run(board, &note, to)?;
-                let copy = read_copy(&got.board, &got.files).map(|mut copy| {
-                    if !copy.files.is_empty() {
-                        copy.folder = std::mem::take(&mut its); // else there is nothing in it
-                    }
-                    copy
-                });
-                Ok((copy, got.missing))
+        // Where it has said who it is. Anybody can be at the other ways.
+        let Some(way) = self.over.clone() else { return Ok(Got::Later) };
+        let copy = shared.shelf.new_box().map_err(Fault::from).and_then(|folder| {
+            let mut its = Folder(Some(folder.clone()));
+            let fetch = Fetch { tls: tls.clone(), folder: &folder, most: MAX_FETCH, room: &|size| shared.shelf.room(size), stop: &self.device.fetch };
+            let to = shared.look.stream(&note.name, &way).ok_or_else(|| Error::bad("the contents are not where they should be"))?;
+            let got = fetch.run(board, &note, to)?;
+            let copy = read_copy(&got.board, &got.files).map(|mut copy| {
+                if !copy.files.is_empty() {
+                    copy.folder = std::mem::take(&mut its); // else there is nothing in it
+                }
+                copy
             });
-            // It may be in reach over one of them only
-            match &copy {
-                Err(Fault::Other(e)) => log::debug!("{who}, {}: {e}", if way.awdl { "over AWDL" } else { "on the local network" }),
-                _ => break,
-            }
-        }
+            Ok((copy, got.missing))
+        });
         match copy {
             Ok((Some(copy), missing)) => {
                 if missing > 0 {
@@ -1014,6 +1018,12 @@ impl Talk<'_> {
             }
             Err(Fault::Other(e)) => {
                 log::info!("Fetching what was copied on {who}: {e}. It will be tried again.");
+                // It may be in reach over another way only. It has to say who it is there, too.
+                let mut about = self.device.about.hold();
+                if about.ways.len() > 1 {
+                    about.put_last(&way);
+                    self.session = None;
+                }
                 Ok(Got::Later)
             }
             Ok((None, _)) => Ok(Got::Later),
@@ -1130,7 +1140,9 @@ impl Apple {
             allow(&self.0.folder, id, &name)?;
             self.0.state.hold().denied.remove(id);
         } else {
-            self.0.state.hold().denied.insert(id.into());
+            let mut state = self.0.state.hold();
+            state.denied.insert(id.into());
+            state.past.remove(id); // it was not theirs, or is not any more
         }
         if let Some(run) = run {
             run.devices.hold().iter().for_each(|d| d.bell.ring());
@@ -1434,6 +1446,25 @@ pub(crate) mod tests {
         rogue.end();
     }
 
+    /// The user has another identity now, and does not know this device any more
+    #[test]
+    fn one_that_was_theirs() {
+        let phone = Fake::start("Phone", Some(text("hello")));
+        let rig = rig(&[]);
+        allow(&rig.dir.path().join("id"), "Phone-ID", "Phone").unwrap();
+        rig.air.add(&phone, "Phone", true);
+        rig.apple.start();
+        rig.wait_text("hello");
+        assert_eq!(rig.said.recv().unwrap(), "text from Phone");
+        rig.apple.stop();
+        fs::remove_file(rig.dir.path().join("id").join(ALLOWED)).unwrap();
+        rig.apple.start();
+        assert_eq!(rig.said.recv().unwrap(), "Phone Phone-ID?");
+        rig.apple.allow("Phone-ID", false).unwrap();
+        let run = rig.run();
+        wait_for("a no that counts", || run.no.hold().get("phone.local").is_some_and(|no| no.refused));
+    }
+
     #[test]
     fn one_mac_found_twice() {
         let mac = Fake::start("My Mac", Some(text("hello")));
@@ -1500,6 +1531,27 @@ pub(crate) mod tests {
             assert_eq!(rig.said.recv().unwrap(), format!("{name} from My Mac"), "{dead:?}");
             serving.join().unwrap();
         }
+    }
+
+    /// Anybody can say that they are found under the same name. What they have does not get here.
+    #[test]
+    fn a_file_does_not_come_from_another_one() {
+        let (mac, other) = (Fake::start("My Mac", Some(text("one"))), Fake::start("Other", Some(text("no"))));
+        let rig = rig(&[&mac]);
+        rig.with_certificate();
+        rig.air.add(&mac, "Studio", false);
+        rig.air.add(&other, "Studio", true);
+        rig.apple.start();
+        rig.wait_text("one");
+        assert_eq!(rig.said.recv().unwrap(), "text from My Mac");
+        wait_for("both ways", || rig.ways().len() == 2);
+        let theirs = TcpListener::bind("127.0.0.1:0").unwrap();
+        theirs.set_nonblocking(true).unwrap();
+        *rig.air.stream.hold() = [None, Some(theirs.local_addr().unwrap())];
+        mac.copy(large(5000));
+        assert_eq!(rig.said.recv().unwrap(), "What was copied on My Mac could not be fetched");
+        assert!(theirs.accept().is_err(), "it was asked for the contents");
+        assert_eq!(rig.desk.text(), "one");
     }
 
     #[test]
