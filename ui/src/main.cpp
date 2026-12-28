@@ -162,7 +162,11 @@ int main(int argc, char **argv)
         return 0;
     }
 
-#ifndef Q_OS_WIN
+#ifdef Q_OS_WIN
+    // Looks the same, is there six times sooner than with Direct3D and takes 60 MB less
+    if (!qEnvironmentVariableIsSet("QT_QUICK_BACKEND") && !qEnvironmentVariableIsSet("QSG_RHI_BACKEND"))
+        qputenv("QT_QUICK_BACKEND", "software");
+#else
     // Flat colours and text: the threaded loop costs memory and gives nothing here
     if (!qEnvironmentVariableIsSet("QSG_RENDER_LOOP"))
         qputenv("QSG_RENDER_LOOP", "basic");
