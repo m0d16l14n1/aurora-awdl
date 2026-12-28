@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! A TLS connection for one thread, over a blocking socket that any other thread can end (`Stop`).
+
+use std::io::{self, BufRead, IoSlice, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, ring};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, ClientConnection, Connection, DigitallySignedStruct, ServerConfig, ServerConnection, SignatureScheme};
+
+use crate::cert::Cert;
+use crate::sock::{self, Stop};
+
+/// Read from the socket in one go. Over AWDL everything a burst brought is there at once.
+const WIRE: usize = 256 << 10;
+
+// It warns that it has no key exchange against quantum computers; the peers here do not ask for one.
+#[allow(deprecated)]
+pub fn provider() -> Arc<CryptoProvider> {
+    Arc::new(ring::default_provider())
+}
+
+fn unusable(e: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("TLS: {e}"))
+}
+
+pub fn server_config(cert: &Cert) -> io::Result<Arc<ServerConfig>> {
+    let config = ServerConfig::builder_with_provider(provider()).with_safe_default_protocol_versions().map_err(unusable)?
+        .with_no_client_auth().with_single_cert(cert.chain.clone(), cert.key.clone_key()).map_err(unusable)?;
+    Ok(Arc::new(config))
+}
+
+/// AWDL peers sign their certificates themselves and make new ones when they like. Nothing in one says who
+/// they are, so there is nothing to check, the signature under the handshake included.
+#[derive(Debug)]
+pub struct AnyCert;
+
+impl ServerCertVerifier for AnyCert {
+    fn verify_server_cert(&self, _: &CertificateDer, _: &[CertificateDer], _: &ServerName, _: &[u8], _: UnixTime)
+        -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(&self, _: &[u8], _: &CertificateDer, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        use SignatureScheme::*;
+        vec![ECDSA_NISTP256_SHA256, ECDSA_NISTP384_SHA384, ECDSA_NISTP521_SHA512, ED25519, RSA_PSS_SHA256, RSA_PSS_SHA384,
+             RSA_PSS_SHA512, RSA_PKCS1_SHA256, RSA_PKCS1_SHA384, RSA_PKCS1_SHA512]
+    }
+}
+
+pub fn client_config() -> io::Result<Arc<ClientConfig>> {
+    let mut config = ClientConfig::builder_with_provider(provider()).with_safe_default_protocol_versions().map_err(unusable)?
+        .dangerous().with_custom_certificate_verifier(Arc::new(AnyCert)).with_no_client_auth();
+    config.enable_sni = false;
+    // An iPhone shows its prompt only for a request on a connection of its own: do not tie two together
+    config.resumption = rustls::client::Resumption::disabled();
+    Ok(Arc::new(config))
+}
+
+/// What came of waiting for the other side
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Got {
+    Data,
+    /// Nothing within the time
+    Idle,
+    /// The connection is over, one way or another
+    End,
+}
+
+/// Bytes off the socket, not decrypted yet
+struct Wire {
+    buf: Box<[u8]>,
+    at: usize,
+    end: usize,
+}
+
+impl Read for Wire {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = out.len().min(self.end - self.at);
+        out[..n].copy_from_slice(&self.buf[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+pub struct Tls {
+    sock: TcpStream,
+    conn: Connection,
+    wire: Wire,
+    stop: Arc<Stop>,
+    end: bool,
+}
+
+fn timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "timed out")
+}
+
+/// What a socket with a time limit calls it
+fn named(e: io::Error) -> io::Error {
+    if e.kind() == io::ErrorKind::WouldBlock { timed_out() } else { e }
+}
+
+impl Tls {
+    /// The server's side, with the handshake
+    pub fn accept(sock: TcpStream, config: Arc<ServerConfig>, stop: Arc<Stop>, within: Duration) -> io::Result<Tls> {
+        let mut conn = ServerConnection::new(config).map_err(unusable)?;
+        conn.set_buffer_limit(None);
+        Self::begin(sock, conn.into(), stop, within)
+    }
+
+    /// The client's side: connect, then the handshake. The error says which of the two failed: a connect that
+    /// times out is the link, a handshake that does is the other device refusing us.
+    pub fn connect(to: SocketAddr, config: Arc<ClientConfig>, stop: Arc<Stop>, within: Duration) -> io::Result<Tls> {
+        let began = Instant::now();
+        let sock = sock::connect(to, within, &stop).map_err(|e| {
+            let text = format!("TCP connect to port {} failed after {:.1} s: {e}", to.port(), began.elapsed().as_secs_f64());
+            io::Error::new(e.kind(), text)
+        })?;
+        let tcp = began.elapsed().as_secs_f64();
+        let began = Instant::now();
+        let mut conn = ClientConnection::new(config, ServerName::IpAddress(to.ip().into())).map_err(unusable)?;
+        conn.set_buffer_limit(None);
+        let tls = Self::begin(sock, conn.into(), stop, within).map_err(|e| {
+            let text = format!("TLS handshake failed after {:.1} s (TCP was up): {e}", began.elapsed().as_secs_f64());
+            io::Error::new(e.kind(), text)
+        })?;
+        log::debug!("Connected to port {}: TCP {tcp:.2} s, TLS {:.2} s ({:?})", to.port(), began.elapsed().as_secs_f64(),
+                    tls.conn.protocol_version());
+        Ok(tls)
+    }
+
+    fn begin(sock: TcpStream, conn: Connection, stop: Arc<Stop>, within: Duration) -> io::Result<Tls> {
+        let mut t = Tls { sock, conn, wire: Wire { buf: vec![0; WIRE].into(), at: 0, end: 0 }, stop, end: false };
+        t.set_write_timeout(within)?;
+        let until = Instant::now() + within;
+        while t.conn.is_handshaking() {
+            t.flush()?;
+            if t.conn.is_handshaking() {
+                match t.receive(Some(until.saturating_duration_since(Instant::now())))? {
+                    Got::Data => t.decrypt()?,
+                    Got::Idle => return Err(timed_out()),
+                    Got::End => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the other side closed the connection")),
+                }
+            }
+        }
+        t.flush()?;
+        Ok(t)
+    }
+
+    /// How long one write may stall
+    pub fn set_write_timeout(&self, limit: Duration) -> io::Result<()> {
+        self.sock.set_write_timeout(Some(limit))
+    }
+
+    /// Send what TLS has ready
+    fn flush(&mut self) -> io::Result<()> {
+        while self.conn.wants_write() {
+            match self.conn.write_tls(&mut self.sock) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(named(e)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Take in what the socket has
+    fn receive(&mut self, timeout: Option<Duration>) -> io::Result<Got> {
+        if self.wire.at < self.wire.end {
+            return Ok(Got::Data);
+        }
+        let stop = &self.stop;
+        if !sock::readable(&self.sock, timeout, &|| stop.is_set())? {
+            return if stop.is_set() { Err(sock::cancelled()) } else { Ok(Got::Idle) };
+        }
+        let n = loop {
+            match self.sock.read(&mut self.wire.buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                other => break other?,
+            }
+        };
+        (self.wire.at, self.wire.end) = (0, n);
+        Ok(if n == 0 { Got::End } else { Got::Data })
+    }
+
+    /// Decrypt the next piece of what came off the socket
+    fn decrypt(&mut self) -> io::Result<()> {
+        self.conn.read_tls(&mut self.wire)?;
+        if let Err(e) = self.conn.process_new_packets() {
+            let _ = self.flush(); // tells the other side what was wrong
+            return Err(unusable(e));
+        }
+        Ok(())
+    }
+
+    /// Take what is decrypted already
+    fn decrypted(&mut self, out: &mut Vec<u8>) {
+        let mut plain = self.conn.reader();
+        loop {
+            match plain.fill_buf() {
+                Ok([]) => {
+                    self.end = true; // said goodbye
+                    break;
+                }
+                Ok(piece) => {
+                    out.extend_from_slice(piece);
+                    let n = piece.len();
+                    plain.consume(n);
+                }
+                Err(_) => break, // nothing more for now
+            }
+        }
+    }
+
+    /// Append what comes next to `out`: at least one byte, unless it says otherwise. However the connection
+    /// ended, it is `End` for good: what was sent before is what counts, and its length is known.
+    pub fn read(&mut self, out: &mut Vec<u8>, timeout: Option<Duration>) -> Got {
+        let before = out.len();
+        let until = timeout.map(|t| Instant::now() + t);
+        // The end of the handshake may have brought the first of it along
+        self.decrypted(out);
+        while !self.end && out.len() == before {
+            match self.receive(until.map(|u| u.saturating_duration_since(Instant::now()))) {
+                Ok(Got::Data) => {}
+                Ok(Got::Idle) => return Got::Idle,
+                Ok(Got::End) | Err(_) => self.end = true,
+            }
+            while self.wire.at < self.wire.end && !self.end {
+                self.end = self.decrypt().is_err();
+                self.decrypted(out);
+            }
+            if !self.end && self.conn.wants_write() {
+                self.end = self.flush().is_err();
+            }
+        }
+        if out.len() > before { Got::Data } else { Got::End }
+    }
+
+    /// Send these pieces as one
+    pub fn write(&mut self, parts: &[&[u8]]) -> io::Result<()> {
+        if self.stop.is_set() {
+            return Err(sock::cancelled());
+        }
+        let slices: Vec<IoSlice> = parts.iter().map(|p| IoSlice::new(p)).collect();
+        // Without a limit on its buffer it takes all of it
+        let n = self.conn.writer().write_vectored(&slices)?;
+        debug_assert_eq!(n, parts.iter().map(|p| p.len()).sum::<usize>());
+        self.flush()
+    }
+}
+
+impl Drop for Tls {
+    fn drop(&mut self) {
+        // `Stop` has a second handle to the socket: without this the other side would not see us go
+        self.stop.forget();
+        let _ = self.sock.shutdown(std::net::Shutdown::Write);
+    }
+}

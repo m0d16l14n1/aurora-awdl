@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! A user is a number here, and the moving is done by a child process that has become that user.
+
+use std::ffi::{CStr, CString, OsStr, OsString};
+use std::io;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::lchown;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::Value;
+
+use crate::mover;
+use crate::{Error, Result};
+
+/// The service's first argument when it is that child process
+pub const MOVE: &str = "--move-to-downloads";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct User(u32);
+
+struct Account {
+    name: CString,
+    home: OsString,
+    group: libc::gid_t,
+}
+
+impl User {
+    /// None for root, which has no Downloads
+    pub fn new(uid: u32) -> Option<User> {
+        (uid != 0).then_some(User(uid))
+    }
+
+    pub(super) fn parse(text: &str) -> Option<User> {
+        User::new(text.parse().ok()?)
+    }
+
+    pub fn to_json(&self) -> Value {
+        self.0.into()
+    }
+
+    pub(super) fn move_all(&self, from: &Path) -> Result<Vec<PathBuf>> {
+        let account = account(self.0)?;
+        give(from, self.0, account.group)?;
+        let groups = groups(&account);
+        let (uid, group) = (self.0, account.group);
+        let user = OsStr::from_bytes(account.name.as_bytes());
+        let mut child = Command::new("/proc/self/exe"); // also after an update has put another file in its place
+        child.arg(MOVE).arg(from).env_clear().env("HOME", &account.home).env("USER", user).env("PATH", "/usr/bin:/bin");
+        child.current_dir("/").stdin(Stdio::null());
+        // SAFETY: nothing but system calls between fork and exec, and `groups` was made before
+        unsafe {
+            child.pre_exec(move || {
+                let ok = libc::setgroups(groups.len() as _, groups.as_ptr()) == 0 && libc::setgid(group) == 0 && libc::setuid(uid) == 0;
+                if ok { Ok(()) } else { Err(io::Error::last_os_error()) }
+            });
+        }
+        let out = child.output()?;
+        if !out.status.success() {
+            let why = String::from_utf8_lossy(&out.stderr);
+            return Err(Error::bad(why.trim().lines().last().map_or_else(|| out.status.to_string(), String::from)));
+        }
+        Ok(serde_json::from_slice(&out.stdout).map_err(io::Error::from)?)
+    }
+}
+
+/// What the child process does. `args` are those after MOVE.
+pub fn move_as_user(args: &[String]) -> Result<()> {
+    let [from] = args else { return Err(Error::bad("one folder is needed")) };
+    let home = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute()).ok_or_else(|| Error::bad("The user has no home folder"))?;
+    let config = std::fs::read_to_string(home.join(".config/user-dirs.dirs")).unwrap_or_default();
+    let downloads = downloads(&config, &home);
+    let files = mover::move_all(Path::new(from), &downloads).map_err(|e| Error::bad(format!("{}: {e}", downloads.display())))?;
+    println!("{}", serde_json::to_string(&files).map_err(io::Error::from)?);
+    Ok(())
+}
+
+/// XDG_DOWNLOAD_DIR from user-dirs.dirs, else ~/Downloads. That file says the home folder where there is none.
+fn downloads(config: &str, home: &Path) -> PathBuf {
+    let set = config.lines().filter_map(|l| l.trim().strip_prefix("XDG_DOWNLOAD_DIR=")).next_back();
+    let mut path = String::new();
+    let set = set.unwrap_or_default().trim();
+    let mut letters = set.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(set).chars();
+    while let Some(c) = letters.next() {
+        path.extend(if c == '\\' { letters.next() } else { Some(c) });
+    }
+    let path = match path.strip_prefix("$HOME") {
+        Some(rest) => home.join(rest.trim_start_matches('/')),
+        None => PathBuf::from(path),
+    };
+    if path.is_absolute() && path.components().ne(home.components()) { path } else { home.join("Downloads") }
+}
+
+/// Everything in there first, the folder itself last: until then nobody but us gets in.
+fn give(path: &Path, uid: u32, group: libc::gid_t) -> io::Result<()> {
+    if std::fs::symlink_metadata(path)?.is_dir() {
+        for entry in std::fs::read_dir(path)? {
+            give(&entry?.path(), uid, group)?;
+        }
+    }
+    lchown(path, Some(uid), Some(group))
+}
+
+/// Of a user's name; a number is one already
+pub fn uid(name: &str) -> Option<u32> {
+    if let Ok(uid) = name.parse() {
+        return Some(uid);
+    }
+    let name = CString::new(name).ok()?;
+    let mut room = vec![0u8; 16 << 10];
+    // SAFETY: as in account()
+    unsafe {
+        let mut entry: libc::passwd = std::mem::zeroed();
+        let mut found = std::ptr::null_mut();
+        libc::getpwnam_r(name.as_ptr(), &mut entry, room.as_mut_ptr().cast(), room.len(), &mut found);
+        (!found.is_null()).then_some(entry.pw_uid)
+    }
+}
+
+fn account(uid: u32) -> Result<Account> {
+    let mut room = vec![0u8; 16 << 10];
+    // SAFETY: getpwuid_r fills `entry` with pointers into `room`, which are only used while that is there
+    unsafe {
+        let mut entry: libc::passwd = std::mem::zeroed();
+        let mut found = std::ptr::null_mut();
+        let rc = libc::getpwuid_r(uid, &mut entry, room.as_mut_ptr().cast(), room.len(), &mut found);
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc).into());
+        }
+        if found.is_null() {
+            return Err(Error::bad(format!("There is no user {uid} any more")));
+        }
+        Ok(Account {
+            name: CStr::from_ptr(entry.pw_name).into(), group: entry.pw_gid,
+            home: OsString::from_vec(CStr::from_ptr(entry.pw_dir).to_bytes().into()),
+        })
+    }
+}
+
+fn groups(account: &Account) -> Vec<libc::gid_t> {
+    let mut n = 64;
+    loop {
+        let mut groups = vec![0; n as usize];
+        let room = n;
+        // SAFETY: the name ends with a zero, and `n` is how many numbers `groups` has room for
+        let rc = unsafe { libc::getgrouplist(account.name.as_ptr(), account.group, groups.as_mut_ptr(), &mut n) };
+        if rc >= 0 {
+            groups.truncate(n as usize);
+            return groups;
+        }
+        n = n.max(room * 2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn where_downloads_are() {
+        let home = Path::new("/home/me");
+        for (config, want) in [
+            ("", "/home/me/Downloads"),
+            ("XDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$HOME/Загрузки\"\n", "/home/me/Загрузки"),
+            ("  XDG_DOWNLOAD_DIR=\"/data/In coming\"  ", "/data/In coming"),
+            ("XDG_DOWNLOAD_DIR=\"$HOME/a \\\"b\\\"\"", "/home/me/a \"b\""),
+            ("XDG_DOWNLOAD_DIR=\"$HOME\"", "/home/me/Downloads"),
+            ("XDG_DOWNLOAD_DIR=\"$HOME/\"", "/home/me/Downloads"),
+            ("#XDG_DOWNLOAD_DIR=\"$HOME/x\"", "/home/me/Downloads"),
+            ("XDG_DOWNLOAD_DIR=\"somewhere\"", "/home/me/Downloads"),
+        ] {
+            assert_eq!(downloads(config, home), Path::new(want), "{config}");
+        }
+    }
+
+    #[test]
+    fn users() {
+        assert_eq!(User::from_json(&Value::from(1000)), Some(User(1000)));
+        assert_eq!(User::from_json(&User(1000).to_json()), Some(User(1000)));
+        assert_eq!(User::from_json(&Value::from(0)), None);
+        assert_eq!(User::from_json(&Value::Null), None);
+        let account = account(0).unwrap();
+        assert_eq!((account.name.to_bytes(), account.group), (b"root".as_slice(), 0));
+        assert!(groups(&account).contains(&0));
+        assert_eq!((uid("root"), uid("1000"), uid("nobody of that name")), (Some(0), Some(1000), None));
+    }
+}
