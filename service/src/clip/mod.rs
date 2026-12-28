@@ -5,11 +5,13 @@
 //! - `data`: what a copied thing looks like on the clipboard, the types that programs ask for
 //! - `wayland`: the clipboard itself
 //! - `mount`: files that are still on the other device, as files here
+//! - `pair`: which devices may take part, and how one becomes one of them
 
 pub mod copy;
 pub mod data;
 mod fd;
 pub mod mount;
+pub mod pair;
 pub mod wayland;
 
 use std::path::Path;
