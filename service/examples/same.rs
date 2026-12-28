@@ -12,6 +12,7 @@ use awdl::archive::{self, Bundle, Extractor, Frames};
 use awdl::ble::{self, AirPlayTarget, Frame, Handoff, NearbyInfo, Wake};
 #[cfg(target_os = "linux")]
 use awdl::bluez;
+use awdl::companion::{crypto, identity::Identity, opack::{self, Value as Opack}, session::Session};
 use awdl::dns::{self, Service};
 use awdl::h3;
 use awdl::link::{self, mac_text};
@@ -63,6 +64,21 @@ fn decoded(f: &Frame) -> Value {
         json!(["nearby", n.activity, n.status, n.data, hex(&n.tag)])
     } else {
         Value::Null
+    }
+}
+
+/// JSON has no bytes and no other keys than text: every value says what it is
+fn opack_json(v: &Opack) -> Value {
+    match v {
+        Opack::Null => Value::Null,
+        Opack::Bool(b) => json!(["bool", b]),
+        Opack::Int(n) => json!(["int", n]),
+        Opack::Float(f) => json!(["float", format!("{:016x}", f.to_bits())]),
+        Opack::Str(s) => json!(["str", s]),
+        Opack::Data(d) => json!(["data", hex(d)]),
+        Opack::Uuid(d) => json!(["uuid", hex(d)]),
+        Opack::List(l) => json!(["list", l.iter().map(opack_json).collect::<Vec<_>>()]),
+        Opack::Dict(d) => json!(["dict", d.iter().map(|(k, v)| json!([opack_json(k), opack_json(v)])).collect::<Vec<_>>()]),
     }
 }
 
@@ -185,6 +201,35 @@ fn call(v: &Value) -> Result<Value> {
         "link_local" => {
             let ip = link::link_local(link::parse_mac(s("mac")).ok_or_else(|| Error::bad("not a MAC"))?);
             json!([ip, link::mac_of(ip).map(mac_text)])
+        }
+        "opack" => {
+            let value = Opack::decode(&unhex(s("data")).unwrap())?;
+            json!([opack_json(&value), hex(&value.encode())])
+        }
+        "tlv8" => {
+            let items: Vec<(u8, Vec<u8>)> = list("items").iter().map(|i| (i[0].as_u64().unwrap() as u8, unhex(i[1].as_str().unwrap()).unwrap())).collect();
+            hex(&opack::tlv8(&items.iter().map(|(t, d)| (*t, &d[..])).collect::<Vec<_>>())).into()
+        }
+        "tlv8_get" => opack::tlv8_get(&unhex(s("data")).unwrap(), v["tag"].as_u64().unwrap() as u8).map(|d| hex(&d)).into(),
+        "derive" => hex(&crypto::derive(&unhex(s("secret")).unwrap(), &unhex(s("salt")).unwrap(), &unhex(s("info")).unwrap())).into(),
+        "sign" => hex(&crypto::sign(&unhex(s("seed")).unwrap(), &unhex(s("data")).unwrap())?).into(),
+        "identity" => {
+            let me = Identity::load(Path::new(s("path")))?;
+            json!([hex(&me.seed), hex(&me.public), me.ids_id, me.device_id()])
+        }
+        "companion" => {
+            let me = Identity { seed: vec![0x11; 32], public: vec![0xab; 32], ids_id: "IDS-TEST".into() };
+            let stop = Default::default();
+            let port = v["port"].as_u64().unwrap() as u16;
+            let run = || -> std::result::Result<Value, awdl::companion::session::Fault> {
+                let mut session = Session::open(([127, 0, 0, 1], port).into(), &me, "here", &stop)?;
+                let mut got = Vec::new();
+                for _ in 0..v["times"].as_u64().unwrap() {
+                    got.push(session.clipboard()?.map(|d| hex(&d)));
+                }
+                Ok(json!({"got": got, "name": session.peer_name}))
+            };
+            run().unwrap_or_else(|e| json!({"fault": e.to_string(), "refused": matches!(e, awdl::companion::session::Fault::Refused(_))}))
         }
         "random" => hex(&awdl::util::random::<16>()).into(),
         op => return Err(Error::bad(format!("no such call: {op}"))),

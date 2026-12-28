@@ -13,6 +13,8 @@ name = "awdl"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
+md-5 = "0.10"
+ring = "0.17"
 indexmap = "2"
 socket2 = { version = "0.6", features = ["all"] }
 unicode-normalization = "0.1"

@@ -9,6 +9,7 @@ pub mod bluez;
 #[cfg(target_os = "linux")]
 pub mod bus;
 pub mod cert;
+pub mod companion;
 pub mod dns;
 pub mod engine;
 pub mod error;
