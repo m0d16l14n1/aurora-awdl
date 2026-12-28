@@ -282,7 +282,7 @@ python3 -m unittest discover -s tests -v
 The tests need no radio, no root and no Apple device. Those in Rust: transfers over HTTPS and HTTP/3, archives,
 mDNS, BLE parsing, trust, the shared clipboard (in a KWin of its own, if there is one), the AirPlay
 and second-display servers. `service/tests/all/answers.jsonl` has what version 2.0, which was in Python, answered
-to some four thousand questions, and what the Rust code has to answer too.
+to some 2,700 questions, and what the Rust code has to answer too.
 
 Those in Python use the built programs: `test_service.py`, in a network namespace of its own, drives the service over
 D-Bus with another device nearby (`service/examples/device.rs`): sending folders, declining, cancelling
