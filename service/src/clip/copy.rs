@@ -194,7 +194,6 @@ impl Item {
 pub fn list_inside(top: &Path) -> Result<Vec<Item>> {
     /// A folder that is being looked through: what is left in it, and the names there were
     struct Level {
-        path: PathBuf,
         prefix: String,
         left: std::vec::IntoIter<fs::DirEntry>,
         names: HashSet<String>,
@@ -202,7 +201,7 @@ pub fn list_inside(top: &Path) -> Result<Vec<Item>> {
     let look = |path: PathBuf, prefix: String| -> io::Result<Level> {
         let mut entries = fs::read_dir(&path)?.collect::<io::Result<Vec<_>>>()?;
         entries.sort_by_key(fs::DirEntry::file_name);
-        Ok(Level { path, prefix, left: entries.into_iter(), names: HashSet::new() })
+        Ok(Level { prefix, left: entries.into_iter(), names: HashSet::new() })
     };
     // Not a function that calls itself: folders can be nested deeper than the stack of a thread goes
     let (mut out, mut levels) = (Vec::new(), vec![look(top.into(), String::new())?]);
@@ -221,7 +220,7 @@ pub fn list_inside(top: &Path) -> Result<Vec<Item>> {
         let name = e.file_name().to_string_lossy().into_owned();
         let path = format!("{}{name}", level.prefix);
         if !level.names.insert(name) {
-            log::warn!("{}: two names that are no text look the same, one of them is left out", level.path.display());
+            log::warn!("Two names in a folder that are no text look the same, one of them is left out");
             continue;
         }
         let about = e.metadata()?;
