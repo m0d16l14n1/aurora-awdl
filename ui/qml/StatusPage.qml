@@ -48,7 +48,7 @@ Column {
             Icon {
                 anchors.centerIn: parent
                 size: 38
-                name: status.page === "problem" || status.page === "retry" ? "problem" : "mark"
+                name: status.page === "problem" || status.page === "retry" ? "problem" : status.page === "off" ? "mark-off" : "mark"
                 color: status.page === "wait" ? Theme.accent : status.page === "off" ? Theme.faint : Theme.warn
             }
         }

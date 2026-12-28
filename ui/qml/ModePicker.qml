@@ -73,7 +73,7 @@ Column {
         Row {
             Choice { value: "off"; text: qsTr("Nobody"); picture: "nobody" }
             Choice { value: "contacts"; text: qsTr("Known"); picture: "known" }
-            Choice { value: "everyone"; text: qsTr("Everyone"); picture: "mark" }
+            Choice { value: "everyone"; text: qsTr("Everyone"); picture: "everyone" }
         }
     }
 }

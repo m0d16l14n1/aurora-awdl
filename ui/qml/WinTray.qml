@@ -13,7 +13,7 @@ P.SystemTrayIcon {
 
     visible: true
     tooltip: tray.tip ? `AWDL: ${tray.tip}` : "AWDL"
-    icon.source: `image://awdl/mark/${state === "attention" ? "#f59e0b" : state === "known" ? "#1cb882"
+    icon.source: `image://awdl/${state === "off" ? "mark-off" : "mark"}/${state === "attention" ? "#f59e0b" : state === "known" ? "#1cb882"
         : state === "everyone" || state === "busy" ? "#3b92f6" : "#8d98a8"}`
     onActivated: reason => {
         if (reason !== P.SystemTrayIcon.Context)

@@ -19,7 +19,10 @@ const QHash<QString, QByteArray> &shapes()
         {u"desktop"_s, R"(<rect x="2.8" y="3.6" width="18.4" height="12.4" rx="2.1"/><path d="M12 16v4.4M8 20.4h8"/>)"},
         {u"computer"_s, R"(<rect x="2.8" y="3.6" width="18.4" height="12.4" rx="2.1"/><path d="M12 16v4.4M8 20.4h8"/>)"},
         {u"other"_s, R"(<circle cx="12" cy="12" r="8.6"/><circle cx="12" cy="12" r="3"/>)"},
-        {u"mark"_s, R"(<path d="M3.6 11.6a10.6 10.6 0 0 1 16.8 0M7.1 14.3a6.1 6.1 0 0 1 9.8 0"/><circle class="o" cx="12" cy="17.7" r="1.9"/>)"},
+        // The program: two devices near each other, and what they share. "mark-off": they share nothing
+        {u"mark"_s, R"(<circle cx="9.1" cy="14.9" r="6.4"/><circle cx="14.9" cy="9.1" r="6.4"/><path class="o" d="M8.53 8.53a6.4 6.4 0 0 1 6.94 6.94a6.4 6.4 0 0 1-6.94-6.94z"/>)"},
+        {u"mark-off"_s, R"(<circle cx="9.1" cy="14.9" r="6.4"/><circle cx="14.9" cy="9.1" r="6.4"/>)"},
+        {u"everyone"_s, R"(<circle cx="9" cy="7.8" r="3.9"/><path d="M2.2 20.4c.2-4.2 3-6.7 6.8-6.7s6.6 2.5 6.8 6.7M15.6 4.2a3.9 3.9 0 0 1 0 7.2M18.2 14.4c2.2.9 3.5 3 3.6 6"/>)"},
         {u"nobody"_s, R"(<circle cx="12" cy="12" r="8.4"/><path d="M6.1 6.1l11.8 11.8"/>)"},
         {u"known"_s, R"(<circle cx="10" cy="7.8" r="3.9"/><path d="M3 20.4c.2-4.2 3.1-6.7 7-6.7 1.2 0 2.3.2 3.2.7M14.8 18.4l2.1 2.1 4.2-4.6"/>)"},
         {u"settings"_s, R"(<path d="M3.5 7.2h8.7M17.6 7.2h2.9M3.5 16.8h2.9M11.8 16.8h8.7"/><circle cx="14.9" cy="7.2" r="2.5"/><circle cx="9.1" cy="16.8" r="2.5"/>)"},
