@@ -4,7 +4,7 @@
 
 use std::io;
 use std::net::{SocketAddrV6, TcpStream};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustls::{ClientConfig, ServerConfig};
@@ -17,6 +17,7 @@ use crate::serve::{self, Place, Places};
 use crate::sock::{self, Stop};
 use crate::tls::{self, Got, Tls};
 use crate::upload::{Granted, Headers, IDLE_TIMEOUT, IncomingUpload, Receiver};
+use crate::util::Lock;
 use crate::{Error, Result};
 
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -33,6 +34,14 @@ const UPLOAD_TAIL: Duration = Duration::from_secs(5);
 /// For the lists of /Discover and /Ask, which are kept in memory. The largest hold a preview picture and
 /// the names of thousands of files: a few MB.
 pub const MAX_META: u64 = 16 << 20;
+/// For those of anything else: who the sender is, and no more
+const MAX_SMALL: u64 = 64 << 10;
+/// All of such a body has to come within this time
+pub(crate) const BODY_TIME: Duration = Duration::from_secs(120);
+/// All such bodies together, over HTTPS and HTTP/3, may take up this much,
+const MAX_HELD: u64 = 64 << 20;
+/// beside this much for every connection: for a usual /Ask there is always room
+const OWN_ROOM: u64 = 256 << 10;
 const MAX_LINE: usize = 8192;
 pub(crate) const MAX_HEAD: usize = 64 << 10;
 
@@ -348,6 +357,79 @@ pub struct Offer {
     pub grant: Option<u64>,
 }
 
+/// Memory for the bodies of requests until they are answered
+struct Budget {
+    held: Mutex<u64>,
+    max: u64,
+}
+
+static BUDGET: Budget = Budget { held: Mutex::new(0), max: MAX_HELD };
+
+/// What one connection has of it
+pub(crate) struct Room {
+    of: &'static Budget,
+    held: Mutex<u64>,
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        Room { of: &BUDGET, held: Mutex::new(0) }
+    }
+}
+
+impl Room {
+    fn set(&self, size: impl FnOnce(u64) -> u64) -> Result<(), u16> {
+        let (mut mine, mut all) = (self.held.hold(), self.of.held.hold());
+        let new = size(*mine);
+        let rest = *all - mine.saturating_sub(OWN_ROOM);
+        let sum = rest + new.saturating_sub(OWN_ROOM);
+        if new > *mine {
+            if new > MAX_META {
+                return Err(413);
+            }
+            if sum > *all && sum > self.of.max {
+                return Err(503);
+            }
+        }
+        (*mine, *all) = (new, sum);
+        Ok(())
+    }
+}
+
+/// The body of a request that is kept in memory
+pub(crate) struct Body {
+    room: Arc<Room>,
+    limit: u64,
+    pub data: Vec<u8>,
+}
+
+/// How long the body of a request for this may be
+fn body_limit(path: &str) -> u64 {
+    if path == "/Ask" { MAX_META } else { MAX_SMALL }
+}
+
+impl Body {
+    pub fn new(room: &Arc<Room>, path: &str) -> Body {
+        Body { room: room.clone(), limit: body_limit(path), data: Vec::new() }
+    }
+
+    /// Or else the status to refuse the request with
+    pub fn add(&mut self, piece: &[u8]) -> Result<(), u16> {
+        if (self.data.len() + piece.len()) as u64 > self.limit {
+            return Err(413);
+        }
+        self.room.set(|held| held + piece.len() as u64)?;
+        self.data.extend_from_slice(piece);
+        Ok(())
+    }
+}
+
+impl Drop for Body {
+    fn drop(&mut self) {
+        let _ = self.room.set(|held| held - self.data.len() as u64);
+    }
+}
+
 /// The receiver, as the servers see it (HTTPS and HTTP/3)
 pub trait Host: Receiver {
     /// Our name and model
@@ -440,6 +522,7 @@ pub(crate) fn reason(status: u16) -> &'static str {
         413 => "Content Too Large",
         416 => "Range Not Satisfiable",
         501 => "Not Implemented",
+        503 => "Service Unavailable",
         507 => "Insufficient Storage",
         _ => "Error",
     }
@@ -478,7 +561,7 @@ fn connection(host: &Arc<dyn Host>, config: &Arc<ServerConfig>, sock: TcpStream,
     let remote = &*place.remote;
     let tls = Tls::accept(sock, config.clone(), place.stop.clone(), HANDSHAKE_TIMEOUT)?;
     tls.set_write_timeout(STALL)?;
-    let mut c = Conversation { host, http: Http::new(tls), remote, granted: Granted::new(host.clone(), place.clone()), keep: true };
+    let mut c = Conversation { host, http: Http::new(tls), remote, granted: Granted::new(host.clone(), place.clone()), room: Arc::default(), keep: true };
     let mut idle = FIRST_REQUEST;
     while c.keep {
         let Head::Lines(lines) = c.http.head(idle)? else { break };
@@ -499,6 +582,7 @@ struct Conversation<'a> {
     http: Http<Tls>,
     remote: &'a str,
     granted: Granted,
+    room: Arc<Room>,
     /// The connection stays open for another request
     keep: bool,
 }
@@ -547,12 +631,37 @@ impl Conversation<'_> {
         if path == "/Upload" {
             return self.upload(headers);
         }
-        self.http.expect_body(&headers, MAX_META)?;
-        let body = self.http.body(STALL, false)?;
+        self.http.expect_body(&headers, body_limit(path))?;
+        let mut body = Body::new(&self.room, path);
+        if let Err(status) = self.fill(&mut body)? {
+            log::warn!("{path} from {} refused: {} bytes of it, and no room for more", self.remote, body.data.len());
+            drop(body);
+            self.refuse(status);
+            return Ok(REQUEST_IDLE);
+        }
         let (http, _busy) = (&mut self.http, self.granted.place.busy());
-        let (status, payload) = respond(&**self.host, path, &body, &self.granted, &mut || http.hung_up());
+        let (status, payload) = respond(&**self.host, path, &body.data, &self.granted, &mut || http.hung_up());
         self.answer(status, payload.as_ref(), false);
         Ok(REQUEST_IDLE)
+    }
+
+    /// Read all of it, or the status to refuse the request with
+    fn fill(&mut self, body: &mut Body) -> Result<Result<(), u16>> {
+        let end = Instant::now() + BODY_TIME;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match self.http.next(Some(STALL.min(left)))? {
+                Next::End => return Ok(Ok(())),
+                Next::Data(_) if left.is_zero() => return Err(timed_out(BODY_TIME)),
+                Next::Data(piece) => {
+                    if let Err(status) = body.add(piece) {
+                        return Ok(Err(status));
+                    }
+                }
+                Next::Eof => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
+                Next::Idle => return Err(timed_out(STALL.min(left))),
+            }
+        }
     }
 
     /// Straight to the disk, and answered as soon as the archive is whole
@@ -860,5 +969,33 @@ impl Link for Https {
 
     fn timeout(&self) -> Duration {
         self.timeout
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_for_bodies() {
+        static BUDGET: Budget = Budget { held: Mutex::new(0), max: 20 << 20 };
+        let room = || Arc::new(Room { of: &BUDGET, held: Mutex::new(0) });
+        let (one, two, three) = (room(), room(), room());
+        let some = vec![0; 1 << 20];
+        let with = |room: &Arc<Room>, megabytes: usize| {
+            let mut body = Body::new(room, "/Ask");
+            (0..megabytes).try_for_each(|_| body.add(&some)).map(|()| body)
+        };
+        let first = with(&one, 12).ok().unwrap();
+        assert_eq!(with(&one, 5).err(), Some(413)); // both of one connection
+        assert_eq!(with(&two, 9).err(), Some(503)); // both of all
+        let second = with(&two, 8).ok().unwrap();
+        // What is usual goes on
+        let mut small = Body::new(&three, "/Ask");
+        assert_eq!([small.add(&some[..OWN_ROOM as usize]), small.add(&some)], [Ok(()), Err(503)]);
+        assert_eq!(*BUDGET.held.hold(), (20 << 20) - 2 * OWN_ROOM);
+        drop((first, second, small));
+        assert_eq!((*BUDGET.held.hold(), *one.held.hold()), (0, 0));
+        assert_eq!(Body::new(&one, "/Discover").add(&some), Err(413));
     }
 }

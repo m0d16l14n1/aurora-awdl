@@ -5,7 +5,7 @@
 use std::io;
 use std::net::{Ipv6Addr, SocketAddrV6};
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use std::thread;
@@ -26,7 +26,8 @@ use crate::archive::Frames;
 use crate::cert::Cert;
 use crate::h3;
 use crate::http::{
-    AFTER_UPLOAD_IDLE, FIRST_REQUEST, HANDSHAKE_TIMEOUT, Host, Link, MAX_HEAD, MAX_META, STALL, closed, failure_status, respond, timed_out,
+    AFTER_UPLOAD_IDLE, BODY_TIME, Body, FIRST_REQUEST, HANDSHAKE_TIMEOUT, Host, Link, MAX_HEAD, MAX_META, Room, STALL, closed,
+    failure_status, respond, timed_out,
 };
 use crate::plist::Plist;
 use crate::serve::{Place, Places};
@@ -36,8 +37,10 @@ use crate::upload::{Granted, Headers, IDLE_TIMEOUT, IncomingUpload, Receiver, Up
 use crate::{Error, Result};
 
 const IDLE: Duration = Duration::from_secs(300);
-/// What the other side may send before we have read it
+/// What the other side may send before we have read it, over one connection
 const CONNECTION_WINDOW: u32 = 32 << 20;
+/// and before anybody said yes to it: with pieces missing in front, all of it lies in our memory
+const STRANGER_WINDOW: u32 = 1 << 20;
 const STREAM_WINDOW: u32 = 16 << 20;
 /// What fits into the 1484 bytes of awdl0 after the headers of IPv6 and UDP. Were it too much for the way
 /// to somebody, the losses would bring it down to 1200.
@@ -126,10 +129,10 @@ fn endpoint(rt: &Runtime, addr: SocketAddrV6, server: Option<ServerConfig>) -> R
     Ok(Endpoint::new(config, server, sock.into(), Arc::new(TokioRuntime))?)
 }
 
-fn transport(keep_alive: Option<Duration>) -> Arc<TransportConfig> {
+fn transport(keep_alive: Option<Duration>, window: u32) -> Arc<TransportConfig> {
     let mut t = TransportConfig::default();
     t.max_idle_timeout(IDLE.try_into().ok()).keep_alive_interval(keep_alive)
-        .receive_window(CONNECTION_WINDOW.into()).stream_receive_window(STREAM_WINDOW.into()).send_window(SEND_AHEAD)
+        .receive_window(window.into()).stream_receive_window(STREAM_WINDOW.into()).send_window(SEND_AHEAD)
         .initial_mtu(PAYLOAD).mtu_discovery_config(None)
         .max_concurrent_bidi_streams(REQUESTS.into()).max_concurrent_uni_streams(8u32.into());
     Arc::new(t)
@@ -264,7 +267,7 @@ impl Server {
         let mut tls = (*tls::server_config(cert)?).clone();
         tls.alpn_protocols = vec![b"h3".to_vec()];
         let mut config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).map_err(unusable)?));
-        config.transport_config(transport(None));
+        config.transport_config(transport(None, STRANGER_WINDOW));
         let rt = runtime()?;
         let endpoint = endpoint(&rt, addr, Some(config))?;
         let port = endpoint.local_addr()?.port();
@@ -308,8 +311,15 @@ async fn accept(endpoint: Endpoint, host: Arc<dyn Host>) {
 struct Caller {
     host: Arc<dyn Host>,
     granted: Granted,
-    /// Bytes of requests we hold for it
-    held: AtomicUsize,
+    room: Arc<Room>,
+    conn: Connection,
+}
+
+impl Caller {
+    /// Something big may come now
+    fn widen(&self) {
+        self.conn.set_receive_window(CONNECTION_WINDOW.into());
+    }
 }
 
 async fn connection(new: Incoming, place: Arc<Place>, host: Arc<dyn Host>) {
@@ -328,7 +338,7 @@ async fn connection(new: Incoming, place: Arc<Place>, host: Arc<dyn Host>) {
     }
     log::info!("HTTP/3 connection from {}", place.remote);
     greet(&conn);
-    let caller = Arc::new(Caller { granted: Granted::new(host.clone(), place.clone()), host, held: AtomicUsize::new(0) });
+    let caller = Arc::new(Caller { granted: Granted::new(host.clone(), place.clone()), host, room: Arc::default(), conn: conn.clone() });
     let mut next = timeout(FIRST_REQUEST, conn.accept_bi()).await.unwrap_or_else(|_| {
         conn.close(NO_ERROR, b"");
         Err(ConnectionError::LocallyClosed)
@@ -343,30 +353,9 @@ async fn connection(new: Incoming, place: Arc<Place>, host: Arc<dyn Host>) {
     place.stop.forget();
 }
 
-/// The body of a request that is kept in memory. All of those of one connection share the limit.
-struct Body {
-    of: Arc<Caller>,
-    data: Vec<u8>,
-}
-
-impl Body {
-    /// False: too much
-    fn add(&mut self, piece: &[u8]) -> bool {
-        let held = self.of.held.fetch_add(piece.len(), Ordering::Relaxed);
-        self.data.extend_from_slice(piece);
-        (held + piece.len()) as u64 <= MAX_META
-    }
-}
-
-impl Drop for Body {
-    fn drop(&mut self) {
-        self.of.held.fetch_sub(self.data.len(), Ordering::Relaxed);
-    }
-}
-
 async fn request(caller: Arc<Caller>, mut send: SendStream, mut r: Reader) {
     let remote = &*caller.granted.place.remote;
-    let Ok(Step::Head(headers)) = r.step().await else {
+    let Ok(Ok(Step::Head(headers))) = timeout(STALL, r.step()).await else {
         log::debug!("HTTP/3 from {remote}: a stream without a request");
         let _ = send.reset(MESSAGE_ERROR);
         return;
@@ -378,22 +367,23 @@ async fn request(caller: Arc<Caller>, mut send: SendStream, mut r: Reader) {
     if post && path == "/Upload" {
         return upload(caller, send, r, headers).await;
     }
-    let mut body = Body { of: caller.clone(), data: Vec::new() };
-    loop {
-        match r.step().await {
-            Ok(Step::Data) => {
-                if !body.add(r.take()) {
-                    drop(body); // the next request has the room again
-                    return refuse(send, r, &path, 413).await;
+    let mut body = Body::new(&caller.room, &path);
+    let all = async {
+        loop {
+            match r.step().await {
+                Ok(Step::Data) => body.add(r.take())?,
+                Ok(Step::Head(_)) => {} // after the body: nothing we know
+                Ok(Step::End) => return Ok(()),
+                Err(e) => {
+                    log::warn!("HTTP/3 {path} from {remote}: {e}");
+                    return Err(400);
                 }
             }
-            Ok(Step::Head(_)) => {} // after the body: nothing we know
-            Ok(Step::End) => break,
-            Err(e) => {
-                log::warn!("HTTP/3 {path} from {remote}: {e}");
-                return refuse(send, r, &path, 400).await;
-            }
         }
+    };
+    if let Err(status) = timeout(BODY_TIME, all).await.unwrap_or(Err(400)) {
+        drop(body); // the next request has the room again
+        return refuse(send, r, &path, status).await;
     }
     if !post {
         answer(&mut send, &path, 404, None).await;
@@ -414,6 +404,9 @@ async fn request(caller: Arc<Caller>, mut send: SendStream, mut r: Reader) {
         }
     };
     let (status, payload) = done.unwrap_or((500, None));
+    if path == "/Ask" && status == 200 {
+        caller.widen();
+    }
     answer(&mut send, &path, status, payload.as_ref()).await;
 }
 
@@ -458,6 +451,7 @@ async fn upload(caller: Arc<Caller>, mut send: SendStream, mut r: Reader, header
         log::warn!("HTTP/3 upload from {} refused: it has no accepted request", caller.granted.place.remote);
         return refuse(send, r, "/Upload", 401).await;
     };
+    caller.widen();
     let (rt, _busy) = (Handle::current(), caller.granted.place.busy());
     if let Ok(Some((send, r, status))) = spawn_blocking(move || take_upload(&rt, &caller, grant, send, r, headers)).await {
         refuse(send, r, "/Upload", status).await;
@@ -631,7 +625,7 @@ impl H3 {
                 tls.alpn_protocols = vec![b"h3".to_vec()];
                 tls.enable_sni = true;
                 let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).map_err(unusable)?));
-                config.transport_config(transport(Some(Duration::from_secs(10)))); // a person may take minutes for the answer
+                config.transport_config(transport(Some(Duration::from_secs(10)), CONNECTION_WINDOW)); // a person may take minutes for the answer
                 CONFIG.get_or_init(|| config).clone()
             }
         };
