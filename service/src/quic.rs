@@ -26,9 +26,10 @@ use crate::archive::Frames;
 use crate::cert::Cert;
 use crate::h3;
 use crate::http::{
-    AFTER_UPLOAD_IDLE, HANDSHAKE_TIMEOUT, Host, Link, MAX_HEAD, MAX_META, Place, Places, STALL, closed, failure_status, respond, timed_out,
+    AFTER_UPLOAD_IDLE, HANDSHAKE_TIMEOUT, Host, Link, MAX_HEAD, MAX_META, STALL, closed, failure_status, respond, timed_out,
 };
 use crate::plist::Plist;
+use crate::serve::{Place, Places};
 use crate::sock::{self, Stop};
 use crate::tls;
 use crate::upload::{Headers, IDLE_TIMEOUT, IncomingUpload, Receiver};

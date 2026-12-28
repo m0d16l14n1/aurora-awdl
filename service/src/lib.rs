@@ -25,7 +25,9 @@ pub mod names;
 pub mod outbox;
 pub mod pipe;
 pub mod plist;
+pub mod program;
 pub mod quic;
+pub mod serve;
 pub mod service;
 pub mod sock;
 pub mod tls;
@@ -34,5 +36,6 @@ pub mod trust;
 pub mod upload;
 pub mod user;
 pub mod util;
+pub mod web;
 
 pub use error::{Error, Result};

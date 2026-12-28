@@ -2,25 +2,21 @@
 //! File sharing over HTTPS: `Server` takes files, `Client` over `Https` sends them. Three requests make a
 //! transfer: /Discover (who are you), /Ask (may I, with the names of the files) and /Upload (the archive).
 
-use std::collections::HashMap;
 use std::io;
-use std::net::{SocketAddr, SocketAddrV6, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::{self, JoinHandle};
+use std::net::{SocketAddrV6, TcpStream};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustls::{ClientConfig, ServerConfig};
 use serde_json::Value;
-use socket2::{Domain, Socket, Type};
 
 use crate::archive::{Bundle, Frames, MAX_EXTRACT};
 use crate::cert::Cert;
 use crate::plist::{Plist, dict};
+use crate::serve::{self, Places};
 use crate::sock::{self, Stop};
 use crate::tls::{self, Got, Tls};
 use crate::upload::{Headers, IDLE_TIMEOUT, IncomingUpload, Receiver};
-use crate::util::Lock;
 use crate::{Error, Result};
 
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -37,9 +33,6 @@ const UPLOAD_TAIL: Duration = Duration::from_secs(5);
 pub const MAX_META: u64 = 16 << 20;
 const MAX_LINE: usize = 8192;
 pub(crate) const MAX_HEAD: usize = 64 << 10;
-/// Every connection is a thread; one peer must not be able to use them all up.
-const MAX_CONNECTIONS: usize = 64;
-const MAX_PER_PEER: usize = 12;
 
 pub const MEDIA_CAPABILITIES: &[u8] = br#"{"Version":1,"Codecs":{"hvc1":{"Profiles":{"Main":{"MaxLevel":153}}}},"ContainerFormats":{"public.heic":{},"public.jpeg":{},"public.png":{}}}"#;
 
@@ -67,15 +60,33 @@ enum State {
     Done,
 }
 
-enum Head {
+pub(crate) enum Head {
     Lines(Vec<String>),
     Idle,
     End,
 }
 
-/// Heads and bodies off a TLS connection. What was read past one stays for the next.
-struct Http {
-    tls: Tls,
+/// What a conversation goes over: TLS, or the socket itself
+pub(crate) trait Conn {
+    /// Append what comes next: at least one byte, unless it says otherwise
+    fn read(&mut self, out: &mut Vec<u8>, timeout: Option<Duration>) -> Got;
+    /// Send these pieces as one
+    fn write(&mut self, parts: &[&[u8]]) -> io::Result<()>;
+}
+
+impl Conn for Tls {
+    fn read(&mut self, out: &mut Vec<u8>, timeout: Option<Duration>) -> Got {
+        Tls::read(self, out, timeout)
+    }
+
+    fn write(&mut self, parts: &[&[u8]]) -> io::Result<()> {
+        Tls::write(self, parts)
+    }
+}
+
+/// Heads and bodies off a connection. What was read past one stays for the next.
+pub(crate) struct Http<C> {
+    pub conn: C,
     buf: Vec<u8>,
     at: usize,
     state: State,
@@ -89,9 +100,9 @@ fn bad_request(text: impl Into<String>) -> Error {
     Error::bad(text)
 }
 
-impl Http {
-    fn new(tls: Tls) -> Self {
-        Http { tls, buf: Vec::new(), at: 0, state: State::Done, chunked: false, left: 0, size: 0, limit: 0 }
+impl<C: Conn> Http<C> {
+    pub fn new(conn: C) -> Self {
+        Http { conn, buf: Vec::new(), at: 0, state: State::Done, chunked: false, left: 0, size: 0, limit: 0 }
     }
 
     fn fill(&mut self, timeout: Option<Duration>) -> Got {
@@ -101,7 +112,7 @@ impl Http {
             self.buf.drain(..self.at);
         }
         self.at = 0;
-        self.tls.read(&mut self.buf, timeout)
+        self.conn.read(&mut self.buf, timeout)
     }
 
     /// The other side has gone. What it sends meanwhile is kept.
@@ -110,7 +121,7 @@ impl Http {
     }
 
     /// The lines of the next head. `idle` is the time until it begins.
-    fn head(&mut self, idle: Duration) -> Result<Head> {
+    pub fn head(&mut self, idle: Duration) -> Result<Head> {
         let mut timeout = idle;
         loop {
             while matches!(self.buf.get(self.at), Some(b'\r' | b'\n')) {
@@ -141,7 +152,7 @@ impl Http {
     }
 
     /// The body these headers announce
-    fn expect_body(&mut self, headers: &Headers, limit: u64) -> Result<()> {
+    pub fn expect_body(&mut self, headers: &Headers, limit: u64) -> Result<()> {
         let length = if chunked(headers) {
             None
         } else {
@@ -183,7 +194,7 @@ impl Http {
     }
 
     /// The next piece of the body
-    fn next(&mut self, timeout: Option<Duration>) -> Result<Next<'_>> {
+    pub fn next(&mut self, timeout: Option<Duration>) -> Result<Next<'_>> {
         loop {
             if self.state == State::Done {
                 return Ok(Next::End);
@@ -211,7 +222,7 @@ impl Http {
     }
 
     /// Read past what is left of the body; true once its end came.
-    fn drain(&mut self, timeout: Duration) -> bool {
+    pub fn drain(&mut self, timeout: Duration) -> bool {
         let end = Instant::now() + timeout;
         loop {
             match self.next(Some(end.saturating_duration_since(Instant::now()))) {
@@ -223,7 +234,7 @@ impl Http {
     }
 
     /// All of the body. `open`: it goes on until the connection ends.
-    fn body(&mut self, timeout: Duration, open: bool) -> Result<Vec<u8>> {
+    pub fn body(&mut self, timeout: Duration, open: bool) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         loop {
             match self.next(Some(timeout))? {
@@ -234,6 +245,40 @@ impl Http {
                                                        format!("the other device closed the connection after {} bytes", out.len())).into()),
                 Next::Idle => return Err(timed_out(timeout)),
             }
+        }
+    }
+
+    /// Is there nothing left to read of the body?
+    pub fn body_over(&self) -> bool {
+        self.state == State::Done
+    }
+
+    /// The answer to the request just sent: its status and body, and whether the connection can take another
+    pub fn answer(&mut self, timeout: Duration, limit: u64) -> Result<(u16, Vec<u8>, bool)> {
+        loop {
+            let lines = match self.head(timeout)? {
+                Head::Lines(lines) => lines,
+                Head::Idle => return Err(timed_out(timeout)),
+                Head::End => return Err(io::Error::new(io::ErrorKind::ConnectionReset, "the other device closed the connection without an answer").into()),
+            };
+            let mut first = lines[0].split_whitespace();
+            let (version, status) = (first.next().unwrap_or_default(), first.next().and_then(|s| s.parse::<u16>().ok()));
+            let Some(status) = status.filter(|_| version.starts_with("HTTP/1.")) else {
+                return Err(bad_request("the other device gave an answer that is not HTTP"));
+            };
+            if (100..200).contains(&status) {
+                continue;
+            }
+            let headers = headers(&lines[1..])?;
+            let open = !chunked(&headers) && headers.get("Content-Length").is_none() && status != 204;
+            if open {
+                self.expect(Some(limit), limit);
+            } else {
+                self.expect_body(&headers, limit)?;
+            }
+            let body = self.body(timeout, open)?;
+            log::debug!("HTTP {status}, {} bytes, headers {:?}", body.len(), headers.0);
+            return Ok((status, body, !open && stays_open(version, &headers)));
         }
     }
 }
@@ -256,11 +301,11 @@ fn head_end(data: &[u8]) -> Option<usize> {
     None
 }
 
-fn chunked(headers: &Headers) -> bool {
+pub(crate) fn chunked(headers: &Headers) -> bool {
     headers.text("Transfer-Encoding").to_ascii_lowercase().contains("chunked")
 }
 
-fn headers(lines: &[String]) -> Result<Headers> {
+pub(crate) fn headers(lines: &[String]) -> Result<Headers> {
     let mut out = Headers::default();
     for line in lines.iter().filter(|l| !l.is_empty()) {
         if line.starts_with([' ', '\t']) {
@@ -276,7 +321,7 @@ fn headers(lines: &[String]) -> Result<Headers> {
 }
 
 /// Does the connection stay open after this message?
-fn stays_open(version: &str, headers: &Headers) -> bool {
+pub(crate) fn stays_open(version: &str, headers: &Headers) -> bool {
     let connection = headers.text("Connection").to_ascii_lowercase();
     if version == "HTTP/1.0" { connection.contains("keep-alive") } else { !connection.contains("close") }
 }
@@ -375,13 +420,18 @@ fn read_ask(body: &[u8], remote: &str) -> Result<Offer> {
     Ok(offer)
 }
 
-fn reason(status: u16) -> &'static str {
+pub(crate) fn reason(status: u16) -> &'static str {
     match status {
         100 => "Continue",
         200 => "OK",
+        204 => "No Content",
+        206 => "Partial Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        413 => "Content Too Large",
+        416 => "Range Not Satisfiable",
         501 => "Not Implemented",
         507 => "Insufficient Storage",
         _ => "Error",
@@ -393,156 +443,34 @@ pub fn failure_status(e: &Error) -> u16 {
     if matches!(e, Error::Io(e) if matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded)) { 507 } else { 400 }
 }
 
-struct Shared {
-    host: Arc<dyn Host>,
-    tls: Arc<ServerConfig>,
-    places: Arc<Places>,
-    open: Mutex<HashMap<u64, Arc<Stop>>>,
-    next: AtomicU64,
-    closing: AtomicBool,
-}
-
-pub struct Server {
-    shared: Arc<Shared>,
-    #[cfg(unix)]
-    listener: TcpListener,
-    addr: SocketAddr,
-    thread: Option<JoinHandle<()>>,
-}
+pub struct Server(serve::Server);
 
 impl Server {
     pub fn start(addr: SocketAddrV6, cert: &Cert, host: Arc<dyn Host>) -> Result<Server> {
-        let sock = Socket::new(Domain::IPV6, Type::STREAM, None)?;
-        // Not on Windows: there it would let another program take the port over
-        #[cfg(unix)]
-        sock.set_reuse_address(true)?;
-        #[cfg(target_os = "linux")]
-        let _ = sock.set_freebind_v6(true);
-        sock::tune(&sock); // what it accepts inherits it
-        sock.bind(&addr.into())?;
-        sock.listen(32)?;
-        let listener = TcpListener::from(sock);
-        let addr = listener.local_addr()?;
-        let shared = Arc::new(Shared {
-            host, tls: tls::server_config(cert)?, places: Arc::default(), open: Mutex::default(), next: AtomicU64::new(0),
-            closing: AtomicBool::new(false),
-        });
-        let (l, s) = (listener.try_clone()?, shared.clone());
-        let thread = thread::Builder::new().name("awdl-https".into()).spawn(move || accept(&l, &s))?;
-        Ok(Server {
-            shared, addr, thread: Some(thread),
-            #[cfg(unix)]
-            listener,
-        })
+        let listener = serve::listen(addr.into(), |sock| {
+            #[cfg(target_os = "linux")]
+            let _ = sock.set_freebind_v6(true);
+            sock::tune(sock);
+        })?;
+        let config = tls::server_config(cert)?;
+        Ok(Server(serve::Server::start("awdl-https", listener, Places::default(), move |sock, stop, remote| connection(&host, &config, sock, stop, remote))?))
     }
 
     pub fn port(&self) -> u16 {
-        self.addr.port()
+        self.0.port()
     }
 
     /// Stop taking connections and end those that are open. A phone keeps one for minutes, and would go on
     /// talking to a receiver that is off.
     pub fn stop(&mut self) {
-        let Some(thread) = self.thread.take() else { return };
-        self.shared.closing.store(true, Ordering::Release);
-        #[cfg(unix)] // wakes the thread that waits for the next connection
-        let _ = socket2::SockRef::from(&self.listener).shutdown(std::net::Shutdown::Both);
-        for stop in self.shared.open.hold().values() {
-            stop.now();
-        }
-        let _ = thread.join();
+        self.0.stop();
     }
 }
 
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-fn accept(listener: &TcpListener, shared: &Arc<Shared>) {
-    let closing = || shared.closing.load(Ordering::Acquire);
-    while !closing() {
-        if !matches!(sock::readable(listener, None, &closing), Ok(true)) || closing() {
-            continue;
-        }
-        let (sock, addr) = match listener.accept() {
-            Ok(new) => new,
-            Err(e) => {
-                if !closing() && !matches!(e.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted) {
-                    log::warn!("Taking a connection failed: {e}");
-                    thread::sleep(Duration::from_millis(100)); // out of descriptors, most likely
-                }
-                continue;
-            }
-        };
-        let remote = addr.ip().to_string();
-        let Some(place) = Place::take(&shared.places, &remote) else { continue };
-        let shared = shared.clone();
-        let run = move || {
-            if let Err(e) = connection(&shared, sock, &place.remote) {
-                log::debug!("connection from {} ended: {e}", place.remote);
-            }
-        };
-        if let Err(e) = thread::Builder::new().name("awdl-conn".into()).spawn(run) {
-            log::warn!("No thread for a connection: {e}");
-        }
-    }
-}
-
-/// The connections that are open, by address
-#[derive(Default)]
-pub(crate) struct Places(Mutex<HashMap<String, usize>>);
-
-/// One of the connections we allow; given back when dropped
-pub(crate) struct Place {
-    places: Arc<Places>,
-    pub remote: String,
-}
-
-impl Place {
-    pub fn take(places: &Arc<Places>, remote: &str) -> Option<Place> {
-        let mut count = places.0.hold();
-        let (mine, all) = (count.get(remote).copied().unwrap_or(0), count.values().sum::<usize>());
-        if mine >= MAX_PER_PEER || all >= MAX_CONNECTIONS {
-            log::warn!("Refused a connection from {remote}: {mine} open from it, {all} in all");
-            return None;
-        }
-        count.insert(remote.into(), mine + 1);
-        Some(Place { places: places.clone(), remote: remote.into() })
-    }
-}
-
-impl Drop for Place {
-    fn drop(&mut self) {
-        let mut count = self.places.0.hold();
-        if let Some(n) = count.get_mut(&self.remote) {
-            *n -= 1;
-            if *n == 0 {
-                count.remove(&self.remote);
-            }
-        }
-    }
-}
-
-fn connection(shared: &Arc<Shared>, sock: TcpStream, remote: &str) -> Result<()> {
-    let stop = Arc::new(Stop::default());
-    stop.watch(&sock)?;
-    let id = shared.next.fetch_add(1, Ordering::Relaxed);
-    shared.open.hold().insert(id, stop.clone());
-    struct Listed<'a>(&'a Shared, u64);
-    impl Drop for Listed<'_> {
-        fn drop(&mut self) {
-            self.0.open.hold().remove(&self.1);
-        }
-    }
-    let _listed = Listed(shared, id);
-    if shared.closing.load(Ordering::Acquire) {
-        return Ok(()); // stop() may have gone through the list before we were in it
-    }
-    let tls = Tls::accept(sock, shared.tls.clone(), stop.clone(), HANDSHAKE_TIMEOUT)?;
+fn connection(host: &Arc<dyn Host>, config: &Arc<ServerConfig>, sock: TcpStream, stop: Arc<Stop>, remote: &str) -> Result<()> {
+    let tls = Tls::accept(sock, config.clone(), stop.clone(), HANDSHAKE_TIMEOUT)?;
     tls.set_write_timeout(STALL)?;
-    let mut c = Conversation { host: &shared.host, http: Http::new(tls), remote, stop, keep: true };
+    let mut c = Conversation { host, http: Http::new(tls), remote, stop, keep: true };
     let mut idle = REQUEST_IDLE;
     while c.keep {
         let Head::Lines(lines) = c.http.head(idle)? else { break };
@@ -560,7 +488,7 @@ fn connection(shared: &Arc<Shared>, sock: TcpStream, remote: &str) -> Result<()>
 
 struct Conversation<'a> {
     host: &'a Arc<dyn Host>,
-    http: Http,
+    http: Http<Tls>,
     remote: &'a str,
     stop: Arc<Stop>,
     /// The connection stays open for another request
@@ -578,7 +506,7 @@ impl Conversation<'_> {
             body.as_ref().map_or(0, Vec::len), if close { "Connection: close\r\n" } else { "" },
         );
         self.keep &= !close;
-        match self.http.tls.write(&[head.as_bytes(), &body.unwrap_or_default()]) {
+        match self.http.conn.write(&[head.as_bytes(), &body.unwrap_or_default()]) {
             Ok(()) => true,
             Err(e) => {
                 self.keep = false;
@@ -605,7 +533,7 @@ impl Conversation<'_> {
             return Ok(REQUEST_IDLE);
         }
         if headers.text("Expect").eq_ignore_ascii_case("100-continue") {
-            self.http.tls.write(&[b"HTTP/1.1 100 Continue\r\n\r\n"])?;
+            self.http.conn.write(&[b"HTTP/1.1 100 Continue\r\n\r\n"])?;
         }
         self.host.peer(self.remote);
         if path == "/Upload" {
@@ -623,7 +551,7 @@ impl Conversation<'_> {
     fn upload(&mut self, headers: Headers) -> Result<Duration> {
         let remote = self.remote;
         self.http.expect_body(&headers, MAX_EXTRACT)?;
-        if self.http.state == State::Done {
+        if self.http.body_over() {
             log::info!("Upload: 0 bytes (no body) from {remote}");
             self.answer(200, None, false);
             return Ok(REQUEST_IDLE);
@@ -798,7 +726,7 @@ pub struct Https {
     to: SocketAddrV6,
     timeout: Duration,
     stop: Arc<Stop>,
-    http: Option<Http>,
+    http: Option<Http<Tls>>,
 }
 
 impl Https {
@@ -811,7 +739,7 @@ impl Https {
         self.stop.clone()
     }
 
-    fn open(&mut self, timeout: Duration) -> Result<&mut Http> {
+    fn open(&mut self, timeout: Duration) -> Result<&mut Http<Tls>> {
         if self.stop.is_set() {
             return Err(Error::Cancelled);
         }
@@ -829,7 +757,7 @@ impl Https {
             self.http = Some(Http::new(Tls::connect(self.to.into(), config, self.stop.clone(), within)?));
         }
         let http = self.http.as_mut().unwrap();
-        http.tls.set_write_timeout(timeout)?;
+        http.conn.set_write_timeout(timeout)?;
         Ok(http)
     }
 
@@ -843,35 +771,11 @@ impl Https {
 
     /// The answer; the connection is closed if it has to be.
     fn answer(&mut self, timeout: Duration) -> Result<(u16, Vec<u8>)> {
-        let http = self.http.as_mut().ok_or(Error::Cancelled)?;
-        loop {
-            let lines = match http.head(timeout)? {
-                Head::Lines(lines) => lines,
-                Head::Idle => return Err(timed_out(timeout)),
-                Head::End => return Err(io::Error::new(io::ErrorKind::ConnectionReset, "the other device closed the connection without an answer").into()),
-            };
-            let mut first = lines[0].split_whitespace();
-            let (version, status) = (first.next().unwrap_or_default(), first.next().and_then(|s| s.parse::<u16>().ok()));
-            let Some(status) = status.filter(|_| version.starts_with("HTTP/1.")) else {
-                return Err(bad_request("the other device gave an answer that is not HTTP"));
-            };
-            if (100..200).contains(&status) {
-                continue;
-            }
-            let headers = headers(&lines[1..])?;
-            let open = !chunked(&headers) && headers.get("Content-Length").is_none() && status != 204;
-            if open {
-                http.expect(Some(MAX_META), MAX_META);
-            } else {
-                http.expect_body(&headers, MAX_META)?;
-            }
-            let body = http.body(timeout, open)?;
-            log::debug!("HTTP {status}, {} bytes, headers {:?}", body.len(), headers.0);
-            if open || !stays_open(version, &headers) {
-                self.http = None;
-            }
-            return Ok((status, body));
+        let (status, body, open) = self.http.as_mut().ok_or(Error::Cancelled)?.answer(timeout, MAX_META)?;
+        if !open {
+            self.http = None;
         }
+        Ok((status, body))
     }
 
     /// Whatever went wrong after a cancel is the cancel
@@ -902,7 +806,7 @@ impl Link for Https {
         loop {
             let kept = self.http.is_some();
             let result = (|| {
-                self.open(timeout)?.tls.write(&[head.as_bytes(), body])?;
+                self.open(timeout)?.conn.write(&[head.as_bytes(), body])?;
                 self.answer(timeout)
             })();
             match self.settled(result) {
@@ -917,7 +821,7 @@ impl Link for Https {
         let head = self.head("/Upload", "Transfer-Encoding: chunked\r\n", headers);
         let mut wire = 0;
         let mut send = || -> Result<()> {
-            let tls = &mut self.open(stall)?.tls;
+            let tls = &mut self.open(stall)?.conn;
             tls.write(&[head.as_bytes()])?;
             while let Some((frame, raw)) = frames.next_frame()? {
                 for part in frame.chunks(CHUNK) {
