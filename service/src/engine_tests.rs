@@ -25,7 +25,7 @@ struct Radio {
     refuse: u32,
     /// The next look at it panics, or turning it on
     broken: bool,
-    /// So does the next news of a transfer in this state
+    /// So does the next news of this name, or of a transfer in this state
     broken_news: Option<&'static str>,
     services: Vec<u8>,
     /// It does not take so many of them
@@ -130,7 +130,7 @@ fn air_with(change: impl FnOnce(&mut Options)) -> Air {
     let to = told.clone();
     let of = radio.clone();
     let tell: Tell = Box::new(move |signal, args| {
-        let broken = of.hold().broken_news.take_if(|state| signal == "TransferChanged" && args[0]["state"] == **state);
+        let broken = of.hold().broken_news.take_if(|what| signal == *what || signal == "TransferChanged" && args[0]["state"] == **what);
         assert!(broken.is_none(), "this is part of a test");
         to.hold().push((signal, args));
     });
@@ -1206,6 +1206,21 @@ fn a_bug_while_it_sends() {
     let answer = answers_with(&phone, true);
     assert_eq!(air.ended(&air.send_to(port))["state"], "done");
     answer.join().unwrap();
+}
+
+#[test]
+fn a_bug_once_all_is_here() {
+    let ((other, port), air) = (receiver(), air());
+    air.turn_on();
+    Listener::peer(&**air, &phone("abc", "::1", port));
+    other.radio.hold().broken_news = Some("HandoffReceived");
+    let answer = answers_with(&other, true);
+    assert_eq!(air.ended(&air.send_text("abc", "https://example.org/", "A").unwrap())["state"], "done");
+    answer.join().unwrap();
+    let got = other.ended(other.last()["id"].as_str().unwrap());
+    assert_eq!((&got["state"], &got["error"]), (&"failed".into(), &"could not hand over the files".into()));
+    assert!(other.links().is_empty());
+    assert!(other.options.staging.join("A.webloc").is_file()); // the next start finds it there
 }
 
 #[test]
