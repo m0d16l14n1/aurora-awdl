@@ -131,13 +131,33 @@ impl<C: Conn> Http<C> {
         self.buf.len() - self.at < MAX_HEAD && self.fill(Some(Duration::ZERO)) == Got::End
     }
 
-    /// The lines of the next head. `idle` is the time until it begins.
-    pub fn head(&mut self, idle: Duration) -> Result<Head> {
-        let mut timeout = idle;
+    /// Empty lines before a head are allowed
+    fn skip_empty(&mut self) {
+        while matches!(self.buf.get(self.at), Some(b'\r' | b'\n')) {
+            self.at += 1;
+        }
+    }
+
+    /// Wait for the next head to begin.
+    pub fn wait(&mut self, idle: Duration) -> Got {
+        let end = Instant::now() + idle;
         loop {
-            while matches!(self.buf.get(self.at), Some(b'\r' | b'\n')) {
-                self.at += 1; // empty lines before a request are allowed
+            self.skip_empty();
+            if self.at < self.buf.len() {
+                return Got::Data;
             }
+            match self.fill(Some(end.saturating_duration_since(Instant::now()))) {
+                Got::Data => {}
+                other => return other,
+            }
+        }
+    }
+
+    /// The lines of the next head, all of which has to come within this time
+    pub fn head(&mut self, time: Duration) -> Result<Head> {
+        let end = Instant::now() + time;
+        loop {
+            self.skip_empty();
             let new = &self.buf[self.at..];
             if let Some(end) = head_end(new) {
                 let text = String::from_utf8_lossy(&new[..end]);
@@ -148,8 +168,8 @@ impl<C: Conn> Http<C> {
             if new.len() > MAX_HEAD {
                 return Err(bad_request("endless headers"));
             }
-            match self.fill(Some(timeout)) {
-                Got::Data => timeout = STALL,
+            match self.fill(Some(end.saturating_duration_since(Instant::now()))) {
+                Got::Data => {}
                 Got::Idle => return Ok(Head::Idle),
                 Got::End => return Ok(Head::End),
             }
@@ -244,17 +264,17 @@ impl<C: Conn> Http<C> {
         }
     }
 
-    /// All of the body. `open`: it goes on until the connection ends.
-    pub fn body(&mut self, timeout: Duration, open: bool) -> Result<Vec<u8>> {
+    /// All of the body, or none if it has not come by then. `open`: it goes on until the connection ends.
+    fn body(&mut self, end: Instant, open: bool) -> Result<Option<Vec<u8>>> {
         let mut out = Vec::new();
         loop {
-            match self.next(Some(timeout))? {
+            match self.next(Some(end.saturating_duration_since(Instant::now())))? {
                 Next::Data(piece) => out.extend_from_slice(piece),
-                Next::End => return Ok(out),
-                Next::Eof if open => return Ok(out),
+                Next::End => return Ok(Some(out)),
+                Next::Eof if open => return Ok(Some(out)),
                 Next::Eof => return Err(io::Error::new(io::ErrorKind::ConnectionReset,
                                                        format!("the other device closed the connection after {} bytes", out.len())).into()),
-                Next::Idle => return Err(timed_out(timeout)),
+                Next::Idle => return Ok(None),
             }
         }
     }
@@ -264,20 +284,24 @@ impl<C: Conn> Http<C> {
         self.state == State::Done
     }
 
-    /// The answer to the request just sent: its status and body, and whether the connection can take another
-    pub fn answer(&mut self, timeout: Duration, limit: u64) -> Result<(u16, Vec<u8>, bool)> {
+    /// The answer to the request just sent, all of which has to come within this time: its status and body,
+    /// and whether the connection can take another
+    pub fn answer(&mut self, time: Duration, limit: u64) -> Result<(u16, Vec<u8>, bool)> {
+        let end = Instant::now() + time;
+        let late = || Err(io::Error::new(io::ErrorKind::TimedOut, format!("no answer within {} s", time.as_secs())).into());
         loop {
-            let lines = match self.head(timeout)? {
+            let lines = match self.head(end.saturating_duration_since(Instant::now()))? {
                 Head::Lines(lines) => lines,
-                Head::Idle => return Err(timed_out(timeout)),
+                Head::Idle => return late(),
                 Head::End => return Err(io::Error::new(io::ErrorKind::ConnectionReset, "the other device closed the connection without an answer").into()),
             };
-            let mut first = lines[0].split_whitespace();
-            let (version, status) = (first.next().unwrap_or_default(), first.next().and_then(|s| s.parse::<u16>().ok()));
-            let Some(status) = status.filter(|_| version.starts_with("HTTP/1.")) else {
+            let Some((version, status)) = status_of(&lines[0]) else {
                 return Err(bad_request("the other device gave an answer that is not HTTP"));
             };
             if (100..200).contains(&status) {
+                if Instant::now() >= end {
+                    return late();
+                }
                 continue;
             }
             let headers = headers(&lines[1..])?;
@@ -287,7 +311,7 @@ impl<C: Conn> Http<C> {
             } else {
                 self.expect_body(&headers, limit)?;
             }
-            let body = self.body(timeout, open)?;
+            let Some(body) = self.body(end, open)? else { return late() };
             log::debug!("HTTP {status}, {} bytes, headers {:?}", body.len(), headers.0);
             return Ok((status, body, !open && stays_open(version, &headers)));
         }
@@ -296,6 +320,13 @@ impl<C: Conn> Http<C> {
 
 pub(crate) fn timed_out(after: Duration) -> Error {
     io::Error::new(io::ErrorKind::TimedOut, format!("nothing came for {} s", after.as_secs())).into()
+}
+
+/// The version and the status in the first line of an answer
+fn status_of(line: &str) -> Option<(&str, u16)> {
+    let mut words = line.split_whitespace();
+    let version = words.next().filter(|v| v.starts_with("HTTP/1."))?;
+    Some((version, words.next()?.parse().ok()?))
 }
 
 /// Where the lines of a head end, the empty one included
@@ -563,8 +594,8 @@ fn connection(host: &Arc<dyn Host>, config: &Arc<ServerConfig>, sock: TcpStream,
     tls.set_write_timeout(STALL)?;
     let mut c = Conversation { host, http: Http::new(tls), remote, granted: Granted::new(host.clone(), place.clone()), room: Arc::default(), keep: true };
     let mut idle = FIRST_REQUEST;
-    while c.keep {
-        let Head::Lines(lines) = c.http.head(idle)? else { break };
+    while c.keep && c.http.wait(idle) == Got::Data {
+        let Head::Lines(lines) = c.http.head(STALL)? else { break };
         match c.request(&lines) {
             Ok(next) => idle = next,
             Err(e) => {

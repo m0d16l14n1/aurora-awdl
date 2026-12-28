@@ -237,7 +237,7 @@ impl Server {
             sock.set_nodelay(true)?;
             sock.set_write_timeout(Some(PATIENCE))?;
             let mut http = Http::new(Plain { sock, stop: place.stop.clone() });
-            while let Head::Lines(lines) = http.head(PATIENCE)? {
+            while http.wait(PATIENCE) == Got::Data && let Head::Lines(lines) = http.head(PATIENCE)? {
                 let _busy = place.busy();
                 let Some(mut request) = read(&lines, &place.remote, &mut http) else {
                     http.conn.write(&[b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"])?;
