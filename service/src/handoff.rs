@@ -29,14 +29,14 @@ use crate::bluez;
 use crate::cert::Cert;
 use crate::link::{Interface, Link, Neighbors};
 use crate::mdns::{self, Mdns, ServiceRecord};
-use crate::serve::{self, Places};
-use crate::sock::Stop;
+use crate::serve::{self, Place, Places};
 use crate::tls::{self, Got, Tls};
 use crate::util::{Event, Lock, hex, sha256, token_hex, unhex, unix_time};
 use crate::{Error, Result, dns, names, program};
 
 const SERVICE: &str = "_aurora-handoff._tcp.local.";
-pub const PORT: u16 = 8774;
+/// Not 8774: there the shared clipboard waits for a Mac
+pub const PORT: u16 = 8776;
 const PROTOCOL: &str = "2";
 const MAX_TEXT: usize = 1 << 20;
 /// A character may take six bytes in JSON
@@ -232,10 +232,15 @@ impl Clipboard for Desktop {
         if let Some(answer) = self.klipper(None) {
             return answer.body().deserialize().ok();
         }
-        [&["wl-paste", "--no-newline"][..], &["xclip", "-o", "-selection", "clipboard"]].iter().find_map(|line| {
+        let ask = |line: &[&str]| {
             let (out, worked) = program::ask(Command::new(program::on_path(line[0])?).args(&line[1..]), PATIENCE).ok()?;
             String::from_utf8(out).ok().filter(|_| worked)
-        })
+        };
+        [(&["wl-paste", "--no-newline"][..], &["wl-paste", "--list-types"][..]),
+         (&["xclip", "-o", "-selection", "clipboard"], &["xclip", "-o", "-selection", "clipboard", "-t", "TARGETS"])].iter()
+            // What it was is asked afterwards: a password that came in between is not taken for a text
+            .find_map(|(read, types)| Some((ask(read)?, ask(types)?)))
+            .and_then(|(text, types)| (!secret(&types)).then_some(text))
     }
 
     fn set(&self, text: &str) -> bool {
@@ -244,6 +249,11 @@ impl Clipboard for Desktop {
                 program::on_path(line[0]).is_some_and(|p| program::tell(Command::new(p).args(&line[1..]), text.as_bytes(), PATIENCE).unwrap_or(false))
             })
     }
+}
+
+/// Did a password manager put it there? KDE's own clipboard does not give us those to begin with.
+fn secret(types: &str) -> bool {
+    types.lines().any(|t| t.trim() == "x-kde-passwordManagerHint")
 }
 
 /// In the browser. Only for the web: other addresses may start any program.
@@ -303,12 +313,13 @@ impl Ours {
     fn listen(self: &Arc<Self>, addr: SocketAddr) -> Result<serve::Server> {
         let (ours, cert) = (self.clone(), Cert::make(&self.name)?);
         let config = tls::server_config(&cert)?;
-        let listener = serve::listen(addr, |_| {}).map_err(|e| Error::bad(format!("port {} is not free: {}", addr.port(), Error::from(e))))?;
-        serve::Server::start("handoff", listener, Places::new(8, 4), move |sock, stop, remote| ours.receive(sock, stop, remote, &config, &cert.chain[0]))
+        let listener = serve::listen_near(addr, |_| {})?; // the others find it over mDNS
+        serve::Server::start("handoff", listener, Places::new(8, 4), move |sock, place| ours.receive(sock, place, &config, &cert.chain[0]))
     }
 
-    fn receive(&self, sock: TcpStream, stop: Arc<Stop>, remote: &str, config: &Arc<ServerConfig>, cert: &[u8]) -> Result<()> {
-        let mut lines = Lines { tls: Tls::accept(sock, config.clone(), stop, SILENCE)?, held: Vec::new() };
+    fn receive(&self, sock: TcpStream, place: &Place, config: &Arc<ServerConfig>, cert: &[u8]) -> Result<()> {
+        let remote = &*place.remote;
+        let mut lines = Lines { tls: Tls::accept(sock, config.clone(), place.stop.clone(), SILENCE)?, held: Vec::new() };
         let (hello, mine) = (lines.read(MAX_LINE, LINE)?, token_hex(16));
         let talk = Talk { nonces: [hello["nonce"].as_str().unwrap_or_default(), &mine], cert };
         lines.write(&json!({"nonce": mine, "proof": talk.proof(&self.key, "receiver", b"")}))?;
@@ -585,6 +596,19 @@ mod tests {
     }
 
     #[test]
+    fn passwords_stay_here() {
+        assert!(secret("text/plain\nx-kde-passwordManagerHint\nUTF8_STRING\n"));
+        assert!(!secret("text/plain\nUTF8_STRING\n") && !secret(""));
+    }
+
+    #[test]
+    fn a_port_that_is_taken() {
+        let a = Computer::new("here", "p");
+        let b = a.ours.listen(a.address()).unwrap();
+        assert_ne!(b.port(), a.server.port());
+    }
+
+    #[test]
     fn what_came_does_not_go_back() {
         let (a, b) = (Computer::new("here", "p"), Computer::new("there", "p"));
         *b.board.text.hold() = "from before".into();
@@ -642,8 +666,8 @@ mod tests {
         let (tell, heard) = channel();
         let tell = Mutex::new(tell);
         let door = serve::listen("[::1]:0".parse().unwrap(), |_| {}).unwrap();
-        let middle = serve::Server::start("middle", door, Places::default(), move |sock, stop, _| {
-            let mut near = Lines { tls: Tls::accept(sock, config.clone(), stop, SILENCE)?, held: Vec::new() };
+        let middle = serve::Server::start("middle", door, Places::default(), move |sock, place| {
+            let mut near = Lines { tls: Tls::accept(sock, config.clone(), place.stop.clone(), SILENCE)?, held: Vec::new() };
             let mut far = stranger(to);
             far.write(&near.read(MAX_LINE, LINE)?)?;
             near.write(&far.read(MAX_LINE, LINE)?)?;

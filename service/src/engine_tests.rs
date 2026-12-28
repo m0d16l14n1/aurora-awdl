@@ -103,6 +103,7 @@ fn air_with(change: impl FnOnce(&mut Options)) -> Air {
         times: Times {
             ask: Duration::from_secs(5), refused_for: Duration::from_secs(5), refused_again: Duration::from_millis(20),
             retry: [100, 100, 30_000].map(Duration::from_millis).into(), link_check: Duration::from_secs(3600),
+            unused: Duration::from_millis(300),
         },
     };
     change(&mut options);
@@ -205,7 +206,7 @@ impl Air {
     /// What a server does for one upload on the last yes
     fn upload(&self, names: &[&str]) -> Value {
         let id = self.last()["id"].as_str().unwrap().to_string();
-        let grant = self.grants.take("fe80::1").unwrap();
+        let grant = self.grants.take("fe80::1", &[]).unwrap();
         assert_eq!(grant.id, id);
         self.started(Started { id: "u", remote: "fe80::1", total: 0, cancel: Arc::new(|| {}), ask: &grant.id });
         let dir = self.options.staging.canonicalize().unwrap();
@@ -439,7 +440,7 @@ fn who_is_let_in_without_asking() {
     // A page opens only where the user said yes
     assert_eq!(air.links(), [("https://a.example".into(), false), ("https://b.example".into(), true)]);
     assert!(air.transfers().iter().all(|t| t["state"] == "done"));
-    assert!(air.grants.take("fe80::1").is_none()); // and a yes to a link is not one to files
+    assert!(air.grants.take("fe80::1", &[]).is_none()); // and a yes to a link is not one to files
 }
 
 #[test]
@@ -510,7 +511,7 @@ fn cancel_one_of_two() {
     let ids: Vec<String> = air.transfers().iter().map(|t| t["id"].as_str().unwrap().into()).collect();
     assert!(air.cancel(&ids[0]));
     assert!(!air.cancel(&ids[0]) && !air.cancel("t99"));
-    assert_eq!(air.grants.take("fe80::1").unwrap().id, ids[1]);
+    assert_eq!(air.grants.take("fe80::1", &[]).unwrap().id, ids[1]);
     assert_eq!((air.transfer(&ids[0])["state"].clone(), air.transfer(&ids[1])["state"].clone()), ("cancelled".into(), "receiving".into()));
 }
 
@@ -665,6 +666,73 @@ fn from_one_to_the_other() {
     wait_until("the link", || !phone.links().is_empty());
     assert_eq!(phone.links(), [("https://example.org/?a=1".into(), true)]);
     assert!(air.send("nobody", air.file()).is_err());
+}
+
+/// Whose yes an upload uses
+fn many_shares<L: http::Link>(port: fn(&On) -> u16, link: impl Fn(SocketAddrV6) -> (L, Arc<Stop>)) {
+    let air = air_with(|o| o.quic = true);
+    air.turn_on();
+    air.set_receive_mode("everyone", 0).unwrap();
+    let to = SocketAddrV6::new(Ipv6Addr::LOCALHOST, port(air.state.hold().on.as_ref().unwrap()), 0, 0);
+    let noise: Vec<u8> = (0..3_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let accepted = |name: &str| {
+        let (link, stop) = link(to);
+        let mut client = Client { link, sender: http::Sender { name: "Phone".into(), model: "iPhone".into(), id: "abc".into() } };
+        let (files, answer) = (Bundle::made(name, noise.clone()), answers_with(&air, true));
+        assert!(client.ask(&files).unwrap());
+        answer.join().unwrap();
+        assert_eq!(air.last()["files"], json!([name]));
+        (client, files, air.last()["id"].as_str().unwrap().to_string(), stop)
+    };
+    let state = |id: &str| air.transfer(id)["state"].as_str().unwrap().to_string();
+
+    // Two at once: each has its own
+    let (mut one, first, a, _) = accepted("a");
+    let (mut two, second, b, _) = accepted("b");
+    two.upload(&second, &mut |_, _| {}).unwrap();
+    assert_eq!((air.ended(&b)["state"].clone(), state(&a)), ("done".into(), "receiving".into()));
+    one.upload(&first, &mut |_, _| {}).unwrap();
+    assert_eq!(air.ended(&a)["state"], "done");
+    assert!(one.upload(&first, &mut |_, _| {}).is_err()); // good for one
+
+    // One breaks off, and the next is something else
+    let (mut broken, files, c, stop) = accepted("c");
+    assert!(broken.upload(&files, &mut |_, _| stop.now()).is_err());
+    assert_eq!(air.ended(&c)["state"], "failed");
+    let (mut next, files, d, _) = accepted("d");
+    next.upload(&files, &mut |_, _| {}).unwrap();
+    assert_eq!((air.ended(&d)["state"].clone(), state(&c)), ("done".into(), "failed".into()));
+    assert!(next.upload(&files, &mut |_, _| {}).is_err());
+
+    // The sender leaves with a yes: another connection may still use it, but not for long
+    let (mut left, files, e, _) = accepted("e");
+    left.link.close();
+    left.upload(&files, &mut |_, _| {}).unwrap();
+    assert_eq!(air.ended(&e)["state"], "done");
+    let (mut gone, files, f, _) = accepted("f");
+    gone.link.close();
+    assert!(air.busy());
+    assert_eq!((air.ended(&f)["state"].clone(), air.transfer(&f)["error"].clone()), ("failed".into(), "The sender never sent the files".into()));
+    assert!(!air.busy());
+    assert!(gone.upload(&files, &mut |_, _| {}).is_err());
+}
+
+#[test]
+fn many_shares_over_https() {
+    many_shares(|on| on.https.port(), |to| {
+        let link = Https::new(to, A_WHILE);
+        let stop = link.stop();
+        (link, stop)
+    });
+}
+
+#[test]
+fn many_shares_over_http3() {
+    many_shares(|on| on.h3.as_ref().unwrap().port(), |to| {
+        let link = H3::new(to, A_WHILE);
+        let stop = link.stop();
+        (link, stop)
+    });
 }
 
 #[test]

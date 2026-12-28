@@ -2,6 +2,8 @@
 """The service in Rust against the Python version, as test_same_http.py: transfers over HTTP/3."""
 
 import asyncio
+import contextlib
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -153,7 +155,7 @@ class SameQuic(http.SameHttp):
         python_dir = self.folder("python")
         python = self.closing(Python(python_dir, self.tmp / "tls"))
         statuses = {}
-        for i in range(10 * ROUNDS):
+        for i in self.rounds(10, {b"200", b"400", b"401"}, statuses):
             script = self.script()
             sent = [(h, self.pieces(body)) for h, body in script]
             results = {}
@@ -169,11 +171,19 @@ class SameQuic(http.SameHttp):
             self.assertEqual(results["rust"], results["python"], (i, said))
             python.srv.uploads._grants.clear()
             rust.say("forget")
-            self.assertEqual(self.events(rust, "forgot"), self.events(python), i)
+            self.assertEqual(self.finished(rust, self.events(rust, "forgot")), self.finished(python, self.events(python)), i)
             self.assertEqual([(k, v[:2]) for k, v in tree(rust_dir).items()], [(k, v[:2]) for k, v in tree(python_dir).items()])
             for h, _ in results["python"]:
                 statuses[h[b":status"]] = statuses.get(h[b":status"], 0) + 1
-        self.assertLessEqual({b"200", b"400", b"401"}, set(statuses), "the scripts were too tame")
+
+    def finished(self, side, events):
+        """What happened, by kind. The sender has its answer before the files are in their place: that may be
+        told after the next request came, or later still."""
+        count = lambda kind: sum(kind in e for e in events)
+        while count("ended") < count("started"):
+            e = side.lines.get(timeout=10)
+            events.append({**e, "error": bool(e["error"])} if "ended" in e else e)
+        return [[e for e in events if kind in e] for kind in ("ask", "started")], sorted(json.dumps(e) for e in events if "files" in e or "ended" in e)
 
     def script(self):
         r, parts = self.rnd, []
@@ -196,6 +206,20 @@ class SameQuic(http.SameHttp):
             else:
                 parts.append(self.strange())
         return parts
+
+    def test_what_is_left_of_a_yes(self):
+        """An upload that broke off may be tried again, but not once the sender has asked for something else."""
+        files = plistlib.dumps({"SenderComputerName": "Phone", "Files": [{"FileName": "a.bin", "FileBomPath": "./a.bin", "FileSize": 10}]})
+        link = plistlib.dumps({"SenderComputerName": "Phone", "Files": [], "Items": ["https://example.org"]})
+        good, junk = odc([("a.bin", 0o100644, b"0123456789")]), b"junk" * 80
+        rust, _ = self.rust()
+        for script, want in (
+            ([files, junk, good], [b"200", b"400", b"200"]),
+            ([files, junk, files, good, link, good], [b"200", b"400", b"200", b"200", b"200", b"401"]),
+        ):
+            async def go(client):
+                return [(await client.ask(head("/Ask" if body in (files, link) else "/Upload"), [encode_frame(0, body)]))[0][b":status"] for body in script]
+            self.assertEqual(talk(rust.port, go), want)
 
     def test_no_end(self):
         """An iPhone does not end its upload until it has the answer."""
@@ -223,6 +247,27 @@ class SameQuic(http.SameHttp):
             rust.say("no")
             return [h[b":status"] for h, _ in others], (await asked)[0][b":status"]
         self.assertEqual(talk(rust.port, go), ([b"200"] * 100, b"401"))
+
+    def test_uploads_without_a_yes(self):
+        """However many there are, and though nobody wants to hear the answers: others are served."""
+        rust, folder = self.rust()
+
+        async def go():
+            async with contextlib.AsyncExitStack() as held:
+                for _ in range(3):
+                    config = quic._make_config(is_client=True)
+                    config.max_stream_data = 0
+                    client = await held.enter_async_context(connect("::1", rust.port, configuration=config, create_protocol=Deaf, wait_connected=True))
+                    for _ in range(32):
+                        client._quic.send_stream_data(client.begin(head("/Upload")), encode_frame(0, b"x" * 10))
+                    client.transmit()
+                await asyncio.sleep(0.5)
+                began = time.monotonic()
+                async with connect("::1", rust.port, configuration=quic._make_config(is_client=True), create_protocol=Talk, wait_connected=True) as other:
+                    self.assertEqual((await other.ask(head("/Discover"), []))[0][b":status"], b"200")
+                self.assertLess(time.monotonic() - began, 3)
+        asyncio.run(go())
+        self.assertEqual(tree(folder), {})
 
     def test_nonsense(self):
         """It harms nobody but the request itself."""
@@ -456,7 +501,8 @@ class SameQuic(http.SameHttp):
             return (await client.ask(head("/Discover"), []))[0][b":status"]
         self.assertEqual(talk(rust.port, well), b"200")
 
-    test_lists = None  # nothing about HTTP
+    # Nothing about HTTP, or about what only HTTP/1.1 has
+    test_lists = test_refused_and_left_standing = test_an_answer_that_never_comes = test_what_strangers_can_hold = None
 
 
 class Deaf(Talk):

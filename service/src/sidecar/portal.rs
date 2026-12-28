@@ -115,7 +115,14 @@ impl Portal {
             Ok(kinds) => return none(zbus::Error::Failure(format!("its portal has only screens of kind {kinds}"))),
             Err(e) => return none(e),
         }
-        match Self::begin(conn, ask, on_close) {
+        let closed = Arc::new(Event::default());
+        let begun = Self::begin(conn.clone(), ask, closed.clone(), on_close);
+        if !matches!(begun, Ok(Some(_))) {
+            // Or the thread that listens would go on with it
+            closed.set();
+            let _ = block_on(conn.close());
+        }
+        match begun {
             Ok(Some(portal)) => Ok(Some(portal)),
             Ok(None) => Err(Error::bad("Screen sharing was not allowed")),
             Err(e) => none(e),
@@ -123,9 +130,9 @@ impl Portal {
     }
 
     /// None: the user does not want it
-    fn begin(conn: Connection, ask: &Ask, on_close: impl Fn() + Send + 'static) -> zbus::Result<Option<Portal>> {
+    fn begin(conn: Connection, ask: &Ask, closed: Arc<Event>, on_close: impl Fn() + Send + 'static) -> zbus::Result<Option<Portal>> {
         let failed = |what: &str| zbus::Error::Failure(format!("{what} did not work"));
-        let (closed, answers) = (Arc::new(Event::default()), channel());
+        let answers = channel();
         listen(&conn, closed.clone(), answers.0, on_close)?;
         let desk = Desk { conn: conn.clone(), answers: answers.1, patience: ask.patience };
         // Without a pointer it is not asked for either
@@ -473,7 +480,9 @@ mod tests {
         assert_eq!(screens.calls(), ["Properties.Get"], "and nobody is asked for one");
         let bus = Bus::start().unwrap();
         let _broken = Desktop::start(&bus, 7, |_| Some((2, None)));
-        assert!(open(&bus, true, || {}).unwrap().is_none());
+        let (told, thread) = channel::<()>();
+        assert!(open(&bus, true, move || told.send(()).unwrap()).unwrap().is_none());
+        assert_eq!(thread.recv_timeout(Duration::from_secs(5)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected), "its thread has ended, and told nobody");
         assert!(Portal::open(&Ask { bus: Some("unix:path=/none"), pointer: true, size: (1, 1), patience: Duration::ZERO }, || {}).unwrap().is_none());
     }
 }

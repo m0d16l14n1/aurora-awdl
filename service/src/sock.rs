@@ -70,14 +70,14 @@ fn slice(left: Option<Duration>) -> Option<Duration> {
 
 /// Wait until there is something to read (or the end, or an error). False: not in this time, or `stop`.
 pub fn readable<S: Pollable>(sock: &S, timeout: Option<Duration>, stop: &dyn Fn() -> bool) -> io::Result<bool> {
-    wait(sock, false, timeout, stop)
+    wait(sock, For::Reading, timeout, stop)
 }
 
-fn wait<S: Pollable>(sock: &S, write: bool, timeout: Option<Duration>, stop: &dyn Fn() -> bool) -> io::Result<bool> {
+fn wait<S: Pollable>(sock: &S, what: For, timeout: Option<Duration>, stop: &dyn Fn() -> bool) -> io::Result<bool> {
     let end = timeout.map(|t| Instant::now() + t);
     loop {
         let left = end.map(|e| e.saturating_duration_since(Instant::now()));
-        if poll(sock, write, slice(left))? {
+        if poll(sock, what, slice(left))? {
             return Ok(true);
         }
         if left.is_some_and(|l| l.is_zero()) || stop() {
@@ -88,7 +88,12 @@ fn wait<S: Pollable>(sock: &S, write: bool, timeout: Option<Duration>, stop: &dy
 
 /// Wait until there is room to write something. False: not in this time, or `stop`.
 pub fn writable<S: Pollable>(sock: &S, timeout: Duration, stop: &dyn Fn() -> bool) -> io::Result<bool> {
-    wait(sock, true, Some(timeout), stop)
+    wait(sock, For::Writing, Some(timeout), stop)
+}
+
+/// Wait for either of the two. False: neither in this time, or `stop`.
+pub fn ready<S: Pollable>(sock: &S, timeout: Duration, stop: &dyn Fn() -> bool) -> io::Result<bool> {
+    wait(sock, For::Both, Some(timeout), stop)
 }
 
 /// Connect within `timeout`. The buffers are in place before, as the window's scale is settled then.
@@ -104,7 +109,7 @@ pub fn connect(to: SocketAddr, timeout: Duration, stop: &Stop) -> io::Result<Tcp
                 return Err(cancelled());
             }
             let left = end.saturating_duration_since(Instant::now());
-            if poll(&sock, true, Some(left.min(Duration::from_millis(200))))? {
+            if poll(&sock, For::Writing, Some(left.min(Duration::from_millis(200))))? {
                 if let Some(e) = sock.take_error()? {
                     return Err(e);
                 }
@@ -145,10 +150,17 @@ fn in_progress(e: &io::Error) -> bool {
     e.raw_os_error() == Some(system::IN_PROGRESS)
 }
 
-fn poll<S: Pollable>(sock: &S, write: bool, timeout: Option<Duration>) -> io::Result<bool> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum For {
+    Reading,
+    Writing,
+    Both,
+}
+
+fn poll<S: Pollable>(sock: &S, what: For, timeout: Option<Duration>) -> io::Result<bool> {
     // Rounded up: a wait of 0.3 ms must not become a busy loop
     let ms = timeout.map_or(-1, |t| t.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32);
-    system::poll(sock.raw(), write, ms)
+    system::poll(sock.raw(), what != For::Writing, what != For::Reading, ms)
 }
 
 /// Something a system call can wait for
@@ -184,8 +196,8 @@ mod system {
     /// another half minute with the link long back.
     const RTO_MAX_MS: c_int = 1300;
 
-    pub fn poll(sock: Raw, write: bool, ms: i32) -> io::Result<bool> {
-        let mut p = libc::pollfd { fd: sock, events: if write { libc::POLLOUT } else { libc::POLLIN }, revents: 0 };
+    pub fn poll(sock: Raw, read: bool, write: bool, ms: i32) -> io::Result<bool> {
+        let mut p = libc::pollfd { fd: sock, events: if read { libc::POLLIN } else { 0 } | if write { libc::POLLOUT } else { 0 }, revents: 0 };
         // SAFETY: one pollfd, which lives until the call returns
         match unsafe { libc::poll(&mut p, 1, ms) } {
             0 => Ok(false),
@@ -241,8 +253,8 @@ mod system {
     pub type Raw = SOCKET;
     pub const IN_PROGRESS: i32 = WSAEWOULDBLOCK;
 
-    pub fn poll(sock: Raw, write: bool, ms: i32) -> io::Result<bool> {
-        let mut p = WSAPOLLFD { fd: sock, events: if write { POLLWRNORM } else { POLLRDNORM }, revents: 0 };
+    pub fn poll(sock: Raw, read: bool, write: bool, ms: i32) -> io::Result<bool> {
+        let mut p = WSAPOLLFD { fd: sock, events: if read { POLLRDNORM } else { 0 } | if write { POLLWRNORM } else { 0 }, revents: 0 };
         // SAFETY: one WSAPOLLFD, which lives until the call returns
         match unsafe { WSAPoll(&mut p, 1, ms) } {
             0 => Ok(false),
