@@ -318,6 +318,33 @@ impl<C: Conn> Http<C> {
     }
 }
 
+impl Http<Tls> {
+    /// Send a piece of a body. False: the other side takes no more of it, and `answer` says why.
+    fn send(&mut self, parts: &[&[u8]]) -> io::Result<bool> {
+        self.buf.drain(..self.at);
+        self.at = 0;
+        let (conn, at) = (&mut self.conn, &mut self.at);
+        conn.write_while(parts, &mut self.buf, &mut |heard| refused(heard, at))
+    }
+}
+
+/// Is there a refusal in here? What only says "go on" is skipped; and whoever is content already
+/// may still want the rest.
+fn refused(heard: &[u8], at: &mut usize) -> bool {
+    loop {
+        while matches!(heard.get(*at), Some(b'\r' | b'\n')) {
+            *at += 1;
+        }
+        let new = &heard[*at..];
+        let Some(end) = head_end(new) else { return new.len() > MAX_HEAD };
+        match status_of(String::from_utf8_lossy(&new[..end]).lines().next().unwrap_or_default()) {
+            Some((_, 100..200)) => *at += end,
+            Some((_, 200..300)) => return new.len() > MAX_HEAD,
+            _ => return true,
+        }
+    }
+}
+
 pub(crate) fn timed_out(after: Duration) -> Error {
     io::Error::new(io::ErrorKind::TimedOut, format!("nothing came for {} s", after.as_secs())).into()
 }
@@ -590,8 +617,8 @@ impl Server {
 
 fn connection(host: &Arc<dyn Host>, config: &Arc<ServerConfig>, sock: TcpStream, place: &Arc<Place>) -> Result<()> {
     let remote = &*place.remote;
-    let tls = Tls::accept(sock, config.clone(), place.stop.clone(), HANDSHAKE_TIMEOUT)?;
-    tls.set_write_timeout(STALL)?;
+    let mut tls = Tls::accept(sock, config.clone(), place.stop.clone(), HANDSHAKE_TIMEOUT)?;
+    tls.set_write_timeout(STALL);
     let mut c = Conversation { host, http: Http::new(tls), remote, granted: Granted::new(host.clone(), place.clone()), room: Arc::default(), keep: true };
     let mut idle = FIRST_REQUEST;
     while c.keep && c.http.wait(idle) == Got::Data {
@@ -904,7 +931,7 @@ impl Https {
             self.http = Some(Http::new(Tls::connect(self.to.into(), config, self.stop.clone(), within)?));
         }
         let http = self.http.as_mut().unwrap();
-        http.conn.set_write_timeout(timeout)?;
+        http.conn.set_write_timeout(timeout);
         Ok(http)
     }
 
@@ -967,22 +994,30 @@ impl Link for Https {
         const CHUNK: usize = 64 << 10;
         let head = self.head("/Upload", "Transfer-Encoding: chunked\r\n", headers);
         let mut wire = 0;
-        let mut send = || -> Result<()> {
-            let tls = &mut self.open(stall)?.conn;
-            tls.write(&[head.as_bytes()])?;
-            while let Some((frame, raw)) = frames.next_frame()? {
+        let mut send = || -> Result<bool> {
+            let http = self.open(stall)?;
+            let mut on = http.send(&[head.as_bytes()])?;
+            while on && let Some((frame, raw)) = frames.next_frame()? {
                 for part in frame.chunks(CHUNK) {
-                    tls.write(&[format!("{:X}\r\n", part.len()).as_bytes(), part, b"\r\n"])?;
+                    on = http.send(&[format!("{:X}\r\n", part.len()).as_bytes(), part, b"\r\n"])?;
+                    if !on {
+                        return Ok(false);
+                    }
                     wire += part.len() as u64;
                 }
                 sent(raw);
             }
-            Ok(tls.write(&[b"0\r\n\r\n"])?)
+            Ok(on && http.send(&[b"0\r\n\r\n"])?)
         };
         let result = match send() {
-            Ok(()) => self.answer(stall),
-            // A receiver that refuses in the middle (disk full, an archive it cannot read) answers and hangs
-            // up: its answer may still be there to read.
+            Ok(true) => self.answer(stall),
+            // A receiver may refuse in the middle: a full disk, an archive it cannot read
+            Ok(false) => {
+                let answer = self.answer(Duration::from_secs(2));
+                self.http = None; // it still waits for the rest
+                answer
+            }
+            // Its answer may still be there to read after it hung up
             Err(e) if closed(&e) && !self.stop.is_set() => self.answer(Duration::from_secs(2)).map_err(|_| e),
             Err(e) => Err(e),
         };
