@@ -379,8 +379,9 @@ impl Tray {
     }
 }
 
-/// The icon: two arcs over a dot. Drawn, because a panel's background may be light or dark and the
-/// colour says who can send: grey nobody, green known devices, blue everyone.
+/// The icon: two rings, for two devices near each other, and what they share filled in ("mark" in
+/// ui/src/icons.cpp). Drawn, because a panel's background may be light or dark and the colour says
+/// who can send: grey and empty nobody, green known devices, blue everyone.
 pub fn draw(icon: &str, size: usize) -> Vec<u8> {
     let n = size as f32;
     let color = match icon {
@@ -388,20 +389,19 @@ pub fn draw(icon: &str, size: usize) -> Vec<u8> {
         "known" => [0x1c, 0xb8, 0x82],
         _ => [0x8d, 0x98, 0xa8],
     };
-    let (cx, cy, thick) = (n * 0.5, n * 0.70, n * 0.046);
+    let (radius, thick) = (n * 0.267, n * 0.038);
     let mut out = Vec::with_capacity(size * size * 4);
     for y in 0..size {
         for x in 0..size {
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let (dx, dy) = (px - cx, py - cy);
             let edge = |d: f32| (0.5 - d).clamp(0.0, 1.0);
-            // An arc of 116 degrees around the dot, with round ends
-            let arc = |r: f32| {
-                let half = 1.01f32;
-                let angle = dx.atan2(-dy).clamp(-half, half);
-                edge((dx - r * angle.sin()).hypot(dy + r * angle.cos()) - thick)
-            };
-            let mut cover = arc(n * 0.27).max(arc(n * 0.47)).max(edge(dx.hypot(dy) - n * 0.085));
+            // How far it is outside each ring's middle line
+            let left = (px - n * 0.379).hypot(py - n * 0.621) - radius;
+            let right = (px - n * 0.621).hypot(py - n * 0.379) - radius;
+            let mut cover = edge(left.abs() - thick).max(edge(right.abs() - thick));
+            if icon != "off" {
+                cover = cover.max(edge(left.max(right)));
+            }
             let mut rgb = color;
             let mut alpha = if icon == "off" { 0.55 } else { 1.0 };
             if icon == "attention" {

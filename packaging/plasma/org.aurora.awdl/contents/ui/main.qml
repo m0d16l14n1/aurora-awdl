@@ -71,7 +71,7 @@ PlasmoidItem {
             id: sign
             anchors.centerIn: parent
             size: Math.min(parent.width, parent.height)
-            name: "mark"
+            name: !root.ready || root.main.mode === "off" ? "mark-off" : "mark"
             color: !root.ready || root.main.mode === "off" ? Kirigami.Theme.textColor : Aurora.Theme.modeColor(root.main.mode)
             opacity: root.ready ? 1 : 0.45
             // While something goes to or fro

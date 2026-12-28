@@ -19,7 +19,7 @@ Item {
         Behavior on color { ColorAnimation { duration: Theme.calm } }
         Icon {
             anchors.centerIn: parent
-            name: "mark"
+            name: Awdl.main.mode === "off" ? "mark-off" : "mark"
             size: 25
             color: header.ink
         }
