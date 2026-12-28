@@ -207,6 +207,20 @@ class SameQuic(http.SameHttp):
                 parts.append(self.strange())
         return parts
 
+    def test_what_is_left_of_a_yes(self):
+        """An upload that broke off may be tried again, but not once the sender has asked for something else."""
+        files = plistlib.dumps({"SenderComputerName": "Phone", "Files": [{"FileName": "a.bin", "FileBomPath": "./a.bin", "FileSize": 10}]})
+        link = plistlib.dumps({"SenderComputerName": "Phone", "Files": [], "Items": ["https://example.org"]})
+        good, junk = odc([("a.bin", 0o100644, b"0123456789")]), b"junk" * 80
+        rust, _ = self.rust()
+        for script, want in (
+            ([files, junk, good], [b"200", b"400", b"200"]),
+            ([files, junk, files, good, link, good], [b"200", b"400", b"200", b"200", b"200", b"401"]),
+        ):
+            async def go(client):
+                return [(await client.ask(head("/Ask" if body in (files, link) else "/Upload"), [encode_frame(0, body)]))[0][b":status"] for body in script]
+            self.assertEqual(talk(rust.port, go), want)
+
     def test_no_end(self):
         """An iPhone does not end its upload until it has the answer."""
         rust, folder = self.rust()

@@ -101,6 +101,21 @@ class Python:
             on_upload_end=lambda _i, _r, ok, error: put({"ended": ok, "error": error}))
         self.srv.start()
         self.port = self.srv.actual_port
+        # With a new yes the sender starts afresh. The Python version keeps the one of an upload that broke off
+        # for whatever comes next, even after another share: not as it should be.
+        uploads, left = self.srv.uploads, []
+        put_back, grant = uploads.put_back, uploads.grant
+
+        def broke_off(remote, g):
+            left.append(g)
+            put_back(remote, g)
+
+        def afresh(*args, **more):
+            for waiting in uploads._grants.values():
+                waiting[:] = [g for g in waiting if not any(g is old for old in left)]
+            left.clear()
+            grant(*args, **more)
+        uploads.put_back, uploads.grant = broke_off, afresh
 
     def ask(self, o):
         self.lines.put({"ask": plain([o.sender_name, o.sender_model, o.sender_id, o.transfer_id, o.files, o.items, o.icon.hex(), o.total_bytes])})
