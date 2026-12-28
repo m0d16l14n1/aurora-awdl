@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::http::{Conn, Head, Http, Next, chunked, closed, headers, reason, stays_open};
-use crate::serve::{self, Places};
+use crate::serve::{self, Place, Places};
 use crate::sock::{self, Stop};
 use crate::tls::Got;
 use crate::upload::Headers;
@@ -233,12 +233,13 @@ pub struct Server(serve::Server);
 impl Server {
     /// `name` is the one of its thread. `handle` runs on a thread of the connection.
     pub fn start(name: &str, listener: TcpListener, handle: impl Fn(&mut Request) -> Answered + Send + Sync + 'static) -> Result<Server> {
-        let talk = move |sock: TcpStream, stop: Arc<Stop>, remote: &str| {
+        let talk = move |sock: TcpStream, place: &Arc<Place>| {
             sock.set_nodelay(true)?;
             sock.set_write_timeout(Some(PATIENCE))?;
-            let mut http = Http::new(Plain { sock, stop });
-            while let Head::Lines(lines) = http.head(PATIENCE)? {
-                let Some(mut request) = read(&lines, remote, &mut http) else {
+            let mut http = Http::new(Plain { sock, stop: place.stop.clone() });
+            while http.wait(PATIENCE) == Got::Data && let Head::Lines(lines) = http.head(PATIENCE)? {
+                let _busy = place.busy();
+                let Some(mut request) = read(&lines, &place.remote, &mut http) else {
                     http.conn.write(&[b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"])?;
                     http.conn.sock.shutdown(Shutdown::Write)?;
                     while http.conn.read(&mut Vec::new(), Some(Duration::from_secs(1))) == Got::Data {}

@@ -204,6 +204,9 @@ fn unescape(text: &str) -> String {
         } else if let Some(code) = after.get(..3).filter(|d| d.iter().all(u8::is_ascii_digit)) {
             out.push(code.iter().fold(0u32, |n, d| n * 10 + u32::from(d - b'0')) as u8);
             rest = &after[3..];
+        } else if let [special, after @ ..] = after {
+            out.push(*special); // one more backslash, too
+            rest = after;
         }
     }
     String::from_utf8_lossy(&out).into()
@@ -222,9 +225,14 @@ impl Client {
         Ok(Client { web: web::Client::new(to.addresses()?, ANSWER_TIME), session: token_hex(16) })
     }
 
-    fn request(&mut self, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<(u16, Vec<u8>)> {
+    /// The answer, a refusal too
+    fn ask(&mut self, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<(u16, Vec<u8>)> {
         let ours = [("User-Agent", "MediaControl/1.0"), ("X-Apple-Session-ID", &self.session)];
-        let (status, answer) = self.web.request(method, path, &[&ours, headers].concat(), body)?;
+        self.web.request(method, path, &[&ours, headers].concat(), body)
+    }
+
+    fn request(&mut self, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<(u16, Vec<u8>)> {
+        let (status, answer) = self.ask(method, path, headers, body)?;
         if status >= 400 {
             return Err(Error::bad(format!("the receiver refused {path}: HTTP {status}")));
         }
@@ -252,8 +260,9 @@ impl Client {
 
     /// How long the video is and where in it we are, in seconds; zeros if it does not play
     fn playing(&mut self) -> Result<(f64, f64)> {
-        let (_, answer) = self.request("GET", "/playback-info", &[], b"")?;
-        let info = Plist::read(&answer).unwrap_or(Plist::Null);
+        // With nothing to play some answer with an error
+        let (status, answer) = self.ask("GET", "/playback-info", &[], b"")?;
+        let info = Plist::read(&answer).ok().filter(|_| status < 400).unwrap_or(Plist::Null);
         Ok((number(info.get("duration")), number(info.get("position"))))
     }
 }
@@ -522,10 +531,8 @@ fn receive(listener: TcpListener, folder: PathBuf, id: String) -> Result<web::Se
             }
             "PUT" if path("/photo") => {
                 let size = r.expect(MAX_PHOTO)?;
-                if disk_space(&folder)?.0.saturating_sub(size) < DISK_RESERVE {
-                    return Err(Fault::Status(507));
-                }
-                let (photo, size) = save(r, &folder)?;
+                let room = disk_space(&folder)?.0.checked_sub(DISK_RESERVE).filter(|room| size <= *room).ok_or(Fault::Status(507))?;
+                let (photo, size) = save(r, &folder, room)?;
                 log::info!("AirPlay: a photo ({size} bytes): {}", photo.display());
                 r.answer(200, &[], b"")
             }
@@ -566,17 +573,19 @@ fn what_to_play(body: &[u8]) -> (String, f64) {
     (value("content-location").into(), value("start-position").parse().ok().filter(|p: &f64| p.is_finite()).unwrap_or(0.0))
 }
 
-/// The photo goes to the disk as it comes. It gets its name once it is whole; one that is not leaves nothing.
-fn save(r: &mut Request, folder: &Path) -> Answered<(PathBuf, u64)> {
+/// The photo goes to the disk as it comes, if there is room: not everybody says before how big it is. It gets its
+/// name once it is whole; one that is not leaves nothing.
+fn save(r: &mut Request, folder: &Path, room: u64) -> Answered<(PathBuf, u64)> {
     let name = format!("airplay-{}-{}", clock(), token_hex(4));
     let part = folder.join(format!(".{name}.part"));
     let mut file = File::options().write(true).create_new(true).open(&part)?;
-    let (mut start, mut size) = (Vec::new(), 0);
+    let (mut start, mut size, mut full) = (Vec::new(), 0, false);
     let result = r.each(|piece| {
         start.extend_from_slice(&piece[..piece.len().min(4 - start.len().min(4))]);
         size += piece.len() as u64;
-        file.write_all(piece)
-    }).and_then(|()| {
+        full = size > room;
+        if full { Err(io::ErrorKind::StorageFull.into()) } else { file.write_all(piece) }
+    }).map_err(|e| if full { Fault::Status(507) } else { e }).and_then(|()| {
         let photo = folder.join(name + if start == b"\x89PNG" { ".png" } else { ".jpg" });
         fs::rename(&part, &photo)?;
         Ok((photo, size))
@@ -675,6 +684,34 @@ mod tests {
     }
 
     #[test]
+    fn it_plays_nothing_any_more() {
+        let listener = serve::listen("[::1]:0".parse().unwrap(), |_| {}).unwrap();
+        let server = web::Server::start("test", listener, |_| Err(Fault::Status(500))).unwrap();
+        let mut client = Client::new(&here(&server)).unwrap();
+        assert_eq!(client.playing().unwrap(), (0.0, 0.0));
+        assert!(client.play("http://x").is_err());
+    }
+
+    #[test]
+    fn no_room_for_a_photo() {
+        let dir = TempDir::new();
+        let (listener, folder) = (serve::listen("[::1]:0".parse().unwrap(), |_| {}).unwrap(), dir.path().to_path_buf());
+        let server = web::Server::start("test", listener, move |r| {
+            r.expect(MAX_PHOTO)?;
+            save(r, &folder, 1000)?;
+            r.answer(200, &[], b"")
+        }).unwrap();
+        let mut sock = TcpStream::connect(("::1", server.port())).unwrap();
+        for (size, status) in [(1000, "200"), (1001, "507")] {
+            sock.write_all(&[format!("PUT /photo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{size:x}\r\n").as_bytes(), &vec![0; size], b"\r\n0\r\n\r\n"].concat()).unwrap();
+            let mut buf = [0; 1000];
+            let n = sock.read(&mut buf).unwrap();
+            assert_eq!(&buf[9..12], status.as_bytes(), "{}", String::from_utf8_lossy(&buf[..n]));
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn parts_of_a_file() {
         let dir = TempDir::new();
         let file = dir.path().join("a clip.mp4");
@@ -714,13 +751,13 @@ mod tests {
     #[test]
     fn what_avahi_found() {
         let text = "+;wlan0;IPv4;x;_airplay._tcp;local\n\
-                    =;wlan0;IPv4;Caf\\195\\169\\032TV\\.;_airplay._tcp;local;tv.local;192.0.2.7;7000;\"deviceid=AA\" \"model=TV\" \"a;b=c\"\n\
+                    =;wlan0;IPv4;Caf\\195\\169\\032TV\\.\\\\1;_airplay._tcp;local;tv.local;192.0.2.7;7000;\"deviceid=AA\" \"model=TV\" \"a;b=c\"\n\
                     =;eth0;IPv6;x;_airplay._tcp;local;tv.local;fe80::7;7000;\"deviceid=AA\"\n\
                     =;eth0;IPv6;x;_airplay._tcp;local;tv.local;fe80::7;port;\"deviceid=AB\"\n";
         let found = from_avahi(text);
         assert_eq!(found.len(), 1);
         let t = &found[0];
-        assert_eq!((&*t.name, t.ipv4, t.model(), t.id(), &*t.to_string()), ("Café TV.", "192.0.2.7".parse().ok(), "TV", "AA", "[fe80::7%eth0]:7000"));
+        assert_eq!((&*t.name, t.ipv4, t.model(), t.id(), &*t.to_string()), ("Café TV.\\1", "192.0.2.7".parse().ok(), "TV", "AA", "[fe80::7%eth0]:7000"));
         assert!(t.answers_to("café") && t.answers_to("192.0.2.7") && t.answers_to("fe80::7%eth0") && !t.answers_to("192.0.2.70"));
     }
 

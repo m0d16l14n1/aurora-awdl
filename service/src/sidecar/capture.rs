@@ -210,6 +210,11 @@ impl Hub {
         self.newest.hold().over
     }
 
+    /// There was a picture
+    pub fn any(&self) -> bool {
+        self.newest.hold().number > 0
+    }
+
     /// Somebody called `stop`
     pub fn stopped(&self) -> bool {
         self.stop.is_set()
@@ -399,7 +404,7 @@ mod tests {
         for script in [ONE, "exit 1"] {
             let (hub, mut plans) = (Hub::default(), vec![None, sh(script)]);
             hub.capture(&wanted(Source::Auto), true, || plans.pop().unwrap());
-            assert!(hub.over() && !hub.stopped() && hub.backend() == "sh");
+            assert!(hub.over() && !hub.stopped() && hub.backend() == "sh" && hub.any() == (script == ONE));
             assert_eq!(hub.latest(0, Duration::from_secs(9)), None);
         }
     }

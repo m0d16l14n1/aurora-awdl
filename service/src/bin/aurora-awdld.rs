@@ -106,7 +106,10 @@ fn main() -> ExitCode {
         return done;
     }
     match Setup::parse(args) {
-        Ok(Some(setup)) => system::run(setup),
+        Ok(Some(setup)) => {
+            awdl::serve::give_memory_back();
+            system::run(setup)
+        }
         Ok(None) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("aurora-awdld: {e}. --help says what there is.");

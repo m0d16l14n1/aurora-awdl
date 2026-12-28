@@ -7,6 +7,7 @@ to a server that records it, and must take the same answers.
 
 import datetime
 import gzip
+import itertools
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -99,6 +101,21 @@ class Python:
             on_upload_end=lambda _i, _r, ok, error: put({"ended": ok, "error": error}))
         self.srv.start()
         self.port = self.srv.actual_port
+        # With a new yes the sender starts afresh. The Python version keeps the one of an upload that broke off
+        # for whatever comes next, even after another share: not as it should be.
+        uploads, left = self.srv.uploads, []
+        put_back, grant = uploads.put_back, uploads.grant
+
+        def broke_off(remote, g):
+            left.append(g)
+            put_back(remote, g)
+
+        def afresh(*args, **more):
+            for waiting in uploads._grants.values():
+                waiting[:] = [g for g in waiting if not any(g is old for old in left)]
+            left.clear()
+            grant(*args, **more)
+        uploads.put_back, uploads.grant = broke_off, afresh
 
     def ask(self, o):
         self.lines.put({"ask": plain([o.sender_name, o.sender_model, o.sender_id, o.transfer_id, o.files, o.items, o.icon.hex(), o.total_bytes])})
@@ -121,8 +138,9 @@ class Recorder:
         self.sock.close()
 
     def run(self, answers):
-        """answers: per request (bytes, how): keep, close or early (in the middle of the body)"""
-        self.got, self.error = [], None
+        """answers: per request (bytes, how): keep, close, early (in the middle of the body) or hold (the
+        same, but it neither reads on nor hangs up until `let_go`)"""
+        self.got, self.error, self.let_go = [], None, threading.Event()
         self.thread = threading.Thread(target=self.serve, args=(list(answers),), daemon=True)
         self.thread.start()
 
@@ -145,10 +163,12 @@ class Recorder:
                     if not head:
                         break
                     data, how = answers.pop(0)
-                    body = f.read(100) if how == "early" else self.body(head, f)
+                    body = f.read(100) if how in ("early", "hold") else self.body(head, f)
                     self.got.append((number, head, body))
                     for i in range(0, len(data), 7 if len(data) < 300 else 1000):  # in pieces
                         conn.sendall(data[i:i + (7 if len(data) < 300 else 1000)])
+                    if how == "hold":
+                        self.let_go.wait(30)
                 f.close()
                 conn.close()
         except Exception as exc:
@@ -428,7 +448,7 @@ class SameHttp(unittest.TestCase):
         python_dir = self.folder("python")
         python = self.closing(Python(python_dir, self.tmp / "tls"))
         statuses = {}
-        for i in range(15 * ROUNDS):
+        for i in self.rounds(15, {200, 400, 401}, statuses):
             data, pieces = self.script()
             seed = self.rnd.random()
             want, got = [], []
@@ -445,7 +465,14 @@ class SameHttp(unittest.TestCase):
             self.assertEqual([(k, v[:2]) for k, v in tree(rust_dir).items()], [(k, v[:2]) for k, v in tree(python_dir).items()])
             for s, *_ in want:
                 statuses[s] = statuses.get(s, 0) + 1
-        self.assertLessEqual({200, 400, 401}, set(statuses), "the scripts were too tame")
+
+    def rounds(self, n, wanted, seen):
+        """So many times, and on until all that is wanted was seen"""
+        for i in itertools.count():
+            if i >= n * ROUNDS and wanted <= set(seen):
+                return
+            self.assertLess(i, 10 * n * ROUNDS, "the scripts are too tame")
+            yield i
 
     # ------------------------------------------------------------------------------------ clients
 
@@ -530,6 +557,41 @@ class SameHttp(unittest.TestCase):
             self.assertIn(run(rec.port, [big]), ("The other device has not enough free space", "ConnectionReset"))
             rec.thread.join(10)
 
+    def test_refused_and_left_standing(self):
+        """It says no in the middle, and then neither reads what we send nor hangs up."""
+        rec = self.closing(Recorder(self.tmp / "tls"))
+        info = answer(200, plistlib.dumps({}, fmt=plistlib.FMT_BINARY))
+        big = self.tmp / "big.bin"
+        big.write_bytes(os.urandom(1 << 20) * 60)
+        rec.run([(info, "keep"), (info, "keep"), (b"HTTP/1.1 100 Continue\r\n\r\n" + answer(507), "hold")])
+        began = time.monotonic()
+        self.assertEqual(self.run_rust(rec.port, [big]), "The other device has not enough free space")
+        self.assertLess(time.monotonic() - began, 5)
+        rec.let_go.set()
+        rec.thread.join(10)
+        self.assertIsNone(rec.error)
+
+    def test_an_answer_that_never_comes(self):
+        """Every "go on" is something, but the time is for the answer."""
+        rec = self.closing(Recorder(self.tmp / "tls"))
+        go_on = b"HTTP/1.1 100 Continue\r\n\r\n"
+
+        def drip():
+            conn = rec.ctx.wrap_socket(rec.sock.accept()[0], server_side=True)
+            try:
+                for _ in range(100):
+                    conn.sendall(go_on)
+                    time.sleep(0.1)
+            except OSError:
+                pass
+            conn.close()
+        t = threading.Thread(target=drip)
+        t.start()
+        began = time.monotonic()
+        self.assertEqual(self.run_rust(rec.port, self.files(), 1.0), "TimedOut")
+        self.assertLess(time.monotonic() - began, 4)
+        t.join(12)
+
     # --------------------------------------------------------------------------------- both ways
 
     def test_transfers(self):
@@ -601,6 +663,34 @@ class SameHttp(unittest.TestCase):
             self.assertIn(result[0], ("ConnectionReset", "BrokenPipe", "UnexpectedEof", "bad"))
             self.assertEqual(tree(folder), {})
 
+    @unittest.skipUnless(sys.platform == "linux", "it reads /proc")
+    def test_what_strangers_can_hold(self):
+        """Requests as big as they may be, which never end; and nothing of them stays."""
+        rust, _ = self.rust()
+
+        def memory():
+            return int(re.search(r"VmRSS:\s+(\d+)", Path(f"/proc/{rust.p.pid}/status").read_text())[1]) // 1024
+
+        def big(held):
+            sock = CLIENT_TLS.wrap_socket(socket.create_connection(("::1", rust.port), timeout=15))
+            held.append(sock)
+            try:
+                sock.sendall(b"POST /Ask HTTP/1.1\r\nContent-Length: 16777216\r\n\r\n" + bytes(16777000))
+            except OSError:
+                pass  # there is no room for that many
+        seen = []
+        for _ in range(3):
+            held = []
+            threads = [threading.Thread(target=big, args=(held,)) for _ in range(12)]
+            [t.start() for t in threads]
+            [t.join() for t in threads]
+            time.sleep(0.5)
+            seen.append(memory())
+            [s.close() for s in held]
+            time.sleep(0.5)
+        self.assertLess(max(seen), 110)
+        self.assertLess(memory(), 45)
+
     def test_stopping_ends_every_connection(self):
         rust, _ = self.rust("wait")
         silent = [self.closing(socket.create_connection(("::1", rust.port))) for _ in range(3)]
@@ -621,17 +711,34 @@ class SameHttp(unittest.TestCase):
             socket.create_connection(("::1", rust.port))
 
     def test_no_more_than_twelve_from_one(self):
-        rust, _ = self.rust()
-        first = [self.closing(socket.create_connection(("::1", rust.port))) for _ in range(12)]
-        time.sleep(0.3)
-        one_more = self.closing(socket.create_connection(("::1", rust.port)))
-        one_more.settimeout(5)
-        self.assertEqual(one_more.recv(10), b"")
-        first.pop().close()
-        time.sleep(0.3)
-        again = self.closing(CLIENT_TLS.wrap_socket(socket.create_connection(("::1", rust.port), timeout=5)))
-        again.sendall(self.request("/Discover", b""))
-        self.assertIn(b"200", again.recv(1000))
+        rust, _ = self.rust("wait")
+
+        def connect():
+            return self.closing(CLIENT_TLS.wrap_socket(socket.create_connection(("::1", rust.port), timeout=5)))
+
+        def served(sock):
+            sock.sendall(self.request("/Discover", b""))
+            return b"200" in sock.recv(1000)
+        # Those that say nothing make room, the oldest first
+        silent = [self.closing(socket.create_connection(("::1", rust.port), timeout=5))]
+        time.sleep(0.1)
+        silent += [connect() for _ in range(11)]
+        self.assertTrue(served(silent[1]))
+        for closed in (silent[0], silent[2]):
+            self.assertTrue(served(connect()))
+            self.assertEqual(closed.recv(10), b"")
+        self.assertTrue(served(silent[1]))
+        # Those that wait for an answer do not
+        asking = [connect() for _ in range(12)]
+        for sock in asking:
+            sock.sendall(self.request("/Ask", self.ask_body()))
+            rust.get("ask")
+        with self.assertRaises(OSError):
+            served(connect())
+        asking.pop().close()
+        rust.get("gone")
+        time.sleep(0.1)
+        self.assertTrue(served(connect()))
 
 
 if __name__ == "__main__":

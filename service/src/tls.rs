@@ -133,15 +133,14 @@ pub struct Tls {
     wire: Wire,
     stop: Arc<Stop>,
     end: bool,
+    /// How long nothing may go out while there is something to send
+    patience: Duration,
+    /// Bytes that went out
+    sent: u64,
 }
 
 fn timed_out() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "timed out")
-}
-
-/// What a socket with a time limit calls it
-fn named(e: io::Error) -> io::Error {
-    if e.kind() == io::ErrorKind::WouldBlock { timed_out() } else { e }
 }
 
 impl Tls {
@@ -174,8 +173,8 @@ impl Tls {
     }
 
     fn begin(sock: TcpStream, conn: Connection, stop: Arc<Stop>, within: Duration) -> io::Result<Tls> {
-        let mut t = Tls { sock, conn, wire: Wire { buf: vec![0; WIRE].into(), at: 0, end: 0 }, stop, end: false };
-        t.set_write_timeout(within)?;
+        sock.set_nonblocking(true)?; // whoever sends may have to listen at the same time
+        let mut t = Tls { sock, conn, wire: Wire { buf: vec![0; WIRE].into(), at: 0, end: 0 }, stop, end: false, patience: within, sent: 0 };
         let until = Instant::now() + within;
         while t.conn.is_handshaking() {
             t.flush()?;
@@ -197,21 +196,37 @@ impl Tls {
     }
 
     /// How long one write may stall
-    pub fn set_write_timeout(&self, limit: Duration) -> io::Result<()> {
-        self.sock.set_write_timeout(Some(limit))
+    pub fn set_write_timeout(&mut self, limit: Duration) {
+        self.patience = limit;
     }
 
-    /// Send what TLS has ready
-    fn flush(&mut self) -> io::Result<()> {
+    /// Send what TLS has ready, as far as the socket takes it now. True: that was all.
+    fn push(&mut self) -> io::Result<bool> {
         while self.conn.wants_write() {
             match self.conn.write_tls(&mut self.sock) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(_) => {}
+                Ok(n) => self.sent += n as u64,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(named(e)),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Send all that TLS has ready
+    fn flush(&mut self) -> io::Result<()> {
+        while !self.push()? {
+            let stop = &self.stop;
+            if !sock::writable(&self.sock, self.patience, &|| stop.is_set())? {
+                return Err(self.gave_up());
             }
         }
         Ok(())
+    }
+
+    fn gave_up(&self) -> io::Error {
+        if self.stop.is_set() { sock::cancelled() } else { timed_out() }
     }
 
     /// Take in what the socket has
@@ -219,13 +234,13 @@ impl Tls {
         if self.wire.at < self.wire.end {
             return Ok(Got::Data);
         }
-        let stop = &self.stop;
-        if !sock::readable(&self.sock, timeout, &|| stop.is_set())? {
-            return if stop.is_set() { Err(sock::cancelled()) } else { Ok(Got::Idle) };
-        }
+        let (stop, until) = (&self.stop, timeout.map(|t| Instant::now() + t));
         let n = loop {
+            if !sock::readable(&self.sock, until.map(|u| u.saturating_duration_since(Instant::now())), &|| stop.is_set())? {
+                return if stop.is_set() { Err(sock::cancelled()) } else { Ok(Got::Idle) };
+            }
             match self.sock.read(&mut self.wire.buf) {
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => {}
                 other => break other?,
             }
         };
@@ -237,7 +252,7 @@ impl Tls {
     fn decrypt(&mut self) -> io::Result<()> {
         self.conn.read_tls(&mut self.wire)?;
         if let Err(e) = self.conn.process_new_packets() {
-            let _ = self.flush(); // tells the other side what was wrong
+            let _ = self.push(); // tells the other side what was wrong
             return Err(unusable(e));
         }
         Ok(())
@@ -279,8 +294,8 @@ impl Tls {
                 self.end = self.decrypt().is_err();
                 self.decrypted(out);
             }
-            if !self.end && self.conn.wants_write() {
-                self.end = self.flush().is_err();
+            if !self.end {
+                self.end = self.push().is_err(); // what TLS has to say to that; the rest goes with what we send next
             }
         }
         if out.len() > before { Got::Data } else { Got::End }
@@ -288,6 +303,36 @@ impl Tls {
 
     /// Send these pieces as one
     pub fn write(&mut self, parts: &[&[u8]]) -> io::Result<()> {
+        self.queue(parts)?;
+        self.flush()
+    }
+
+    /// Send these pieces as one, and listen meanwhile: what comes is appended to `heard`. False once it is
+    /// `enough`, or the other side is gone: then the rest stays here.
+    pub fn write_while(&mut self, parts: &[&[u8]], heard: &mut Vec<u8>, enough: &mut dyn FnMut(&[u8]) -> bool) -> io::Result<bool> {
+        self.queue(parts)?;
+        let mut until = Instant::now() + self.patience;
+        loop {
+            match self.read(heard, Some(Duration::ZERO)) {
+                Got::Data if enough(heard) => return Ok(false),
+                Got::End => return Ok(false),
+                _ => {}
+            }
+            let before = self.sent;
+            if self.push()? {
+                return Ok(true);
+            }
+            if self.sent > before {
+                until = Instant::now() + self.patience;
+            }
+            let stop = &self.stop;
+            if !sock::ready(&self.sock, until.saturating_duration_since(Instant::now()), &|| stop.is_set())? {
+                return Err(self.gave_up());
+            }
+        }
+    }
+
+    fn queue(&mut self, parts: &[&[u8]]) -> io::Result<()> {
         if self.stop.is_set() {
             return Err(sock::cancelled());
         }
@@ -295,7 +340,7 @@ impl Tls {
         // Without a limit on its buffer it takes all of it
         let n = self.conn.writer().write_vectored(&slices)?;
         debug_assert_eq!(n, parts.iter().map(|p| p.len()).sum::<usize>());
-        self.flush()
+        Ok(())
     }
 }
 
