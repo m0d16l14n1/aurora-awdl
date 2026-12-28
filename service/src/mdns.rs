@@ -64,6 +64,8 @@ pub trait Listener: Send + Sync {
     fn service(&self, _service: &ServiceRecord) {}
     /// A sender on the link we had not heard before; its first packet is an mDNS one
     fn source(&self, _ip: Ipv6Addr) {}
+    /// This one asks who takes files, and knows some already. Are we among them?
+    fn asked(&self, _ip: Ipv6Addr, _knows_us: bool) {}
 }
 
 impl Listener for () {}
@@ -174,6 +176,8 @@ impl Cache {
 #[derive(Default)]
 pub struct Todo {
     pub source: Option<Ipv6Addr>,
+    /// Who asks for those that take files, and whether it knows us
+    pub asked: Option<(Ipv6Addr, bool)>,
     /// Packets, to everyone or to one
     pub send: Vec<(Vec<u8>, Option<SocketAddrV6>)>,
     pub gone: Vec<String>,
@@ -293,6 +297,22 @@ impl Core {
         }
     }
 
+    /// Nothing if this is no question for devices that take files, or it does not say that its sender knows any
+    fn knows_us(&self, p: &Packet, from: Ipv6Addr) -> Option<bool> {
+        let asks = p.questions.iter().any(|(name, kind, _)| name == SHARE_SERVICE && *kind == dns::TYPE_PTR);
+        if p.is_response || p.more || !asks {
+            return None;
+        }
+        let us = self.ours.iter().find(|s| s.service_type == SHARE_SERVICE)?.full_name().to_lowercase();
+        let known = p.ptrs.get(SHARE_SERVICE)?;
+        let itself = |name: &str| {
+            let host = self.cache.srvs.get(name).and_then(|k| self.cache.hosts.get(&k.value.host));
+            host.is_some_and(|k| k.value == from)
+        };
+        let knows_us = known.iter().any(|(name, _)| *name == us);
+        (knows_us || known.iter().any(|(name, _)| !itself(name))).then_some(knows_us)
+    }
+
     pub fn packet(&mut self, data: &[u8], from: SocketAddrV6, now: Instant) -> Todo {
         let mut todo = Todo::default();
         let ip = *from.ip();
@@ -305,6 +325,10 @@ impl Core {
         }
         let Some(p) = dns::parse(data) else { return todo };
         todo.send = self.answer(&p, from, now);
+        // With a question come the answers its sender knows already. They tell what it once heard of others, for
+        // up to 75 minutes after those have left: only that the sender itself is there is news.
+        todo.asked = self.knows_us(&p, ip).map(|us| (ip, us));
+        let p = if p.is_response { p } else { Packet::default() };
 
         let c = &mut self.cache;
         for (host, (ip, ttl)) in &p.aaaas {
@@ -431,6 +455,9 @@ impl Inner {
     fn act(&self, todo: Todo) {
         if let Some(ip) = todo.source {
             self.listener.source(ip);
+        }
+        if let Some((ip, knows_us)) = todo.asked {
+            self.listener.asked(ip, knows_us);
         }
         self.send(todo.send);
         todo.gone.iter().for_each(|id| self.listener.peer_gone(id));
@@ -564,5 +591,76 @@ impl Drop for Mdns {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn from(ip: &str) -> SocketAddrV6 {
+        SocketAddrV6::new(ip.parse().unwrap(), PORT, 0, 2)
+    }
+
+    fn device(instance: &str, ip: &str) -> Service {
+        Service {
+            service_type: SHARE_SERVICE.into(), instance: instance.into(), host: format!("{instance}.local."), ipv6: ip.parse().unwrap(),
+            ipv4: None, port: 8770, txt: Txt::from([("flags".into(), "1".into())]), quic: None,
+        }
+    }
+
+    /// Who takes files? With the ones that are known already, as a phone asks.
+    fn question(known: &[&str]) -> Vec<u8> {
+        let record = |packet: Vec<u8>| packet[12..].to_vec();
+        let mut out = dns::query(SHARE_SERVICE, dns::TYPE_PTR).unwrap();
+        out[7] = known.len() as u8;
+        for instance in known {
+            let pointer = record(dns::query(&format!("{instance}.{SHARE_SERVICE}"), 0).unwrap());
+            let name = &pointer[..pointer.len() - 4];
+            out.extend(record(dns::query(SHARE_SERVICE, dns::TYPE_PTR).unwrap()));
+            out.extend(4000u32.to_be_bytes());
+            out.extend((name.len() as u16).to_be_bytes());
+            out.extend(name);
+        }
+        out
+    }
+
+    #[test]
+    fn does_the_one_who_asks_know_us() {
+        let now = Instant::now();
+        let mut core = Core::new("lo", &[], Duration::ZERO);
+        let asked = |core: &mut Core, packet: &[u8]| core.packet(packet, from("fe80::b"), now).asked.map(|(_, us)| us);
+        assert_eq!(asked(&mut core, &question(&["other"])), None); // we do not say that we take files
+        core.publish(device("Us", "fe80::1")).unwrap();
+        assert_eq!(asked(&mut core, &question(&["other"])), Some(false));
+        assert_eq!(asked(&mut core, &question(&["other", "us"])), Some(true));
+        assert_eq!(asked(&mut core, &question(&["us"])), Some(true));
+        assert_eq!(asked(&mut core, &question(&[])), None); // it knows nobody, so that says nothing
+        let mut cut = question(&["other"]);
+        cut[2] |= 2; // the rest of what it knows comes in the next packet
+        assert_eq!(asked(&mut core, &cut), None);
+        assert_eq!(asked(&mut core, &device("b", "fe80::b").announcement(120).unwrap()), None);
+        assert_eq!(asked(&mut core, &question(&["b"])), None); // only itself
+    }
+
+    #[test]
+    fn what_others_know_is_no_news() {
+        let (start, minutes) = (Instant::now(), |m: u64| Duration::from_secs(m * 60));
+        let mut core = Core::new("lo", &[], Duration::ZERO);
+        for (name, ip) in [("gone", "fe80::a"), ("here", "fe80::b")] {
+            let heard = core.packet(&device(name, ip).announcement(4500).unwrap(), from(ip), start);
+            assert_eq!(heard.peers.len(), 1);
+        }
+        for m in [1, 10, 60] {
+            // One of them asks, and still knows the one that has left
+            let todo = core.packet(&question(&["gone", "here", "stranger"]), from("fe80::b"), start + minutes(m));
+            let heard: Vec<&str> = todo.peers.iter().map(|p| p.instance_id.as_str()).collect();
+            assert_eq!(heard, ["here"], "after {m} min");
+            assert!(todo.send.is_empty(), "nothing to ask about the stranger");
+        }
+        // Nor can a question say goodbye for others
+        let mut goodbye = device("here", "fe80::b").announcement(0).unwrap();
+        goodbye[2] = 0;
+        assert!(core.packet(&goodbye, from("fe80::c"), start + minutes(61)).gone.is_empty());
     }
 }

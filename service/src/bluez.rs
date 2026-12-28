@@ -22,6 +22,7 @@ const NO_DEVICE: u16 = 0xffff;
 // Management commands and events, all little-endian: number, adapter, length, then the parameters
 const START_DISCOVERY: u16 = 0x0023;
 const STOP_DISCOVERY: u16 = 0x0024;
+const READ_ADVERTISING: u16 = 0x003d;
 const ADD_ADVERTISING: u16 = 0x003e;
 const REMOVE_ADVERTISING: u16 = 0x003f;
 const EV_COMPLETE: u16 = 0x0001;
@@ -156,6 +157,10 @@ impl Listener {
         info!("Bluetooth: {} on hci{adapter}", if search { "searching" } else { "listening" });
         Ok(Listener { stop, thread: Some(thread) })
     }
+
+    pub fn running(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
 }
 
 impl Drop for Listener {
@@ -214,7 +219,8 @@ impl Listening {
 
 // ---------------------------------------------------------------- what we send
 
-fn ask(number: u16, adapter: u16, parameters: &[u8]) -> Result<()> {
+/// Does it, and returns what else the kernel has to say
+fn ask(number: u16, adapter: u16, parameters: &[u8]) -> Result<Vec<u8>> {
     let socket = HciSocket::open(CHANNEL_CONTROL)?;
     socket.command(number, adapter, parameters)?;
     let until = Instant::now() + Duration::from_secs(5);
@@ -226,10 +232,17 @@ fn ask(number: u16, adapter: u16, parameters: &[u8]) -> Result<()> {
         }
         while let Some(packet) = socket.read(&mut buf)? {
             if let Some((event, _, data)) = split(packet) && let Some(status) = outcome(number, event, data) {
-                return if status == 0 { Ok(()) } else { Err(Error::bad(format!("Bluetooth refused: status {status}"))) };
+                return if status == 0 { Ok(data[3..].to_vec()) } else { Err(Error::bad(format!("Bluetooth refused: status {status}"))) };
             }
         }
     }
+}
+
+/// Is this one among the running advertisements? From the kernel's list: flags (4), three limits (1 each), then how
+/// many and their slots.
+fn is_running(list: &[u8], slot: u8) -> bool {
+    let Some([number, slots @ ..]) = list.get(7..) else { return false };
+    slots.iter().take(usize::from(*number)).any(|s| *s == slot)
 }
 
 /// Sends an advertisement over and over, until it is dropped
@@ -250,6 +263,11 @@ impl Advertiser {
         info!("Bluetooth: advertising on hci{adapter}");
         Ok(Advertiser { adapter, slot })
     }
+
+    /// The kernel forgets it when the adapter restarts
+    pub fn running(&self) -> bool {
+        ask(READ_ADVERTISING, self.adapter, &[]).is_ok_and(|list| is_running(&list, self.slot))
+    }
 }
 
 impl Drop for Advertiser {
@@ -257,5 +275,18 @@ impl Drop for Advertiser {
         if let Err(e) = ask(REMOVE_ADVERTISING, self.adapter, &[self.slot]) {
             debug!("Bluetooth: advertisement not removed: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn running_advertisements() {
+        assert!(is_running(&[0, 0, 0, 0, 31, 31, 5, 2, 3, 1], 1));
+        assert!(!is_running(&[0, 0, 0, 0, 31, 31, 5, 1, 3, 1], 1)); // what comes after the list is not in it
+        assert!(!is_running(&[0, 0, 0, 0, 31, 31, 5, 0], 1));
+        assert!(!is_running(&[0, 0, 0, 0, 31, 31, 5], 1));
     }
 }

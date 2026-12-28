@@ -278,6 +278,8 @@ pub fn parse_txt(mut data: &[u8]) -> Txt {
 #[derive(Default, Debug)]
 pub struct Packet {
     pub is_response: bool,
+    /// More answers that its sender knows come in the next packet
+    pub more: bool,
     /// Name, type, and whether the answer may come to the asker alone
     pub questions: Vec<(String, u16, bool)>,
     /// Service type to instances, each with its ttl
@@ -292,7 +294,8 @@ pub struct Packet {
 /// Nothing if any part of the packet is damaged
 pub fn parse(packet: &[u8]) -> Option<Packet> {
     let word = |at: usize| Some(u16::from_be_bytes(packet.get(at..at + 2)?.try_into().ok()?));
-    let mut p = Packet { is_response: word(2)? & 0x8000 != 0, ..Packet::default() };
+    let flags = word(2)?;
+    let mut p = Packet { is_response: flags & 0x8000 != 0, more: flags & 0x0200 != 0, ..Packet::default() };
     let (questions, records) = (word(4)?, word(6)? as u32 + word(8)? as u32 + word(10)? as u32);
     let mut at = 12;
     for _ in 0..questions {

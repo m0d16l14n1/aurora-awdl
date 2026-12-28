@@ -20,6 +20,8 @@ struct Radio {
     /// It fails to turn on so many times
     refuse: u32,
     services: Vec<u8>,
+    /// It does not take so many of them
+    refuse_services: u32,
     turned_off: usize,
 }
 
@@ -58,7 +60,12 @@ impl System for Fake {
         Ok(())
     }
     fn set_services(&self, tlvs: &[u8]) -> io::Result<()> {
-        self.0.hold().services = tlvs.into();
+        let mut r = self.0.hold();
+        if r.refuse_services > 0 {
+            r.refuse_services -= 1;
+            return Err(io::Error::other("not now"));
+        }
+        r.services = tlvs.into();
         Ok(())
     }
     fn peers(&self) -> Vec<Mac> {
@@ -107,7 +114,7 @@ fn air_with(change: impl FnOnce(&mut Options)) -> Air {
         },
     };
     change(&mut options);
-    let radio = Arc::new(Mutex::new(Radio { there: true, index: 1, up: false, looks: None, refuse: 0, services: vec![], turned_off: 0 }));
+    let radio = Arc::new(Mutex::new(Radio { there: true, index: 1, up: false, looks: None, refuse: 0, services: vec![], refuse_services: 0, turned_off: 0 }));
     let told = Told::default();
     let to = told.clone();
     let tell: Tell = Box::new(move |signal, args| to.hold().push((signal, args)));
@@ -311,6 +318,58 @@ fn it_starts_again_when_the_interface_is_lost() {
         assert!(first.is_set());
         air.set_enabled(false);
     }
+}
+
+#[test]
+fn the_driver_gets_our_services_in_the_end() {
+    let air = air();
+    air.turn_on();
+    let (stop, mut rounds) = (air.stop_of_this_run(), Rounds::default());
+    let mut look = || air.look_at_driver(&mut rounds, &stop);
+    air.radio.hold().refuse_services = 2;
+    air.set_receive_mode("everyone", 0).unwrap();
+    assert!(air.radio.hold().services.is_empty());
+    wait_until("our services to be in", || {
+        look();
+        !air.radio.hold().services.is_empty()
+    });
+    // And out of there: what is no longer so must not be written later
+    air.radio.hold().refuse_services = 2;
+    air.set_receive_mode("off", 0).unwrap();
+    assert!(!air.radio.hold().services.is_empty());
+    wait_until("our services to be out", || {
+        look();
+        air.radio.hold().services.is_empty()
+    });
+    look();
+    assert!(air.radio.hold().services.is_empty());
+}
+
+#[test]
+fn a_device_that_does_not_hear_us() {
+    let air = air_with(|o| o.quiet_start = Duration::from_secs(1));
+    air.turn_on();
+    air.set_receive_mode("everyone", 0).unwrap();
+    // The last of three questions, one second apart, comes now
+    let (stop, mut rounds, start) = (air.stop_of_this_run(), Rounds::default(), Instant::now() - Duration::from_secs(2));
+    let there = || !air.radio.hold().services.is_empty();
+    let asks = |ip: &str, at: u64| for s in 0..3 {
+        air.asked_at(ip.parse().unwrap(), false, start + Duration::from_secs(at + s));
+    };
+    assert!(there());
+    asks("::1", 0); // that is this computer
+    assert!(there());
+    let upload = air.add_unknown(&mut air.engine.state.hold(), "fe80::2");
+    asks("fe80::1", 0);
+    assert!(!there());
+    air.asked_at("fe80::1".parse().unwrap(), true, start + Duration::from_secs(4));
+    assert_eq!(air.state()["status"], "on");
+    assert_eq!(air.transfer(&upload)["state"], "receiving"); // nothing was interrupted
+    assert_eq!(air.radio.hold().turned_off, 0);
+    wait_until("our services to be back", || {
+        air.look_at_driver(&mut rounds, &stop);
+        there()
+    });
 }
 
 #[test]
