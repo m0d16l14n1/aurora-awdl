@@ -192,33 +192,44 @@ impl Item {
 
 /// All that is in a folder, each folder before what is in it
 pub fn list_inside(top: &Path) -> Result<Vec<Item>> {
-    fn walk(folder: &Path, prefix: &str, out: &mut Vec<Item>) -> Result<()> {
-        let mut entries = fs::read_dir(folder)?.collect::<io::Result<Vec<_>>>()?;
-        entries.sort_by_key(fs::DirEntry::file_name);
-        let mut names = HashSet::new();
-        for e in entries {
-            let kind = e.file_type()?;
-            if !kind.is_dir() && !kind.is_file() {
-                continue;
-            }
-            if out.len() >= MAX_LIST {
-                return Err(Error::bad("that folder has too many files"));
-            }
-            let name = e.file_name().to_string_lossy().into_owned();
-            if !names.insert(name.clone()) {
-                log::warn!("{}: two names that are no text look the same, one of them is left out", folder.display());
-                continue;
-            }
-            let (about, path) = (e.metadata()?, format!("{prefix}{name}"));
-            out.push(Item { path: path.clone(), size: if kind.is_dir() { 0 } else { about.len() }, mtime: about.mtime(), dir: kind.is_dir() });
-            if kind.is_dir() {
-                walk(&e.path(), &(path + "/"), out)?;
-            }
-        }
-        Ok(())
+    /// A folder that is being looked through: what is left in it, and the names there were
+    struct Level {
+        path: PathBuf,
+        prefix: String,
+        left: std::vec::IntoIter<fs::DirEntry>,
+        names: HashSet<String>,
     }
-    let mut out = Vec::new();
-    walk(top, "", &mut out)?;
+    let look = |path: PathBuf, prefix: String| -> io::Result<Level> {
+        let mut entries = fs::read_dir(&path)?.collect::<io::Result<Vec<_>>>()?;
+        entries.sort_by_key(fs::DirEntry::file_name);
+        Ok(Level { path, prefix, left: entries.into_iter(), names: HashSet::new() })
+    };
+    // Not a function that calls itself: folders can be nested deeper than the stack of a thread goes
+    let (mut out, mut levels) = (Vec::new(), vec![look(top.into(), String::new())?]);
+    while let Some(level) = levels.last_mut() {
+        let Some(e) = level.left.next() else {
+            levels.pop();
+            continue;
+        };
+        let kind = e.file_type()?;
+        if !kind.is_dir() && !kind.is_file() {
+            continue;
+        }
+        if out.len() >= MAX_LIST {
+            return Err(Error::bad("that folder has too many files"));
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        let path = format!("{}{name}", level.prefix);
+        if !level.names.insert(name) {
+            log::warn!("{}: two names that are no text look the same, one of them is left out", level.path.display());
+            continue;
+        }
+        let about = e.metadata()?;
+        out.push(Item { path: path.clone(), size: if kind.is_dir() { 0 } else { about.len() }, mtime: about.mtime(), dir: kind.is_dir() });
+        if kind.is_dir() {
+            levels.push(look(e.path(), path + "/")?);
+        }
+    }
     Ok(out)
 }
 
@@ -259,7 +270,8 @@ impl Shelf {
     /// After a copy was put on the clipboard
     pub fn prune(&self) {
         let mut boxes: Vec<PathBuf> = fs::read_dir(&self.root).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-        boxes.sort();
+        // By number: 10000 comes after 9999
+        boxes.sort_by_key(|b| b.file_name().and_then(OsStr::to_str).and_then(|n| n.parse::<u32>().ok()));
         for old in boxes.iter().rev().skip(Self::KEEP) {
             let _ = fs::remove_dir_all(old);
         }
@@ -341,6 +353,15 @@ mod tests {
     }
 
     #[test]
+    fn a_very_deep_folder() {
+        let dir = TempDir::new();
+        fs::create_dir_all(dir.path().join("d/".repeat(1900))).unwrap();
+        fs::write(dir.path().join("e"), "x").unwrap();
+        let list = list_inside(dir.path()).unwrap();
+        assert_eq!((list.len(), list[1899].path.len(), &list[1900].path[..]), (1901, 1900 * 2 - 1, "e"));
+    }
+
+    #[test]
     fn names_that_are_no_text() {
         let dir = TempDir::new();
         let folder = dir.path().join(OsStr::from_bytes(b"d\xff"));
@@ -364,5 +385,10 @@ mod tests {
         shelf.prune();
         assert_eq!(boxes.iter().map(|b| b.exists()).collect::<Vec<_>>(), [false, false, true, true, true]);
         assert!(shelf.room(1) && !shelf.room(u64::MAX));
+        // The number gets a digit more
+        shelf.boxes.store(9997, Ordering::Relaxed);
+        let boxes: Vec<PathBuf> = (0..4).map(|_| shelf.new_box().unwrap()).collect();
+        shelf.prune();
+        assert_eq!(boxes.iter().map(|b| b.exists()).collect::<Vec<_>>(), [false, true, true, true]);
     }
 }
