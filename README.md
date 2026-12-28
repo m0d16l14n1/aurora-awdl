@@ -64,6 +64,16 @@ Rust 1.89 or newer, and for the window Qt 6.8 and CMake. Arch and Fedora have th
 [rustup](https://rustup.rs) first. If the service can't be built, nothing is changed; if only the window can't be, the
 rest is installed all the same.
 
+The second display also needs GStreamer, which the script does not install:
+
+| | |
+|---|---|
+| Arch | `gstreamer gst-plugins-base gst-plugins-good gst-plugin-pipewire` |
+| Debian | `gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-pipewire` |
+| Fedora | `gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good pipewire-gstreamer` |
+
+Without it, and on desktops that cannot add a monitor, it shows the screen itself if `ffmpeg` (X11) or `spectacle` is there.
+
 Remove it with `... | sudo bash -s -- --uninstall` (add `--purge` to drop the saved settings in
 `/var/lib/aurora-awdl`). From a checkout: `sudo ./install.sh [--uninstall] [--no-deps] [--no-window]`; with
 `AWDL_SERVICE_BUILD=DIR` and `AWDL_UI_BUILD=DIR` it takes finished builds of the service and the window. NixOS: not with this script.
