@@ -127,13 +127,13 @@ impl Reader {
             return Err(io::ErrorKind::NotConnected.into());
         }
         if let Err(e) = self.fill(at, n) {
-            log::debug!("reading {} at {at}: {e}", self.entry.name);
+            log::debug!("reading a file of the other device at {at}: {e}");
             self.stream = None;
             // A socket that has a time limit says WouldBlock
             let slow = matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock);
             let again = if slow { Err(e) } else { self.fill(at, n) };
             if let Err(e) = again {
-                log::info!("Reading {} from the other device failed: {e}", self.entry.name);
+                log::info!("Reading a file from the other device failed: {e}");
                 (self.stream, self.lost) = (None, true);
                 return Err(e);
             }
@@ -219,7 +219,6 @@ impl Tree {
     fn add(&mut self, parent: u64, entry: Entry) -> Option<String> {
         let name = entry.name.clone();
         if !entry.has_a_name() || self.children(parent).contains_key(&name) {
-            log::debug!("A file named {name:?} cannot be shown");
             return None;
         }
         self.last += 1;
