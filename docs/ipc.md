@@ -70,7 +70,8 @@ when nobody answered, `gone` when the sender gave up), `TransferChanged [transfe
 - **offer**: `id`, `sender`, `model`, `kind`, `trusted`, `files` (`[{name, type}]`), `total` (bytes), `icon` (a preview, JPEG or PNG in base64),
   `expires_in` (seconds).
 - **transfer**: `id`, `direction` (`in`, `out`), `peer`, `peer_id`, `files` (names), `state` (`waiting`, `sending`, `receiving`, `done`,
-  `declined`, `cancelled`, `failed`), `done` and `total` (bytes), `error`, `paths` (where received files are).
+  `declined`, `cancelled`, `failed`), `done` and `total` (bytes), `error`, `paths` (where received files are). Received files that could
+  not all be saved make it `failed`, with those that were in `paths`; the rest is tried again every minute, and it may still become `done`.
 - **trusted device**: `id`, `name`, `model`, `auto_accept`.
 
 ## Trying it

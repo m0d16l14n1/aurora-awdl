@@ -208,7 +208,7 @@ impl Air {
         let grant = self.grants.take("fe80::1").unwrap();
         assert_eq!(grant.id, id);
         self.started(Started { id: "u", remote: "fe80::1", total: 0, cancel: Arc::new(|| {}), ask: &grant.id });
-        let dir = self.options.staging.canonicalize().unwrap();
+        let dir = &self.options.staging;
         let files: Vec<PathBuf> = names.iter().map(|name| {
             let link = name.ends_with(".webloc");
             std::fs::write(dir.join(name), if link { plist::webloc(&format!("https://{name}.example")).unwrap() } else { b"x".into() }).unwrap();
@@ -559,7 +559,7 @@ fn it_waits_for_what_is_being_saved() {
     let wait = go.clone();
     let air = air_with(|o| o.deliver = Some(Arc::new(move |_, files| {
         wait.wait(A_WHILE);
-        Ok(files.to_vec())
+        files.to_vec().into()
     })));
     air.turn_on();
     air.set_receive_mode("everyone", 0).unwrap();
@@ -580,10 +580,56 @@ fn it_waits_for_what_is_being_saved() {
 #[test]
 fn files_of_an_earlier_run() {
     let air = air();
-    let good = air.recover(vec!["a".into()], || Ok(vec!["/there/a".into()]));
-    let bad = air.recover(vec!["b".into()], || Err(Error::bad("the disk is full")));
+    let good = air.recover(None, vec!["a".into()], || vec!["/there/a".into()].into());
+    let bad = air.recover(None, vec!["b".into()], || Moved::failed("the disk is full"));
     assert_eq!(air.ended(&good)["paths"], json!(["/there/a"]));
     assert_eq!(air.ended(&bad)["error"], "could not save the files: the disk is full");
+}
+
+#[test]
+fn files_that_are_saved_bit_by_bit() {
+    let air = air();
+    let full = |files: &[&str]| Moved { files: files.iter().map(PathBuf::from).collect(), error: Some("the disk is full".into()) };
+    let id = air.recover(None, vec!["a".into(), "b".into()], move || full(&[]));
+    assert_eq!(air.ended(&id)["error"], "could not save the files: the disk is full");
+    let told = |n| wait_until("the news", || air.told("TransferChanged").len() == n);
+    told(2); // that it came, and that it failed
+    let again = |files: &'static [&str]| {
+        assert_eq!(air.recover(Some(&id), vec![], move || full(files)), id);
+        wait_until("another try", || air.engine.state.hold().saving == 0);
+    };
+    again(&[]);
+    told(2); // nothing new
+    again(&["/there/a"]);
+    told(3);
+    let t = air.transfer(&id);
+    assert_eq!((&t["state"], &t["paths"]), (&"failed".into(), &json!(["/there/a"])));
+    assert_eq!(t["error"], "could not save all the files, only 1 of them: the disk is full");
+    air.recover(Some(&id), vec![], || vec!["/there/b".into()].into());
+    told(4);
+    let t = air.transfer(&id);
+    assert_eq!((&t["state"], &t["error"], &t["paths"]), (&"done".into(), &"".into(), &json!(["/there/a", "/there/b"])));
+    // One that is no longer in the list
+    air.clear_finished();
+    air.recover(Some(&id), vec![], move || full(&[]));
+    wait_until("another try", || air.engine.state.hold().saving == 0);
+    assert!(air.transfers().is_empty());
+}
+
+#[test]
+#[cfg(unix)]
+fn names_of_what_came_through_a_link() {
+    let place = TempDir::new();
+    std::os::unix::fs::symlink("elsewhere", place.path().join("in")).unwrap();
+    std::fs::create_dir(place.path().join("elsewhere")).unwrap();
+    let air = air_with(|o| o.staging = place.path().join("in"));
+    air.turn_on();
+    air.set_receive_mode("everyone", 0).unwrap();
+    let asking = air.asked(|o| o.files = vec![json!({"FileName": "IMG_1.HEIC"})]);
+    air.say(true);
+    asking.join().unwrap();
+    assert_eq!(air.last()["files"], json!(["IMG_1.HEIC"]));
+    assert_eq!(air.upload(&["IMG_1.JPG"])["files"], json!(["IMG_1.JPG"])); // the sender made another file of it
 }
 
 #[test]

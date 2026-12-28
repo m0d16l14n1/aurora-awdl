@@ -32,6 +32,7 @@ use crate::dns::{self, ASQUIC_SERVICE, SHARE_FLAGS, SHARE_SERVICE, Txt};
 use crate::http::{self, Client, Host, Https};
 use crate::link::{Interface, Link, Mac, Neighbors, Services, SessionWatch, link_local};
 use crate::mdns::{self, Mdns, SharePeer};
+use crate::mover::Moved;
 use crate::names::{MAX_NAME_CHARS, clean_display_name, dns_label, shown, shown_name};
 use crate::plist::{self, Plist};
 use crate::quic::{self, H3};
@@ -68,8 +69,8 @@ const ROUND: Duration = Duration::from_millis(500);
 
 /// Takes a signal and its arguments
 pub type Tell = Box<dyn Fn(&'static str, Vec<Value>) + Send + Sync>;
-/// Moves the files of a transfer to where their owner wants them; returns where they are then
-pub type Deliver = Arc<dyn Fn(&str, &[PathBuf]) -> Result<Vec<PathBuf>> + Send + Sync>;
+/// Moves the files of a transfer to where their owner wants them
+pub type Deliver = Arc<dyn Fn(&str, &[PathBuf]) -> Moved + Send + Sync>;
 
 pub struct Options {
     /// The name others see
@@ -324,6 +325,10 @@ impl Transfer {
 
     fn over(&self) -> bool {
         matches!(self.stage, Stage::Done | Stage::Declined | Stage::Failed | Stage::Cancelled)
+    }
+
+    fn add_paths(&mut self, more: &[PathBuf]) {
+        self.paths.extend(more.iter().map(|p| p.to_string_lossy().into_owned()));
     }
 
     fn now(&mut self, stage: Stage, error: impl Into<String>) {
@@ -982,19 +987,23 @@ impl Engine {
         }
     }
 
-    /// Files a run before this one received and did not get to save: `job` does it now.
-    pub fn recover(&self, files: Vec<String>, job: impl FnOnce() -> Result<Vec<PathBuf>> + Send + 'static) -> String {
+    /// Files that are here and were not saved: `job` does it now. They came with the transfer `of`, which stays as it is
+    /// if nothing comes of it; without one a run before this one received them, and they get a transfer of their own.
+    pub fn recover(&self, of: Option<&str>, files: Vec<String>, job: impl FnOnce() -> Moved + Send + 'static) -> String {
         let mut s = self.state.hold();
-        let mut t = Transfer::new(s.new_id('t'), Stage::Receiving);
-        (t.peer, t.files) = ("an earlier transfer".into(), files);
-        let id = t.id.clone();
-        self.add_transfer(&mut s, t);
+        let id = of.map_or_else(|| {
+            let mut t = Transfer::new(s.new_id('t'), Stage::Receiving);
+            (t.peer, t.files) = ("an earlier transfer".into(), files);
+            let id = t.id.clone();
+            self.add_transfer(&mut s, t);
+            id
+        }, String::from);
         self.save(&mut s, &id, job);
         id
     }
 
     /// On a thread of its own, so that other uploads go on meanwhile.
-    fn save(&self, s: &mut State, id: &str, job: impl FnOnce() -> Result<Vec<PathBuf>> + Send + 'static) {
+    fn save(&self, s: &mut State, id: &str, job: impl FnOnce() -> Moved + Send + 'static) {
         s.saving += 1;
         let transfer = id.to_string();
         let run = move |me: &Engine| {
@@ -1003,26 +1012,30 @@ impl Engine {
             me.now_saved(&mut s, &transfer, result);
         };
         if let Err(e) = self.spawn("awdl-deliver", run) {
-            self.now_saved(s, id, Err(e.into()));
+            self.now_saved(s, id, Moved::failed(e));
         }
     }
 
-    fn now_saved(&self, s: &mut State, id: &str, result: Result<Vec<PathBuf>>) {
+    fn now_saved(&self, s: &mut State, id: &str, moved: Moved) {
         s.saving -= 1;
         self.saved.notify_all();
         let Some(t) = s.transfers.get_mut(id) else { return };
-        match result {
-            Ok(paths) => self.arrived(t, &paths),
-            Err(e) => {
-                log::warn!("Saving the files of {id} failed: {e}");
-                t.now(Stage::Failed, format!("could not save the files: {e}"));
-                self.tell_transfer(t);
-            }
+        let Some(e) = moved.error else { return self.arrived(t, &moved.files) };
+        t.add_paths(&moved.files);
+        let why = match t.paths.len() {
+            0 => format!("could not save the files: {e}"),
+            n => format!("could not save all the files, only {n} of them: {e}"),
+        };
+        if t.stage == Stage::Failed && t.error == why {
+            return; // tried again, and nothing is new
         }
+        log::warn!("Saving the files of {id}: {why}");
+        t.now(Stage::Failed, why);
+        self.tell_transfer(t);
     }
 
     fn arrived(&self, t: &mut Transfer, paths: &[PathBuf]) {
-        t.paths = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        t.add_paths(paths);
         t.done = t.done.max(t.total);
         t.now(Stage::Done, "");
         self.tell_transfer(t);
@@ -1409,8 +1422,8 @@ impl Receiver for Engine {
 
     fn received(&self, upload: &str, files: &[PathBuf], remote: &str) -> bool {
         // What came, which need not be what the request said
-        let dir = self.options.staging.canonicalize().unwrap_or_else(|_| self.options.staging.clone());
-        let mut names: Vec<String> = files.iter().filter_map(|p| Some(p.strip_prefix(&dir).ok()?.iter().next()?.to_string_lossy().into_owned())).collect();
+        let dir = &self.options.staging;
+        let mut names: Vec<String> = files.iter().filter_map(|p| Some(p.strip_prefix(dir).ok()?.iter().next()?.to_string_lossy().into_owned())).collect();
         names.sort();
         names.dedup();
         let mut s = self.state.hold();

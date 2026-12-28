@@ -33,7 +33,7 @@ use windows_sys::Win32::System::RemoteDesktop::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken};
 use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, KF_FLAG_CREATE, SHGetKnownFolderPath};
 
-use crate::mover;
+use crate::mover::{self, Moved};
 use crate::util::wide;
 use crate::{Error, Result};
 
@@ -84,12 +84,12 @@ impl User {
         self.0.clone().into()
     }
 
-    pub(super) fn move_all(&self, from: &Path) -> Result<Vec<PathBuf>> {
+    pub(super) fn move_all(&self, from: &Path) -> Result<Moved> {
         let token = Token::signed_in(self)?;
         let access = Access::new(&format!("(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{})", self.0))?;
         give(from, &access)?;
         let downloads = token.downloads()?;
-        token.act(|| mover::move_all(from, &downloads))?.map_err(|e| Error::bad(format!("{}: {e}", downloads.display())))
+        token.act(|| mover::move_all(from, &downloads))
     }
 }
 

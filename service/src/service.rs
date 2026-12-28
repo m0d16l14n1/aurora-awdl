@@ -2,6 +2,7 @@
 //! The service around the engine: what is kept over a restart, whose Downloads files go to, and the calls of
 //! docs/ipc.md, whichever way they come: over D-Bus (bus.rs) or through a pipe (pipe.rs).
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -13,6 +14,8 @@ use serde_json::{Value, json};
 use crate::archive::Bundle;
 use crate::engine::{Engine, Options, Tell};
 use crate::link::Link;
+use crate::mover::Moved;
+use crate::upload::PART_PREFIX;
 use crate::user::User;
 use crate::util::{Lock, token_hex};
 use crate::{Error, Result};
@@ -20,11 +23,14 @@ use crate::{Error, Result};
 /// Looking for devices goes on for so long after the last one who wanted to: the panel looks through one short
 /// process after another, and starting over each time would mean new Bluetooth adverts every second.
 const LINGER: Duration = Duration::from_secs(4);
+/// Files that could not be saved are tried again that often: the disk was full, or not there
+const AGAIN: Duration = Duration::from_secs(60);
 
 pub struct Service {
     pub engine: Arc<Engine>,
     dir: PathBuf,
     kept: Arc<Mutex<Kept>>,
+    boxes: Arc<Boxes>,
     /// Somebody else may want to know that a transfer has begun or ended
     pokes: Mutex<Option<Receiver<()>>>,
 }
@@ -65,7 +71,11 @@ impl Drop for Browsing {
 
 impl Service {
     /// `dir` is ours alone. The options say the rest; where files are kept in there is set here.
-    pub fn new(link: Link, mut options: Options, dir: &Path, tell: Tell) -> Result<Service> {
+    pub fn new(link: Link, options: Options, dir: &Path, tell: Tell) -> Result<Service> {
+        Service::with(link, options, dir, tell, User::take)
+    }
+
+    fn with(link: Link, mut options: Options, dir: &Path, tell: Tell, take: fn(&User, &Path) -> Moved) -> Result<Service> {
         fs::create_dir_all(dir)?;
         let incoming = dir.join("incoming");
         fs::create_dir_all(&incoming)?;
@@ -75,11 +85,9 @@ impl Service {
         let _ = fs::remove_dir_all(dir.join("outgoing")); // of a version that made copies
 
         let kept: Arc<Mutex<Kept>> = Arc::default();
-        let (whose, staging) = (kept.clone(), incoming.clone());
-        options.deliver = Some(Arc::new(move |transfer, files| {
-            let Some(owner) = whose.hold().owner.clone() else { return Ok(files.to_vec()) }; // nobody at a desktop: they stay
-            owner.take(&boxed(&staging, transfer, files)?)
-        }));
+        let boxes = Arc::new(Boxes { incoming: incoming.clone(), kept: kept.clone(), known: Mutex::default(), take });
+        let saving = boxes.clone();
+        options.deliver = Some(Arc::new(move |transfer, files| saving.deliver(transfer, files)));
         options.staging = incoming;
         options.certificate = Some(dir.join("tls"));
         options.known = Some(dir.join("trusted.json"));
@@ -90,18 +98,18 @@ impl Service {
             }
             tell(signal, args);
         }))?;
-        Ok(Service { engine, dir: dir.into(), kept, pokes: Mutex::new(Some(pokes)) })
+        Ok(Service { engine, dir: dir.into(), kept, boxes, pokes: Mutex::new(Some(pokes)) })
     }
 
     /// Bring back what was set before. Not before others can reach us: until then we may be one too many.
     pub fn begin(&self) {
         let saved: Value = fs::read(self.state_file()).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default();
-        let owner = {
+        {
             let mut kept = self.kept.hold();
             kept.name = saved["name"].as_str().and_then(|name| self.engine.set_name(name).ok());
             kept.owner = User::from_json(&saved["owner"]);
-            kept.owner.clone()
-        };
+        }
+        self.boxes.collect(); // before more can come
         if let Some(mode) = saved["receive_mode"].as_str().filter(|m| *m != "off")
             && let Err(e) = self.engine.set_receive_mode(mode, 0)
         {
@@ -110,15 +118,15 @@ impl Service {
         if saved["enabled"] == true {
             self.engine.set_enabled(true);
         }
-        for left in owner.is_some().then(|| boxes(&self.dir.join("incoming"))).into_iter().flatten() {
-            let mut files: Vec<String> = fs::read_dir(&left).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into()).collect();
-            files.sort();
-            let Some(owner) = owner.clone().filter(|_| !files.is_empty()) else {
-                let _ = fs::remove_dir(&left);
-                continue;
-            };
-            log::info!("Received before we were stopped, saved now: {}", left.display());
-            self.engine.recover(files, move || owner.take(&left));
+        self.boxes.save_the_rest(&self.engine);
+        let (boxes, engine) = (self.boxes.clone(), Arc::downgrade(&self.engine));
+        let again = std::thread::Builder::new().name("awdl-save-again".into()).spawn(move || loop {
+            std::thread::sleep(AGAIN);
+            let Some(engine) = engine.upgrade() else { return };
+            boxes.save_the_rest(&engine);
+        });
+        if let Err(e) = again {
+            log::warn!("What cannot be saved is not tried again before the next start: {e}");
         }
     }
 
@@ -141,8 +149,11 @@ impl Service {
         }
     }
 
+    /// The system itself has no Downloads: if it calls, files go where they went before.
     fn own(&self, who: Option<&User>) {
-        self.kept.hold().owner = who.cloned();
+        if let Some(who) = who {
+            self.kept.hold().owner = Some(who.clone());
+        }
     }
 
     pub fn browse(&self) -> Browsing {
@@ -273,6 +284,115 @@ impl Args<'_> {
     }
 }
 
+/// What came in, on its way to somebody's Downloads: the files of each transfer are in a folder of their own, a
+/// box. One that could not be saved is kept and tried again.
+struct Boxes {
+    incoming: PathBuf,
+    kept: Arc<Mutex<Kept>>,
+    known: Mutex<HashMap<PathBuf, Known>>,
+    /// `User::take`, except in tests
+    take: fn(&User, &Path) -> Moved,
+}
+
+#[derive(Default)]
+struct Known {
+    /// Empty if there is none yet
+    transfer: String,
+    /// It is being saved at this moment
+    busy: bool,
+}
+
+/// A box that nobody else takes until this is dropped
+struct Taking {
+    boxes: Arc<Boxes>,
+    at: PathBuf,
+    owner: User,
+}
+
+impl Taking {
+    fn save(self) -> Moved {
+        let mut moved = (self.boxes.take)(&self.owner, &self.at);
+        if let Some(e) = &mut moved.error {
+            *e = format!("{e} (what is left is in {}, and is tried again every minute)", self.at.display());
+        }
+        moved
+    }
+}
+
+impl Drop for Taking {
+    fn drop(&mut self) {
+        let mut known = self.boxes.known.hold();
+        if !self.at.exists() {
+            known.remove(&self.at);
+        } else if let Some(this) = known.get_mut(&self.at) {
+            this.busy = false;
+        }
+    }
+}
+
+impl Boxes {
+    fn owner(&self) -> Option<User> {
+        self.kept.hold().owner.clone()
+    }
+
+    fn deliver(self: &Arc<Self>, transfer: &str, files: &[PathBuf]) -> Moved {
+        let Some(owner) = self.owner() else { return files.to_vec().into() }; // nobody at a desktop: they stay
+        let taking = {
+            let mut known = self.known.hold(); // before anybody else sees the box
+            match boxed(&self.incoming, transfer, files) {
+                Ok(at) => {
+                    known.insert(at.clone(), Known { transfer: transfer.into(), busy: true });
+                    Taking { boxes: self.clone(), at, owner }
+                }
+                Err(e) => return Moved::failed(e),
+            }
+        };
+        taking.save()
+    }
+
+    /// We were stopped before these had a box, or there was nobody to give them to.
+    fn collect(&self) {
+        if self.owner().is_none() {
+            return;
+        }
+        let boxes = boxes(&self.incoming);
+        let loose = |path: &PathBuf| !boxes.contains(path) && !path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(PART_PREFIX));
+        let files: Vec<PathBuf> = fs::read_dir(&self.incoming).into_iter().flatten().flatten().map(|e| e.path()).filter(loose).collect();
+        if !files.is_empty() && let Err(e) = boxed(&self.incoming, "t0", &files) {
+            log::warn!("Files that were received before cannot be saved: {e}");
+        }
+    }
+
+    /// Save what is still here, from before we were stopped or because it did not work.
+    fn save_the_rest(self: &Arc<Self>, engine: &Engine) {
+        let Some(owner) = self.owner() else { return };
+        for at in boxes(&self.incoming) {
+            let mut files: Vec<String> = fs::read_dir(&at).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into()).collect();
+            files.sort();
+            let of = {
+                let mut known = self.known.hold();
+                let this = known.entry(at.clone()).or_default();
+                if std::mem::replace(&mut this.busy, true) {
+                    continue;
+                }
+                this.transfer.clone()
+            };
+            let taking = Taking { boxes: self.clone(), at: at.clone(), owner: owner.clone() };
+            if of.is_empty() && files.is_empty() {
+                let _ = fs::remove_dir(&at);
+                continue;
+            }
+            if of.is_empty() {
+                log::info!("Received before we were stopped, saved now: {}", at.display());
+            }
+            let id = engine.recover(Some(&*of).filter(|of| !of.is_empty()), files, move || taking.save());
+            if let Some(this) = self.known.hold().get_mut(&at) {
+                this.transfer = id;
+            }
+        }
+    }
+}
+
 /// A new folder with these files of a transfer in it. Its name is new every time: one that could not be saved
 /// stays, also over a restart.
 fn boxed(incoming: &Path, transfer: &str, files: &[PathBuf]) -> Result<PathBuf> {
@@ -333,6 +453,116 @@ mod tests {
         want.sort();
         assert_eq!(found, want);
         assert_eq!(boxes(&at("nowhere")), [PathBuf::new(); 0]);
+    }
+
+    #[cfg(unix)]
+    fn somebody() -> Value {
+        json!(1000)
+    }
+
+    #[cfg(windows)]
+    fn somebody() -> Value {
+        json!("S-1-5-21-1-2-3-1001")
+    }
+
+    /// One that has run before, and was used by `somebody`. Files go to "Downloads" in its folder, if that is there.
+    fn service(dir: &Path) -> Service {
+        fs::create_dir_all(dir.join("incoming")).unwrap();
+        fs::write(dir.join("state.json"), json!({"owner": somebody()}).to_string()).unwrap();
+        let options = Options {
+            name: "PC".into(), model: "PC".into(), port: 0, quic: false, quic_port: 0, quiet_start: Duration::ZERO, bluetooth: None, neighbors: false,
+            staging: PathBuf::new(), certificate: None, known: None, deliver: None, times: Default::default(),
+        };
+        Service::with(Link::new("no-such-one"), options, dir, Box::new(|_, _| {}), |_, from| {
+            let to = from.ancestors().nth(2).unwrap().join("Downloads");
+            if !to.exists() {
+                return Moved::failed("there is no Downloads");
+            }
+            let moved = crate::mover::move_all(from, &to);
+            fs::remove_dir(from).unwrap();
+            moved
+        }).unwrap()
+    }
+
+    #[track_caller]
+    fn ended(service: &Service, state: &str) -> Value {
+        for _ in 0..1000 {
+            let all = service.engine.transfers();
+            if let [one] = &all[..] && one["state"] == state && service.boxes.known.hold().values().all(|k| !k.busy) {
+                return one.clone();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("no transfer that is {state}: {:?}", service.engine.transfers());
+    }
+
+    #[test]
+    fn what_could_not_be_saved_is_tried_again() {
+        let dir = TempDir::new();
+        let at = |name: &str| dir.path().join(name);
+        fs::create_dir_all(at("incoming/t7-0123abcd")).unwrap();
+        fs::write(at("incoming/t7-0123abcd/a"), "a").unwrap();
+        let service = service(dir.path());
+        service.begin();
+        let t = ended(&service, "failed");
+        let error = t["error"].as_str().unwrap();
+        assert!(error.contains("there is no Downloads") && error.contains(at("incoming").to_str().unwrap()), "{error}");
+        service.boxes.save_the_rest(&service.engine);
+        assert_eq!(ended(&service, "failed"), t);
+        fs::create_dir(at("Downloads")).unwrap();
+        service.boxes.save_the_rest(&service.engine);
+        let now = ended(&service, "done");
+        assert_eq!((&now["id"], &now["error"]), (&t["id"], &"".into()));
+        assert_eq!(fs::read_to_string(at("Downloads/a")).unwrap(), "a");
+        assert!(boxes(&at("incoming")).is_empty() && service.boxes.known.hold().is_empty());
+        service.engine.shutdown();
+    }
+
+    #[test]
+    fn a_box_is_saved_once() {
+        let dir = TempDir::new();
+        let service = service(dir.path());
+        service.begin();
+        fs::write(dir.path().join("incoming/a"), "a").unwrap();
+        let moved = service.boxes.deliver("t1", &[dir.path().join("incoming/a")]);
+        assert!(moved.files.is_empty() && moved.error.is_some());
+        let [at] = &boxes(&dir.path().join("incoming"))[..] else { panic!("one box") };
+        service.boxes.known.hold().get_mut(at).unwrap().busy = true;
+        fs::create_dir(dir.path().join("Downloads")).unwrap();
+        service.boxes.save_the_rest(&service.engine);
+        assert!(at.join("a").exists()); // somebody else has it
+        service.engine.shutdown();
+    }
+
+    #[test]
+    fn files_without_a_box() {
+        let dir = TempDir::new();
+        let at = |name: &str| dir.path().join(name);
+        fs::create_dir_all(at("incoming/Trip/day 1")).unwrap();
+        fs::create_dir_all(at("Downloads")).unwrap();
+        for name in ["Trip/day 1/a", "b"] {
+            fs::write(at("incoming").join(name), name).unwrap();
+        }
+        let service = service(dir.path());
+        service.begin();
+        assert_eq!(ended(&service, "done")["files"], json!(["Trip", "b"]));
+        assert!(at("Downloads/Trip/day 1/a").exists() && at("Downloads/b").exists());
+        assert_eq!(fs::read_dir(at("incoming")).unwrap().count(), 0);
+        service.engine.shutdown();
+    }
+
+    #[test]
+    fn the_system_is_nobody() {
+        let dir = TempDir::new();
+        let service = service(dir.path());
+        service.begin();
+        let kept = || serde_json::from_slice::<Value>(&fs::read(service.state_file()).unwrap()).unwrap();
+        let another = User::from_json(&if cfg!(windows) { json!("S-1-5-21-1-2-3-1002") } else { json!(1001) }).unwrap();
+        for (who, owner) in [(None, somebody()), (Some(&another), another.to_json()), (None, another.to_json())] {
+            service.act(who, "SetReceiveMode", &Args(&[json!("everyone"), json!(0)])).unwrap();
+            assert_eq!((&kept()["owner"], &kept()["receive_mode"]), (&owner, &"everyone".into()));
+        }
+        service.engine.shutdown();
     }
 
     #[test]
