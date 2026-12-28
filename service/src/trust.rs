@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Known devices, and the user's own mail addresses and phone numbers, kept in one JSON file.
 //!
-//! A device is known by its SenderID, else by its certificate, else by its name. The addresses go
-//! (hashed) into the Bluetooth wake frames, so that devices that receive from contacts only wake up.
+//! A device is known by its SenderID, else by its certificate, else by its name. A phone does not keep
+//! one SenderID for good, so a device can have several. The addresses go (hashed) into the Bluetooth
+//! wake frames, so that devices that receive from contacts only wake up.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -13,6 +14,8 @@ use crate::Result;
 use crate::names::shown_name;
 use crate::util::{self, Lock, sha256_hex, unix_time};
 
+const MAX_OLDER_IDS: usize = 16;
+
 pub const RECEIVE_MODES: [&str; 3] = ["off", "contacts", "everyone"];
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -20,7 +23,10 @@ pub struct TrustedDevice {
     pub id: String,
     pub name: String,
     pub model: String,
+    /// The one it was last trusted with
     pub sender_id: String,
+    /// Those it had before, the newest first
+    pub older_ids: Vec<String>,
     pub cert_sha256: String,
     pub auto_accept: bool,
     pub trusted_at: f64,
@@ -40,7 +46,32 @@ impl TrustedDevice {
         let mut v = self.as_json();
         v["trusted_at"] = self.trusted_at.into();
         v["last_seen"] = self.last_seen.into();
+        if !self.older_ids.is_empty() {
+            v["older_ids"] = json!(self.older_ids);
+        }
         v
+    }
+
+    fn has_id(&self, folded_id: &str) -> bool {
+        !folded_id.is_empty() && std::iter::once(&self.sender_id).chain(&self.older_ids).any(|id| folded(id) == folded_id)
+    }
+
+    /// Whether a device of this name and model can be the same one under a new SenderID
+    fn is_like(&self, t: &Trust) -> bool {
+        let (ours, model) = (given(&self.model), given(t.model));
+        same_name(&self.name, t.name) && (ours.is_empty() || model.is_empty() || ours == model)
+    }
+
+    fn take_id(&mut self, id: &str) {
+        if id.is_empty() || folded(&self.sender_id) == folded(id) {
+            return;
+        }
+        let old = std::mem::replace(&mut self.sender_id, id.into());
+        self.older_ids.retain(|x| folded(x) != folded(id));
+        if !old.is_empty() {
+            self.older_ids.insert(0, old);
+        }
+        self.older_ids.truncate(MAX_OLDER_IDS);
     }
 
     fn load(v: &Value) -> Option<Self> {
@@ -51,6 +82,8 @@ impl TrustedDevice {
             name: v["name"].as_str().unwrap_or("Device").into(),
             model: text("model"),
             sender_id: text("sender_id"),
+            older_ids: v["older_ids"].as_array().into_iter().flatten().filter_map(|id| id.as_str())
+                .map(String::from).take(MAX_OLDER_IDS).collect(),
             cert_sha256: text("cert_sha256"),
             auto_accept: v["auto_accept"].as_bool().unwrap_or(true),
             trusted_at: v["trusted_at"].as_f64().unwrap_or(0.0),
@@ -61,6 +94,17 @@ impl TrustedDevice {
 
 fn folded(id: &str) -> String {
     id.trim().to_lowercase()
+}
+
+/// A name or a model as the device gave it, "" where it gave none ("Unknown" is our own word for that)
+fn given(text: &str) -> String {
+    let text = shown_name(text).to_lowercase();
+    if text == "unknown" { String::new() } else { text }
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    let (a, b) = (given(a), given(b));
+    !a.is_empty() && a == b
 }
 
 /// A lasting key for a device, from the strongest thing we know it by.
@@ -195,14 +239,17 @@ impl TrustStore {
         let now = unix_time();
         let key = device_key(t.sender_id, t.cert_sha256, t.name);
         let mut inner = self.inner.hold();
-        let dev = match inner.devices.iter_mut().find(|d| d.id == key) {
+        let id = folded(t.sender_id);
+        let at = inner.devices.iter().position(|d| d.id == key || d.has_id(&id))
+            .or_else(|| inner.devices.iter().position(|d| d.is_like(t)));
+        let dev = match at.map(|at| &mut inner.devices[at]) {
             Some(d) => {
-                for (old, new) in [(&mut d.name, t.name), (&mut d.model, t.model),
-                                   (&mut d.sender_id, t.sender_id), (&mut d.cert_sha256, t.cert_sha256)] {
-                    if !new.is_empty() {
+                for (old, new) in [(&mut d.name, t.name), (&mut d.model, t.model), (&mut d.cert_sha256, t.cert_sha256)] {
+                    if !new.is_empty() && new != "Unknown" {
                         *old = new.into();
                     }
                 }
+                d.take_id(t.sender_id);
                 d.auto_accept = t.auto_accept;
                 d.last_seen = now;
                 d.clone()
@@ -213,6 +260,7 @@ impl TrustStore {
                     name: if t.name.is_empty() { "Known Device" } else { t.name }.into(),
                     model: t.model.into(),
                     sender_id: t.sender_id.into(),
+                    older_ids: vec![],
                     cert_sha256: t.cert_sha256.into(),
                     auto_accept: t.auto_accept,
                     trusted_at: now,
@@ -237,19 +285,74 @@ impl TrustStore {
         removed
     }
 
-    /// The known device a request comes from: by SenderID, else certificate, else its exact name.
+    /// The known device a request comes from, by what no other device has: its SenderID, else its
+    /// certificate. By name alone only where nothing stronger was ever known about the device.
     pub fn find(&self, sender_id: &str, cert_sha256: &str, name: &str) -> Option<TrustedDevice> {
-        let (sid, cert, name) = (folded(sender_id), folded(cert_sha256), shown_name(name).to_lowercase());
+        let (sid, cert) = (folded(sender_id), folded(cert_sha256));
         let mut inner = self.inner.hold();
         let devs = &inner.devices;
         let by = |f: &dyn Fn(&TrustedDevice) -> bool| devs.iter().position(f);
-        let at = (!sid.is_empty()).then(|| by(&|d| folded(&d.sender_id) == sid)).flatten()
+        let at = by(&|d| d.has_id(&sid))
             .or_else(|| (!cert.is_empty()).then(|| by(&|d| folded(&d.cert_sha256) == cert)).flatten())
-            // By name alone only where nothing stronger is known about the device
-            .or_else(|| (!name.is_empty()).then(|| by(&|d| {
-                d.sender_id.is_empty() && d.cert_sha256.is_empty() && shown_name(&d.name).to_lowercase() == name
-            })).flatten())?;
+            .or_else(|| by(&|d| d.sender_id.is_empty() && d.cert_sha256.is_empty() && same_name(&d.name, name)))?;
         inner.devices[at].last_seen = unix_time();
         Some(inner.devices[at].clone())
+    }
+
+    /// Whether a known device has this name. Anyone can take any name, and a phone may come with a new
+    /// SenderID: enough to ask the person here about it, not to let it in.
+    pub fn is_named(&self, name: &str) -> bool {
+        self.inner.hold().devices.iter().any(|d| same_name(&d.name, name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn phone(sender_id: &str) -> Trust<'_> {
+        Trust { name: "Phone", model: "iPhone", sender_id, auto_accept: true, ..Trust::default() }
+    }
+
+    #[test]
+    fn one_device_with_several_ids() {
+        let dir = crate::util::TempDir::new();
+        let path = dir.path().join("known.json");
+        let known = TrustStore::new(Some(path.clone()));
+        known.trust(&Trust { model: "Unknown", ..phone("a") });
+        for id in ["b", "A", "c", "b"] {
+            known.trust(&phone(id));
+        }
+        for known in [&known, &TrustStore::new(Some(path))] {
+            assert_eq!(known.devices().len(), 1);
+            assert_eq!((known.devices()[0].model.as_str(), known.devices()[0].sender_id.as_str()), ("iPhone", "b"));
+            assert_eq!(known.devices()[0].older_ids.len(), 2);
+            assert!(["a", "B", "c"].iter().all(|id| known.find(id, "", "").is_some()));
+            assert!(known.find("d", "", "Phone").is_none() && known.is_named(" phone"));
+        }
+        assert!(known.untrust(&known.devices()[0].id) && known.find("a", "", "").is_none());
+    }
+
+    #[test]
+    fn devices_that_are_not_the_same() {
+        let known = TrustStore::new(None);
+        known.trust(&phone("a"));
+        known.trust(&Trust { model: "iPad", ..phone("b") });
+        // Those that say nothing about themselves have nothing in common
+        for id in ["c", "d"] {
+            known.trust(&Trust { name: "Unknown", model: "Unknown", ..phone(id) });
+        }
+        assert_eq!(known.devices().len(), 4);
+        assert!(!known.is_named("Unknown") && !known.is_named(""));
+    }
+
+    #[test]
+    fn it_keeps_the_newest_ids() {
+        let known = TrustStore::new(None);
+        for n in 0..40 {
+            known.trust(&phone(&format!("id{n}")));
+        }
+        assert_eq!(known.devices()[0].older_ids.len(), MAX_OLDER_IDS);
+        assert!(known.find("id39", "", "").is_some() && known.find("id23", "", "").is_some() && known.find("id22", "", "").is_none());
     }
 }

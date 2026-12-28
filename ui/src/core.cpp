@@ -55,7 +55,7 @@ Core::Core(const QJsonObject &options)
     , m_display{{"state"_L1, "off"_L1}}
     , m_contacts{{"list"_L1, QVariantList()}}
     , m_peers(new RowModel({"name", "kind", "line", "tone", "out", "in", "ready"}, this))
-    , m_offers(new RowModel({"sender", "what", "line", "kind", "picture", "trusted", "fileKind"}, this))
+    , m_offers(new RowModel({"sender", "what", "line", "kind", "picture", "trusted", "fileKind", "note"}, this))
     , m_transfers(new RowModel({"title", "line", "tone", "incoming", "active", "part", "kind", "picture", "saved", "again"}, this))
     , m_trusted(new RowModel({"name", "kind", "line"}, this))
 {

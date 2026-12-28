@@ -12,6 +12,7 @@ Rectangle {
     required property string picture
     required property bool trusted
     required property string fileKind
+    required property string note
 
     implicitHeight: body.height + 28
     radius: Theme.radius
@@ -63,6 +64,15 @@ Rectangle {
                     text: card.line
                     color: Theme.soft
                     font.pixelSize: Theme.small
+                }
+                Label {
+                    width: parent.width
+                    visible: text !== ""
+                    text: card.note
+                    color: Theme.soft
+                    font.pixelSize: Theme.small
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 2
                 }
             }
         }
