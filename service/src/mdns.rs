@@ -305,6 +305,9 @@ impl Core {
         }
         let Some(p) = dns::parse(data) else { return todo };
         todo.send = self.answer(&p, from, now);
+        // With a question come the answers its sender knows already. They tell what it once heard of others, for
+        // up to 75 minutes after those have left: only that the sender itself is there is news.
+        let p = if p.is_response { p } else { Packet::default() };
 
         let c = &mut self.cache;
         for (host, (ip, ttl)) in &p.aaaas {
@@ -564,5 +567,58 @@ impl Drop for Mdns {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn from(ip: &str) -> SocketAddrV6 {
+        SocketAddrV6::new(ip.parse().unwrap(), PORT, 0, 2)
+    }
+
+    fn device(instance: &str, ip: &str) -> Service {
+        Service {
+            service_type: SHARE_SERVICE.into(), instance: instance.into(), host: format!("{instance}.local."), ipv6: ip.parse().unwrap(),
+            ipv4: None, port: 8770, txt: Txt::from([("flags".into(), "1".into())]), quic: None,
+        }
+    }
+
+    /// Who takes files? With the ones that are known already, as a phone asks.
+    fn question(known: &[&str]) -> Vec<u8> {
+        let record = |packet: Vec<u8>| packet[12..].to_vec();
+        let mut out = dns::query(SHARE_SERVICE, dns::TYPE_PTR).unwrap();
+        out[7] = known.len() as u8;
+        for instance in known {
+            let pointer = record(dns::query(&format!("{instance}.{SHARE_SERVICE}"), 0).unwrap());
+            let name = &pointer[..pointer.len() - 4];
+            out.extend(record(dns::query(SHARE_SERVICE, dns::TYPE_PTR).unwrap()));
+            out.extend(4000u32.to_be_bytes());
+            out.extend((name.len() as u16).to_be_bytes());
+            out.extend(name);
+        }
+        out
+    }
+
+    #[test]
+    fn what_others_know_is_no_news() {
+        let (start, minutes) = (Instant::now(), |m: u64| Duration::from_secs(m * 60));
+        let mut core = Core::new("lo", &[], Duration::ZERO);
+        for (name, ip) in [("gone", "fe80::a"), ("here", "fe80::b")] {
+            let heard = core.packet(&device(name, ip).announcement(4500).unwrap(), from(ip), start);
+            assert_eq!(heard.peers.len(), 1);
+        }
+        for m in [1, 10, 60] {
+            // One of them asks, and still knows the one that has left
+            let todo = core.packet(&question(&["gone", "here", "stranger"]), from("fe80::b"), start + minutes(m));
+            let heard: Vec<&str> = todo.peers.iter().map(|p| p.instance_id.as_str()).collect();
+            assert_eq!(heard, ["here"], "after {m} min");
+            assert!(todo.send.is_empty(), "nothing to ask about the stranger");
+        }
+        // Nor can a question say goodbye for others
+        let mut goodbye = device("here", "fe80::b").announcement(0).unwrap();
+        goodbye[2] = 0;
+        assert!(core.packet(&goodbye, from("fe80::c"), start + minutes(61)).gone.is_empty());
     }
 }
