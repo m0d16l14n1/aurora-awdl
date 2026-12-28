@@ -78,7 +78,10 @@ pub fn clipboard(typed: &Typed) -> Done {
         "allow" => {
             let [id] = typed.only(["the ID"], &[])?;
             if apple::is_set_up(&places.apple()) {
-                apple::allow(&places.apple(), id, "").map(|()| 0)
+                apple::allow(&places.apple(), id, "").map(|()| {
+                    say("From now on what is copied on that device can be pasted here.");
+                    0
+                })
             } else {
                 Err(Error::bad("no Apple device is set up here: `aurora-awdl clipboard import` comes first"))
             }
@@ -113,12 +116,12 @@ fn unpair(devices: &Devices, which: &str) -> Result<u8> {
 
 // ---------------------------------------------------------------------------------------------- without a window
 
-/// Says it in the log
+/// Says it in the log. What was copied does not belong there, nor do the names of files.
 struct Log(Sender<()>);
 
 impl Told for Log {
-    fn copied(&self, who: &str, what: &str) {
-        log::info!("Copied on {}: {what}", if who.is_empty() { "a device" } else { who });
+    fn copied(&self, who: &str, _what: &str) {
+        log::info!("Copied on {}", if who.is_empty() { "a device" } else { who });
     }
 
     fn notice(&self, text: &str) {
