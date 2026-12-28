@@ -19,7 +19,7 @@ except GLib.Error: print("REFUSED")'
 ip link add awdl0 type veth peer name awdlb; ip netns add b; ip link set awdlb netns b
 ip link set awdl0 address 02:aa:00:00:00:01; ip -n b link set awdlb address 02:bb:00:00:00:02; ip -n b link set lo up
 
-cd /src && SUDO_USER=tester bash ./install.sh --no-deps >/dev/null || fail "install"
+cd /src && SUDO_USER=tester bash ./install.sh --no-deps --no-window >/dev/null || fail "install"
 systemctl is-active -q aurora-awdld || fail "service not running after install"
 
 # polkit: "other" has no rule and no seat session -> refused; with a rule -> allowed; tester via --allow-user

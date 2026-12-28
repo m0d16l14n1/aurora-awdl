@@ -23,6 +23,8 @@ import threading
 import time
 import unittest
 
+from tests.ui_probe import Ui
+
 ROOT = Path(__file__).resolve().parent.parent
 INSIDE = os.environ.get("AWDL_TEST_NS") == "1"
 SETUP = """
@@ -30,7 +32,7 @@ mount -t sysfs sysfs /sys  # the interfaces of this namespace
 ip link set lo up
 ip link add awdl0 address 02:aa:00:00:00:01 type veth peer name awdlb address 02:bb:00:00:00:02
 for i in awdl0 awdlb; do echo 0 > /proc/sys/net/ipv6/conf/$i/accept_dad; ip link set $i up; done
-exec dbus-run-session -- "$0" -W ignore -m unittest -v tests.test_service
+exec dbus-run-session -- "$0" -W ignore -m unittest -v ${AWDL_TEST_ONLY:+-k "$AWDL_TEST_ONLY"} tests.test_service
 """
 
 
@@ -306,43 +308,99 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.ended(tid)["state"], "done")
         self.assertFalse(Path("/tmp/awdl-escape.txt").exists())
 
-    def test_6_applet_waits(self):
-        def ctl(*args):
-            return subprocess.Popen([sys.executable, "-m", "aurora_awdl.applet_ctl", *args], stdout=subprocess.PIPE,
-                                    text=True, cwd=ROOT)
-        first = json.loads(ctl("wait", "none", "closed").communicate(timeout=10)[0])
-        self.assertTrue(first["enabled"])
-        p = ctl("wait", first["rev"], "closed")
-        with self.assertRaises(subprocess.TimeoutExpired):  # nothing new: it sleeps
-            p.wait(1.5)
-        t0 = time.monotonic()
-        self.call("SetReceiveMode", "(si)", "contacts", 0)
-        now = json.loads(p.communicate(timeout=10)[0])
-        self.assertLess(time.monotonic() - t0, 1.0)
-        self.assertEqual(now["receive_mode"], "contacts")
-        self.call("SetReceiveMode", "(si)", "everyone", 0)
+    # ------------------------------------ the interface's core (ui/core)
 
-    def test_6_open_popup_looks_for_devices(self):
-        """One short process after another: the search must last from each to the next, and end."""
+    def ui(self, **options):
+        ui = Ui(options)
+        self.addCleanup(ui.close)
+        self.wait(lambda: ui.part("main").get("page") == "ready", "the interface to be ready")
+        return ui
+
+    def test_6_ui_shows_what_is(self):
+        ui = self.ui()
+        self.call("SetReceiveMode", "(si)", "contacts", 0)
+        self.wait(lambda: ui.part("main")["mode"] == "contacts", "the mode")
+        ui.do("mode", mode="everyone", seconds=600)
+        self.wait(lambda: ui.part("main")["timed"] and ui.part("main")["line"].startswith("Until "), "the time limit")
+        self.assertGreater(self.call("GetState")["until"], time.time() + 500)
+        ui.do("mode", mode="everyone", seconds=0)
+        self.wait(lambda: self.call("GetState")["until"] == 0, "no time limit")
+        self.assertEqual(ui.said("toast"), [])
+
+    def test_6_ui_looks_for_devices_while_it_is_open(self):
         def looking():
             return self.call("GetState")["browsing"]
         self.call("Browse", "(b)", False)
         self.wait(lambda: not looking(), "the search of the command line to end", timeout=8)
-        p = subprocess.Popen([sys.executable, "-m", "aurora_awdl.applet_ctl", "wait", "none", "open"],
-                             stdout=subprocess.PIPE, text=True, cwd=ROOT)
-        self.assertTrue(json.loads(p.communicate(timeout=10)[0])["browsing"])
-        self.assertTrue(looking())
-        self.wait(lambda: not looking(), "the search to end", timeout=8)
+        ui = self.ui()
+        self.assertFalse(looking())
+        ui.do("view", name="popup", on=True)
+        self.wait(looking, "the search")
+        self.wait(lambda: ui.part("peers"), "the devices in the popup")
+        ui.do("view", name="popup", on=False)
+        self.wait(lambda: not looking(), "the search to end", timeout=9)
+        ui.do("view", name="popup", on=True)
+        self.wait(looking, "the search again")
+        ui.close()  # it ends with the program too
+        self.wait(lambda: not looking(), "the search to end with the program", timeout=9)
         self.call("Browse", "(b)", True)
+
+    def test_6_ui_sends_files(self):
+        ui = self.ui()
+        a, b = self.dir / "ui" / "a", self.dir / "ui" / "b"
+        for d in (a, b / "in it"):
+            d.mkdir(parents=True)
+        (a / "photo é 1.jpg").write_bytes(os.urandom(3_000_000))
+        (b / "photo é 1.jpg").write_bytes(os.urandom(200_000))
+        (b / "in it" / "text.txt").write_text("in a folder")
+        ui.do("view", name="main", on=True)
+        peer = self.wait(lambda: ui.part("peers"), "the devices")[0]
+        self.assertTrue(peer["ready"])
+        files = [(a / "photo é 1.jpg").as_uri(), str(b / "photo é 1.jpg"), (b / "in it").as_uri()]
+        ui.do("send", id=peer["key"], files=files)
+        self.wait(lambda: [t for t in ui.part("transfers") if t["tone"] == "good" and "3 items" in t["title"]],
+                  "the transfer to end")
+        got = self.peer_got()
+        want = {digest(a / "photo é 1.jpg"), digest(b / "photo é 1.jpg"), digest(b / "in it" / "text.txt")}
+        have = {digest(f) for p in got for f in ([p] if p.is_file() else p.rglob("*")) if f.is_file()}
+        self.assertEqual(have, want)
+        self.assertEqual(ui.said("toast"), [])
+
+    def test_6_ui_sends_text_and_may_be_declined(self):
+        ui = self.ui()
+        ui.do("view", name="main", on=True)
+        peer = self.wait(lambda: ui.part("peers"), "the devices")[0]
+        type(self).accept = False
+        try:
+            ui.do("pick", text="a word", title="Note")
+            self.wait(lambda: ui.part("pending").get("count"), "the choice")
+            ui.do("send", id=peer["key"])
+            row = self.wait(lambda: [t for t in ui.part("transfers") if t["again"]], "a second chance")[0]
+            self.assertIn("declined", row["line"])
+        finally:
+            type(self).accept = True
+        ui.do("retry", id=row["key"])
+        self.wait(lambda: ui.part("transfers")[0]["tone"] == "good", "the second try")
+
+    def test_6_ui_answers(self):
+        ui = self.ui()
+        there = self.wait(lambda: [p for p in self.peer.peers() if p["resolved"]], "us")[0]["id"]
+        src = self.dir / "from them.txt"
+        src.write_text("hello")
+        self.peer.send(there, [src])
+        offer = self.wait(lambda: ui.part("offers"), "the request")[0]
+        self.assertEqual((offer["sender"], offer["what"]), ("Test iPhone", "Would like to share from them.txt"))
+        ui.do("answer", id=offer["key"], yes=True)
+        self.wait(lambda: [t for t in ui.part("transfers") if t["saved"] and t["title"].startswith("from them")], "the file")
+        self.assertEqual(ui.part("offers"), [])
 
     def test_6_a_time_limit_is_not_kept(self):
         """A restart in the ten minutes must not make everyone permanent."""
         def saved():
             return json.loads((self.state / "state.json").read_text())["receive_mode"]
         self.call("SetReceiveMode", "(si)", "contacts", 0)
-        out = subprocess.run([sys.executable, "-m", "aurora_awdl.applet_ctl", "set-mode", "everyone", "600"],
-                             capture_output=True, text=True, cwd=ROOT, timeout=10).stdout
-        st = json.loads(out)
+        self.call("SetReceiveMode", "(si)", "everyone", 600)
+        st = self.call("GetState")
         self.assertEqual((st["receive_mode"], st["lasting_mode"], saved()), ("everyone", "contacts", "contacts"))
         self.assertGreater(st["until"], time.time() + 500)
         self.call("SetReceiveMode", "(si)", "everyone", 0)
@@ -425,9 +483,13 @@ class ServiceTests(unittest.TestCase):
         if not quic_available():
             self.skipTest("aioquic not installed")
         self.assertEqual(self.call("GetState")["quic_port"], 8770)
+        self.addCleanup(self.peer.set_enabled, True)  # the next test needs it, however this one ends
         self.peer.set_enabled(False)
         self.wait(lambda: self.peer.status == "off", "the peer to stop")
-        subprocess.run(["ip", "link", "set", "awdlb", "up"], check=True)  # its address is only there while it is up
+        subprocess.run(["ip", "link", "set", "awdlb", "up"], check=True)
+        # Its address is only there while it is up, and comes a little later
+        self.wait(lambda: b"fe80::bb:ff:fe00:2" in subprocess.check_output(["ip", "-6", "address", "show", "dev", "awdlb"]),
+                  "its address")
         with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as other:
             other.bind(("fe80::bb:ff:fe00:2", 8770, 0, socket.if_nametoindex("awdlb")))
             self.peer.set_enabled(True)

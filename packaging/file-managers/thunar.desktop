@@ -2,5 +2,5 @@
 Type=Application
 Name=Devices nearby (AWDL)
 Comment=Send to iPhones, iPads and Macs nearby
-Exec=aurora-awdl-gtk --send %F
+Exec=aurora-awdl-ui --send %F
 Icon=org.aurora.Awdl

@@ -22,7 +22,7 @@ Wi-Fi link) and Bluetooth Low Energy.
   - Incoming files and photos from trusted devices auto-copy to the Wayland clipboard
     (`text/uri-list` + `x-special/gnome-copied-files` + decoded `image/png`/`image/jpeg`), plus a
     1-click **Copy** button on every received transfer.
-  - **Send Clipboard** sends copied files (Dolphin/file manager), screenshots/images (lands in
+  - **Paste** in the window sends copied files (Dolphin/file manager), screenshots/images (lands in
     iOS/macOS Photos), URLs (opens in Safari), or plain text.
 - **Copy on one, paste on the other:** share the clipboard with a Mac both ways: text, pictures, files
   and folders. Needs a small helper on the Mac and one pairing, no Apple account. What you copy on an
@@ -34,10 +34,11 @@ Wi-Fi link) and Bluetooth Low Energy.
   Trackpad mode, Right Click, and two-finger scroll.
 - **AirPlay (AWDL + LAN):** discover AirPlay receivers, query `/server-info`, cast photos and
   videos via a built-in HTTP Range server, or run an AirPlay receiver on Linux.
-- **Native KDE Plasma 6 panel popup & dynamic status icon:** anchored menu-bar popup widget
-  (`org.aurora.awdl`) like Wi-Fi/Bluetooth, plus a dynamic colored tray icon (grey+slash Off, white
-  On-idle, emerald Known Devices, blue Everyone, dual blue+green active transfer, amber badge for
-  pending offers) in both Plasma 6 and `StatusNotifierItem` (`IconPixmap`) for Waybar/GNOME.
+- **One fast interface for every desktop:** a window, a popup at the panel and an icon, written in Rust and
+  Qt Quick. The same popup is a native widget in KDE Plasma 6, opens from the icon in Waybar on Hyprland and
+  Sway, and is built for Windows 11 on ARM too. See [Window, popup and panel icon](#window-popup-and-panel-icon).
+
+![The AWDL window: devices nearby with rings around them while files go to and fro, and the recent transfers](docs/ui-window.png)
 
 ## Install
 
@@ -48,20 +49,23 @@ Arch Linux ARM / Omarchy, Debian or Fedora:
 curl -fsSL https://raw.githubusercontent.com/m0d16l14n1/aurora-awdl/main/install.sh | sudo bash
 ```
 
-It installs the dependencies (Python 3 with PyGObject, GTK 4, libadwaita, iproute2, openssl, BlueZ,
-polkit, fuse3), the code into `/usr/lib/aurora-awdl` (including vendored `aioquic` when present), the
-`aurora-awdl`, `aurora-awdld`, `aurora-awdl-gtk` and `aurora-awdl-applet-ctl` commands, the
-service, D-Bus and polkit files, the app entry, the autostart entry, the native KDE Plasma 6 system
-tray plasmoid (`/usr/share/plasma/plasmoids/org.aurora.awdl`), symbolic icons, and the udev rule
+It installs what is needed (Python 3 with PyGObject, Qt 6, iproute2, openssl, BlueZ, polkit, fuse3), the code
+into `/usr/lib/aurora-awdl` (including vendored `aioquic` when present), the `aurora-awdl`, `aurora-awdld` and
+`aurora-awdl-ui` commands, the service, D-Bus and polkit files, the app entry, the autostart entry, the widget for
+KDE Plasma 6 (`/usr/share/plasma/plasmoids/org.aurora.awdl`), symbolic icons, and the udev rule
 that keeps NetworkManager off `awdl0`. It also tells the Wi-Fi driver to make `awdl0`
 (`options apple_centauri awdl_enable=1` in `/etc/modprobe.d/aurora-awdl.conf`), which takes a restart
 the first time, and adds "Send with AWDL" to Dolphin, Nautilus (with `nautilus-python`), Nemo and
 Thunar. It lets the user who ran `sudo` use the service without a
 polkit prompt, starts the service and puts the panel icon in the running session.
 
+The window is built on your computer, in about a minute and as your own user. That needs Qt 6.8, CMake and Rust 1.89
+or newer. Arch and Fedora have them. Debian 13 has an older Rust: install [rustup](https://rustup.rs) first. If the
+window can't be built, the service and the command line are installed all the same.
+
 Remove it with `... | sudo bash -s -- --uninstall` (add `--purge` to drop the saved settings in
-`/var/lib/aurora-awdl`). From a checkout: `sudo ./install.sh [--uninstall] [--no-deps]`. NixOS:
-not with this script.
+`/var/lib/aurora-awdl`). From a checkout: `sudo ./install.sh [--uninstall] [--no-deps] [--no-window]`; with
+`AWDL_UI_BUILD=DIR` it takes a finished build of the window. NixOS: not with this script.
 
 ### When it does not work
 
@@ -105,9 +109,9 @@ in TCP and UDP 8770 and UDP 5353 on `awdl0`; the doctor has the commands for ufw
 - **Wireless Second Display (`aurora_awdl/sidecar.py`)**: KDE Plasma 6 `RemoteDesktop` +
   `ScreenCast` virtual monitor over PipeWire/GStreamer (with X11/Spectacle/uinput fallbacks),
   one-time token auth, and a zero-install iPad Safari client with Direct Touch and Trackpad modes.
-- **Desktop app & Plasma 6 applet (`aurora_awdl/gtk_app.py`, `aurora_awdl/tray.py`,
-  `aurora_awdl/applet_ctl.py`, `packaging/plasma/org.aurora.awdl/`)**: GTK 4 / libadwaita window,
-  dynamic `StatusNotifierItem` (`IconPixmap`), and native KDE Plasma 6 panel popup.
+- **Window, popup and panel icon (`ui/`, `packaging/plasma/org.aurora.awdl/`)**: Rust for everything that is
+  not drawing, QML for what is seen, a thin C++ layer between. `aurora_awdl/session.py` runs the shared clipboard and
+  the second display for it. [docs/ui.md](docs/ui.md) explains it, [docs/ipc.md](docs/ipc.md) the way to the service.
 
 ## CLI Usage
 
@@ -184,41 +188,41 @@ When reporting kernel results, include your Mac model, the kernel commit, what w
 and whether it arrived, and `sudo cat /sys/kernel/debug/apple_centauri/*/awdl_status` after the
 transfer, with MAC addresses removed. Leave out file names and device names.
 
-## Desktop App & Panel Popup ("AWDL")
+## Window, popup and panel icon
 
-![The AWDL window and its panel icon: a name with symbols, an incoming request answered from the panel menu, sent and received files, the menu](docs/awdl-ui.png)
+![The popup: who may send, a request to answer, the devices nearby](docs/ui-popup.png)
 
-- **Main window (`aurora-awdl-gtk`):**
-  - **AWDL** power switch, editable **Name** (up to 63 printable characters), **Receiving** mode
-    selector (**Off** / **Known Devices Only** / **Everyone for 10 Minutes** / **Everyone**), and
-    **Contact Emails / Phones** for BLE wake hashing. When the ten minutes are over, what was set
-    before holds again (or known devices, if that was everyone).
-  - **Nearby Devices** tiles: click a tile to pick files or drop files onto it; simultaneous send +
-    receive with the same device renders **two concentric progress rings** (outer blue = sending,
-    inner green = receiving) and two stacked status lines (`↑ %` / `↓ %`).
-  - **Send Clipboard**: detects and queues copied files (`text/uri-list`), copied photos/screenshots
-    (`Gdk.Texture`), URLs (`.webloc`), or text.
-  - **Trusted Devices**: manage saved peers, toggle per-device auto-accept, or remove them.
-  - **Wireless Second Display**: 1-click **Extend Screen** (KDE Plasma 6 virtual monitor) +
-    **Send to Device** (pushes the one-time paired link straight to an iPad over AWDL).
-  - **Recent Transfers**: live progress with speed and time left, Cancel, **Copy** (copies files/photos to the clipboard),
-    **Open**, and **Show in Folder**; **Try Again** for what was declined or did not get through.
-    With the window closed or behind others, a notification says how a send ended.
-- **KDE Plasma 6 panel popup (`org.aurora.awdl`):**
-  - Anchored system-tray popup right next to Wi-Fi and Bluetooth (no separate window needed): toggle
-    AWDL ON/OFF (or middle-click the icon), switch **Off / Known / Everyone** (with
-    **Only for 10 minutes**), answer incoming requests (**Accept / Trust / Decline**), see nearby
-    devices, follow and cancel transfers, trigger **Send Clipboard**, or open the full window.
-  - Dynamic panel icon color: grey + slash (**Off**), white (**On · Receiving Off**), emerald
-    (**Known Devices Only**), blue (**Everyone**), dual blue+emerald (**Active Transfer**), amber
-    badge (**Incoming Request**).
-  - On Waybar (Omarchy/Hyprland) and GNOME (AppIndicator), `tray.py` provides the same dynamic
-    colored icon via `StatusNotifierItem` `IconPixmap` and a full dbusmenu.
-- **System service (`aurora-awdld`):** runs as root on the system bus (`org.aurora.Awdl1`, polkit
-  action `org.aurora.awdl.use`), receives files via user-owned `mover.py` into `~/Downloads`, and
-  persists state in `/var/lib/aurora-awdl/{state,trusted}.json`. AWDL stays on until it is
-  turned off: after a start that failed, or when `awdl0` is lost, it starts again by itself. While
-  files are on their way the computer does not fall asleep on its own.
+Click the icon in the panel for the popup, or open **AWDL** for the window. Both show the same:
+
+- **The switch and who may send:** **Nobody**, **Known** devices (let in without asking) or **Everyone**. Everyone
+  ends after ten minutes, and what was set before holds again. **Everyone, always** is in the settings.
+- **A request** stands on top with what it is: **Decline**, **Accept & trust**, **Accept**. With everything closed, a
+  notification has the same buttons.
+- **Devices nearby:** drop files on one, or click it to choose some. **Choose files**, **Paste** (files, a picture, a
+  link or text from the clipboard) and files dropped beside the devices wait at the bottom until you choose a device.
+  A ring shows the progress: blue for sending, green for receiving, two rings for both at once.
+- **Recent** transfers with speed and time left. Received files can be opened, shown in their folder or
+  copied; what was declined or failed can be tried again.
+- **Settings:** the name others see, starting at sign-in, known devices, the addresses that wake your own devices, the
+  shared clipboard and the second display.
+
+It follows the light or dark look and the accent colour of the desktop, and works with the keyboard. In the
+background it needs about 17 MB.
+
+| Desktop | |
+| --- | --- |
+| KDE Plasma 6 | A widget in the system tray, next to Wi-Fi and Bluetooth. A middle click turns AWDL on or off |
+| Hyprland, Sway and others with layer-shell | The icon in Waybar opens the popup in its corner (needs `layer-shell-qt`) |
+| GNOME | The icon needs the AppIndicator extension; it opens the window |
+| Windows 11 on ARM | The icon in the notification area opens the popup above the clock. Windows puts a new icon behind the arrow there: drag it out once. It needs a service for Windows, which does not exist yet |
+
+The icon shows who may send (grey, green, blue), a transfer, and an amber dot for a request.
+
+The service behind it (`aurora-awdld`) runs as root on the system bus (`org.aurora.Awdl1`, polkit
+action `org.aurora.awdl.use`), receives files via user-owned `mover.py` into `~/Downloads`, and
+persists state in `/var/lib/aurora-awdl/{state,trusted}.json`. AWDL stays on until it is
+turned off: after a start that failed, or when `awdl0` is lost, it starts again by itself. While
+files are on their way the computer does not fall asleep on its own.
 
 ## Shared clipboard
 
@@ -228,7 +232,7 @@ Something you copied meanwhile is not replaced by an older copy of a device that
 
 ### Both ways with a Mac
 
-1. Here: **Shared Clipboard > Pair a Mac** in the AWDL window (or `aurora-awdl clipboard pair`).
+1. Here: **Settings > Pair a Mac** in the AWDL window (or `aurora-awdl clipboard pair`).
 2. On the Mac, in the same network, in Terminal:
 
    ```bash
@@ -265,7 +269,7 @@ so this needs that account's identity in files that you bring from a Mac of your
 | `validation_record.cms` | optional |
 
 omclip's README explains what they are and where they come from; it involves changing security
-settings of the Mac for a while, so decide for yourself. Then **Shared Clipboard > Import…** in the
+settings of the Mac for a while, so decide for yourself. Then **Settings > Apple Account > Import…** in the
 AWDL window (or `aurora-awdl clipboard import FOLDER`). They are kept in
 `~/.config/aurora-awdl/clipboard/apple`, readable by you only, and are never sent anywhere. Treat them
 like a password: whoever has them can read the clipboard of your devices.
@@ -276,20 +280,23 @@ like a password: whoever has them can read the clipboard of your devices.
 - What a password manager copied there keeps its mark, so that clipboard managers here do not store it.
 - It pauses while the screen is locked.
 - The other way round, from here to an Apple device, is not possible like this: they only ask
-  devices that their account knows. Pair the Mac, or use **Send Clipboard**.
+  devices that their account knows. Pair the Mac, or send it with **Paste**.
 
 ## Packaging
 
 - `packaging/80-centauri-awdl.rules`: Keeps `awdl0` unmanaged by NetworkManager.
 - `packaging/aurora-awdl.service`: Systemd user unit for the command-line receiver.
-- `packaging/{systemd,dbus,polkit,desktop,icons}/`: Desktop app, service, and Breeze-compatible
+- `packaging/{systemd,dbus,polkit,desktop,icons}/`: App entry, service, and Breeze-compatible
   symbolic icons.
-- `packaging/plasma/org.aurora.awdl/`: Native KDE Plasma 6 system tray popup applet.
+- `packaging/plasma/org.aurora.awdl/`: The widget for KDE Plasma 6. It shows the parts of `ui/qml`.
+- `ui/CMakeLists.txt`: The window. `cmake -S ui -B build -G Ninja && ninja -C build`, then
+  `cmake --install build --prefix /usr`.
 
 ## Unit tests
 
 ```bash
 python3 -m unittest discover -s tests -v
+(cd ui/core && cargo test)
 ```
 
 The tests need no radio, no root and no Apple device: transfers over HTTPS and HTTP/3, archives,
@@ -297,22 +304,23 @@ mDNS, BLE parsing, trust, the shared clipboard (in a KWin of its own, if there i
 of a paired Mac, whose pasteboard is a stand-in), the AirPlay
 and second-display servers, and (`test_service.py`, in a
 network namespace of its own) the service driven over D-Bus: sending folders, declining, cancelling
-and switching off and on, and (`test_window.py`, in a display of its own, needs `gtk4-broadwayd`) the
-window.
+and switching off and on, also from the core of the window.
+
+For the window: `ui/core/tests` has what it shows and does, `test_desk.py` the icon, its menu and the notifications,
+`test_pipe.py` the way to a service on Windows, `test_install.py` the installer in a root of its own (it changes
+nothing here), and `ui/tests` the clicks:
+
+```bash
+QT_QPA_PLATFORM=offscreen AURORA_AWDL_BACKEND=demo AURORA_AWDL_SCENE=offer qmltestrunner -import build/qml -input ui/tests
+```
 
 `tests/bench/bench_transfer.py` measures transfer speed over a link with a chosen delay, loss or
 AWDL-like on/off pattern.
 
-## End-to-end test (no radio)
+## Test of the installed service (no radio)
 
-`tests/e2e/run.sh` runs the desktop flow in a privileged container with real mouse clicks
-(`xdotool`) over a `veth` pair standing in for `awdl0`, and `tests/e2e/systemd/run.sh` verifies
-the `install.sh` systemd unit, polkit rules, and sandboxing:
-
-```bash
-docker build -t aurora-awdl-e2e tests/e2e
-docker run --rm --privileged -v "$PWD:/src:ro" -v /tmp/out:/out aurora-awdl-e2e bash /src/tests/e2e/run.sh
-```
+`tests/e2e/systemd/run.sh` installs the service in a container with systemd and checks its unit, the polkit rules, its
+sandbox, and a transfer each way over a `veth` pair standing in for `awdl0`. How to run it is at its top.
 
 ## License
 

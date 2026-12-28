@@ -8,4 +8,4 @@ X-KDE-Priority=TopLevel
 [Desktop Action sendAwdl]
 Name=Send with AWDL
 Icon=org.aurora.Awdl
-Exec=aurora-awdl-gtk --send %F
+Exec=aurora-awdl-ui --send %F

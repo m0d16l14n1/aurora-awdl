@@ -201,7 +201,7 @@ class FileManagerTests(unittest.TestCase):
             item.click(item)
             (item,) = menu.get_file_items("the window", [file("/old")])
             item.click(item)
-        send = ["aurora-awdl-gtk", "--send"]
+        send = ["aurora-awdl-ui", "--send"]
         self.assertEqual(started, [[*send, "/a b", "/c'$(id)"], [*send, "/old"]])
         self.assertEqual({m["label"] for m in made}, {"Send with AWDL"})
 
@@ -212,7 +212,7 @@ class FileManagerTests(unittest.TestCase):
                 menu = configparser.ConfigParser(interpolation=None)
                 menu.optionxform = str
                 menu.read(MENUS / name)
-                self.assertEqual(menu[group]["Exec"], "aurora-awdl-gtk --send %F")
+                self.assertEqual(menu[group]["Exec"], "aurora-awdl-ui --send %F")
         self.assertIn("inode/directory;", (MENUS / "dolphin.desktop").read_text())
 
     def test_installer_takes_away_what_it_puts_there(self):

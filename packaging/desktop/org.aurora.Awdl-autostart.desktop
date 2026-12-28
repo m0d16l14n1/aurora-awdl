@@ -2,7 +2,7 @@
 Type=Application
 Name=AWDL
 Comment=Shows AWDL file requests from devices nearby
-Exec=aurora-awdl-gtk --background
+Exec=aurora-awdl-ui --background
 Icon=org.aurora.Awdl
 Terminal=false
 NoDisplay=true

@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Clicks through the interface against the demo service:
+//   AURORA_AWDL_BACKEND=demo AURORA_AWDL_SCENE=offer qmltestrunner -import BUILD/qml -input ui/tests
+import QtQuick
+import QtTest
+import org.aurora.awdl
+
+Item {
+    id: root
+    width: 440
+    height: 1100
+
+    PanelView {
+        id: panel
+        anchors.fill: parent
+        shown: true
+        property int settingsAsked: 0
+        onSettings: settingsAsked++
+    }
+    Component { id: newToggle; Toggle { on: true } }
+    Component { id: newPicker; ModePicker {} }
+    Component {
+        id: newThumb
+        Rectangle {
+            width: 60; height: 60; color: "#0000ff"
+            Thumb { objectName: "thumb"; anchors.fill: parent; corner: 20; picture: "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60'><rect width='60' height='60' fill='red'/></svg>" }
+        }
+    }
+    SignalSpy { id: toasts; target: Awdl; signalName: "toast" }
+    SignalSpy { id: asked; target: Awdl; signalName: "choose" }
+
+    TestCase {
+        name: "Panel"
+        when: windowShown
+
+        function find(what, item) {
+            if (what(item)) return item;
+            for (const c of item.children) {
+                const got = c.visible && find(what, c);
+                if (got) return got;
+            }
+            return null;
+        }
+        // By what a screen reader says, which this checks too
+        function named(name) {
+            const item = find(i => i.Accessible?.name === name && i.clicked !== undefined, panel);
+            verify(item, `there is a control named “${name}”`);
+            return item;
+        }
+        function press(name) { mouseClick(named(name)); }
+        function text(words) { return find(i => i instanceof Text && i.text === words, panel); }
+
+        // Files that this system does not use must at least be right
+        function test_0_filesForWindows() {
+            for (const file of ["WinTray", "PlainPopup", "Chooser", "FolderChooser"]) {
+                const made = Qt.createComponent(`../qml/${file}.qml`);
+                compare(made.status, Component.Ready, made.errorString());
+            }
+        }
+        // Only a change moves, not what a new window begins with
+        function test_0_beginsInPlace() {
+            const toggle = createTemporaryObject(newToggle, root);
+            const knob = toggle.background.children[0];
+            compare(knob.x + knob.width, toggle.width - 3);
+            const picker = createTemporaryObject(newPicker, root);
+            picker.width = 300; // it gets its place after it was made
+            const place = ["off", "contacts", "everyone"].indexOf(picker.mode);
+            verify(place > 0);
+            compare(picker.children[0].children[0].x, place * 100 + 3);
+        }
+        // These tests run without a graphics chip: no round corners then, but the picture is there
+        function test_0_pictureOfAFile() {
+            const box = createTemporaryObject(newThumb, root);
+            tryVerify(() => findChild(box, "thumb").pictured);
+            tryVerify(() => Qt.colorEqual(grabImage(box).pixel(30, 30), "#ff0000"));
+        }
+
+        function test_1_whatIsThere() {
+            tryCompare(Awdl.main, "page", "ready");
+            tryCompare(Awdl.peers, "count", 5);
+            compare(Awdl.offers.count, 1);
+            verify(text("Mia’s iPhone"));
+            verify(text("Would like to share 3 photos"));
+        }
+
+        function test_2_mode() {
+            press("Everyone");
+            tryVerify(() => Awdl.main.mode === "everyone" && Awdl.main.timed);
+            tryVerify(() => Awdl.main.line.startsWith("Until "));
+            press("Nobody");
+            tryVerify(() => Awdl.main.mode === "off");
+            verify(text("Nobody can send to you"));
+            press("Known");
+            tryVerify(() => Awdl.main.mode === "contacts");
+        }
+
+        function test_3_accept() {
+            const before = Awdl.transfers.count;
+            press("Accept");
+            tryCompare(Awdl.offers, "count", 0);
+            tryCompare(Awdl.transfers, "count", before + 1);
+        }
+
+        function test_4_sendWithoutFilesAsksForThem() {
+            asked.clear();
+            press("Send to Studio");
+            tryCompare(asked, "count", 1);
+            compare(asked.signalArguments[0][1], "Choose files to send");
+            press("Choose files");
+            tryCompare(asked, "count", 2);
+            compare(asked.signalArguments[1][1], "Choose files, then a device");
+            Awdl.call("chosen", {});
+        }
+
+        function test_5_waitAndSend() {
+            const before = Awdl.transfers.count;
+            Awdl.call("pick", {files: [Qt.resolvedUrl("tst_panel.qml")]});
+            tryCompare(Awdl.pending, "count", 1);
+            tryVerify(() => text("Choose a device"));
+            press("Send to Leo’s iPad");
+            tryCompare(Awdl.transfers, "count", before + 1);
+            compare(Awdl.pending.count, 0);
+            tryVerify(() => text("tst_panel.qml"));
+            press("Cancel");
+            tryVerify(() => text("Cancelled"));
+        }
+
+        function test_6_neverMind() {
+            Awdl.call("pick", {files: [Qt.resolvedUrl("tst_panel.qml")]});
+            tryCompare(Awdl.pending, "count", 1);
+            tryVerify(() => find(i => i.Accessible?.name === "Don’t send" && i.clicked !== undefined, panel));
+            wait(300);
+            press("Don’t send");
+            tryCompare(Awdl.pending, "count", 0);
+            Awdl.call("pick", {text: "https://example.org/"});
+            tryVerify(() => Awdl.pending.title === "Link");
+            keyClick(Qt.Key_Escape);
+            tryCompare(Awdl.pending, "count", 0);
+        }
+
+        function test_7_messages() {
+            toasts.clear();
+            Awdl.call("pick", {files: ["/nowhere/at-all.txt"]});
+            tryCompare(toasts, "count", 1);
+            tryVerify(() => text("Can’t send at-all.txt: there is no such file here"));
+        }
+
+        function test_8_offAndOn() {
+            press("AWDL");
+            tryVerify(() => Awdl.main.page === "off");
+            verify(text("AWDL is off"));
+            press("Turn on");
+            tryVerify(() => Awdl.main.page === "ready");
+            press("Settings");
+            compare(panel.settingsAsked, 1);
+        }
+
+        function test_9_keyboard() {
+            const tile = named("Send to Studio");
+            tile.forceActiveFocus(Qt.TabFocusReason);
+            asked.clear();
+            keyClick(Qt.Key_Return);
+            tryCompare(asked, "count", 1);
+            keyClick(Qt.Key_Space);
+            tryCompare(asked, "count", 2);
+        }
+    }
+}

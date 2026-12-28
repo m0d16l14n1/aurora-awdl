@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Shows the interface with made-up devices and keeps pictures and numbers in .\out, in about two minutes. Installs
+# nothing. The pictures are of our own windows and a small edge around them, never of the rest of the desktop.
+#   powershell -ExecutionPolicy Bypass -File try.ps1
+$ErrorActionPreference = 'Continue'
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$out = Join-Path $here 'out'
+$exe = Join-Path $here 'AWDL.exe'
+New-Item -ItemType Directory -Force $out | Out-Null
+$env:QT_FORCE_STDERR_LOGGING = '1'
+$env:QSG_INFO = '1' # says which graphics adapter it uses
+$env:AURORA_AWDL_TIMES = '1'
+$env:QT_MESSAGE_PATTERN = '%{time process} %{message}' # what takes how long until it is drawn
+$log = Join-Path $out 'result.txt'
+$script:bad = 0
+function Say($text) { Write-Output $text; Add-Content -Path $log -Value $text }
+function Bad($text) { $script:bad++; Say "FAILED $text" }
+Set-Content $log "Windows $([Environment]::OSVersion.Version), $env:PROCESSOR_ARCHITECTURE"
+
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type @'
+using System; using System.Runtime.InteropServices; using System.Text;
+public static class Desk {
+    public struct Box { public int Left, Top, Right, Bottom; }
+    delegate bool Each(IntPtr window, IntPtr data);
+    [DllImport("user32.dll")] static extern bool EnumWindows(Each each, IntPtr data);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Box box);
+    [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr window, out int pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int size);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    static IntPtr Find(int pid, string name) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((window, data) => {
+            int owner; GetWindowThreadProcessId(window, out owner);
+            if (owner != pid) return true;
+            if (name == null) {
+                Box box; GetWindowRect(window, out box);
+                if (!IsWindowVisible(window) || box.Right - box.Left < 100 || box.Bottom - box.Top < 100) return true;
+            } else {
+                var text = new StringBuilder(200); GetClassName(window, text, 200);
+                if (!text.ToString().Contains(name)) return true;
+            }
+            found = window;
+            return false;
+        }, IntPtr.Zero);
+        return found;
+    }
+    // Where the program's window is; all 0 when it has none
+    public static Box Window(int pid) {
+        Box box = new Box(); IntPtr window = Find(pid, null);
+        if (window != IntPtr.Zero) GetWindowRect(window, out box);
+        return box;
+    }
+    public static bool Close(int pid) { return PostMessage(Find(pid, null), 0x10, IntPtr.Zero, IntPtr.Zero); }
+    // What Windows tells the program after a click on its icon
+    public static bool ClickIcon(int pid) { return PostMessage(Find(pid, "TrayIconMessageWindow"), 0x8065, IntPtr.Zero, (IntPtr)0x400); }
+    public static int InFront() { int pid; GetWindowThreadProcessId(GetForegroundWindow(), out pid); return pid; }
+}
+'@
+[Desk]::SetProcessDPIAware() | Out-Null
+$area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+Say "screen $($area.Width)x$($area.Height), work area $([System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea)"
+
+function Launch($name, [string[]]$words) {
+    $p = Start-Process $exe -ArgumentList $words -PassThru -RedirectStandardError (Join-Path $out "$name.err")
+    $null = $p.Handle # without it there is no ExitCode later
+    $p
+}
+function Numbers($name, $p) {
+    $p.Refresh()
+    if ($p.HasExited) { return }
+    Say ("{0}: private {1:N1} MB, working set {2:N1} MB, {3} threads, cpu {4:N0} ms" -f $name, ($p.PrivateMemorySize64 / 1MB),
+        ($p.WorkingSet64 / 1MB), $p.Threads.Count, $p.TotalProcessorTime.TotalMilliseconds)
+}
+function Picture($name, $p) {
+    $box = [Desk]::Window($p.Id)
+    $front = [Desk]::InFront()
+    $who = if ($front -eq $p.Id) { 'it is in front' } else { "in front is $((Get-Process -Id $front -ErrorAction SilentlyContinue).ProcessName)" }
+    if ($box.Right -eq 0) { Bad "${name}: no window on the screen, $who"; return }
+    $place = [System.Drawing.Rectangle]::Intersect($area,
+        [System.Drawing.Rectangle]::FromLTRB($box.Left - 24, $box.Top - 24, $box.Right + 24, $box.Bottom + 24))
+    Say "${name}: window $($box.Left),$($box.Top) to $($box.Right),$($box.Bottom), $who"
+    $picture = New-Object System.Drawing.Bitmap $place.Width, $place.Height
+    $g = [System.Drawing.Graphics]::FromImage($picture)
+    $g.CopyFromScreen($place.Left, $place.Top, 0, 0, $picture.Size)
+    # A light window on a dark background, or the other way round, cannot be read
+    if ($name -match '-(dark|light)$') {
+        $wanted = $Matches[1]
+        $dots = for ($y = 60; $y -lt $place.Height - 60; $y += 16) { for ($x = 60; $x -lt $place.Width - 60; $x += 16) { $picture.GetPixel($x, $y).GetBrightness() } }
+        $middle = @($dots | Sort-Object)[[int]($dots.Count / 2)]
+        Say ("{0}: brightness {1:N2}" -f $name, $middle)
+        if (($middle -gt 0.5) -ne ($wanted -eq 'light')) { Bad "${name}: the background is not $wanted" }
+    }
+    $picture.Save((Join-Path $out "screen-$name.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+    $g.Dispose(); $picture.Dispose()
+}
+function Stop-It($name, $p) {
+    if ($p.HasExited) { Bad ("${name}: ended by itself, code 0x{0:X8}" -f $p.ExitCode) } else { $p.Kill(); $p.WaitForExit(3000) | Out-Null }
+}
+
+# 0. One whose popup is closed at once: its memory is looked at in the end, after the 45 s it keeps the window
+$closed = Launch 'closed' @('--demo=main', '--popup'); Start-Sleep 3
+Numbers 'closed, before' $closed; [Desk]::Close($closed.Id) | Out-Null; $since = [Diagnostics.Stopwatch]::StartNew()
+
+# 1. What the program draws, as it sees it
+foreach ($one in @(@('main-light', '--demo=main', '--light'), @('main-dark', '--demo=main', '--dark'), @('offer-dark', '--demo=offer', '--dark'),
+                   @('busy-light', '--demo=busy', '--light'), @('settings-light', '--demo=main', '--settings', '--light'))) {
+    $name = $one[0]
+    $p = Launch $name (@($one[1..9] | Where-Object { $_ }) + "--shot=`"$(Join-Path $out "$name.png")`"")
+    if (-not $p.WaitForExit(12000)) { Bad "${name}: hangs"; $p.Kill() }
+    elseif ($p.ExitCode -ne 0 -or -not (Test-Path (Join-Path $out "$name.png"))) { Bad ("${name}: no picture, code 0x{0:X8}" -f $p.ExitCode) }
+}
+
+# 2. On the real desktop: Mica and acrylic, the popup at the clock
+foreach ($one in @(@('popup-dark', '--demo=main', '--popup', '--dark'), @('popup-light', '--demo=main', '--popup', '--light'),
+                   @('request', '--demo=offer', '--background'), @('window-dark', '--demo=busy', '--dark'), @('window-light', '--demo=busy', '--light'))) {
+    $p = Launch $one[0] @($one[1..9] | Where-Object { $_ }); Start-Sleep 3
+    Numbers $one[0] $p; Picture $one[0] $p; Stop-It $one[0] $p
+}
+# The same popup without the graphics driver, with Windows' glass and with corners of its own: look, start, memory
+$env:QT_QUICK_BACKEND = 'software'
+foreach ($glass in '1', '0') {
+    $name = if ($glass -eq '1') { 'software-dark' } else { 'software-plain-dark' }
+    $env:AURORA_AWDL_GLASS = $glass; $p = Launch $name @('--demo=main', '--popup', '--dark'); Start-Sleep 3
+    Numbers $name $p; Picture $name $p; Stop-It $name $p
+}
+$env:AURORA_AWDL_GLASS = $null; $env:QT_QUICK_BACKEND = $null
+# What moving things cost: the processor time of five seconds with transfers running
+foreach ($way in 'software', '') {
+    $env:QT_QUICK_BACKEND = if ($way) { $way } else { $null }
+    $name = if ($way) { 'moving, without the graphics driver' } else { 'moving, with it' }
+    $p = Launch "moving$way" @('--demo=busy', '--popup', '--dark'); Start-Sleep 3; $p.Refresh(); $before = $p.TotalProcessorTime.TotalMilliseconds
+    Start-Sleep 5; $p.Refresh(); Say ("{0}: cpu {1:N0} ms in 5 s" -f $name, ($p.TotalProcessorTime.TotalMilliseconds - $before)); Stop-It "moving$way" $p
+}
+$env:QT_QUICK_BACKEND = $null
+
+# 3. The icon by the clock: a click opens the popup, the next one closes it
+$p = Launch 'icon' @('--demo=main', '--background'); Start-Sleep 3
+Numbers 'background' $p
+if ([Desk]::Window($p.Id).Right -ne 0) { Bad 'background: it has a window' }
+$known = Get-ChildItem 'HKCU:\Control Panel\NotifyIconSettings' -ErrorAction SilentlyContinue | Get-ItemProperty | Where-Object { $_.ExecutablePath -like '*AWDL.exe' }
+Say "Windows knows the icon: $([bool]$known), beside the clock and not behind the arrow: $([bool]($known | Where-Object IsPromoted))"
+[Desk]::ClickIcon($p.Id) | Out-Null; Start-Sleep 2; Picture 'click' $p
+if ([Desk]::InFront() -eq $p.Id) {
+    [Desk]::ClickIcon($p.Id) | Out-Null; Start-Sleep 1
+    if ([Desk]::Window($p.Id).Right -ne 0) { Bad 'icon: the second click did not close the popup' }
+}
+Stop-It 'icon' $p
+
+# 4. One program for each user: a second start hands over, and --quit ends it
+$p = Launch 'first' @('--background'); Start-Sleep 2
+if ($p.HasExited) { Bad ("first: ended by itself, code 0x{0:X8}" -f $p.ExitCode) }
+$time = [Diagnostics.Stopwatch]::StartNew()
+$second = Launch 'second' @('--popup'); $second.WaitForExit(6000) | Out-Null
+Say "a second start took $($time.ElapsedMilliseconds) ms, ended: $($second.HasExited)"
+Start-Sleep 2; Picture 'no-service' $p
+$quit = Launch 'quit' @('--quit'); $quit.WaitForExit(6000) | Out-Null
+if ($p.WaitForExit(3000)) { Say '--quit works' } else { Bad '--quit does not end it'; $p.Kill() }
+
+# 5. The one from the beginning
+while ($since.Elapsed.TotalSeconds -lt 50) { Start-Sleep 1 }
+Numbers 'closed, 50 s later' $closed
+Stop-It 'closed' $closed
+
+Get-ChildItem $out -Filter *.err | Where-Object Length -gt 0 | ForEach-Object { Say "--- $($_.Name)"; Say (Get-Content $_.FullName -Raw) }
+Say "done, $script:bad things failed"
+exit $script:bad

@@ -13,7 +13,7 @@
         "Id": "org.aurora.awdl",
         "License": "GPL-2.0-only",
         "Name": "AWDL",
-        "Version": "1.0"
+        "Version": "2.0"
     },
     "X-Plasma-API": "declarativeappletscript",
     "X-Plasma-API-Minimum-Version": "6.0",
