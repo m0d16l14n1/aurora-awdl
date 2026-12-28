@@ -805,6 +805,13 @@ impl App {
         }
     }
 
+    /// Nobody would take the answer any more.
+    fn drop_questions(&mut self) {
+        for (id, _) in std::mem::take(&mut self.asking) {
+            self.out.push(Effect::Unnotify(format!("allow:{id}")));
+        }
+    }
+
     /// What the user says to a device that says it is theirs
     fn allow(&mut self, id: &str, yes: bool) {
         self.asking.retain(|(asks, _)| asks != id);
@@ -1088,7 +1095,12 @@ impl App {
 
     fn helper_said(&mut self, e: Value) {
         match s(&e, "t") {
-            "clip" => self.clip = e,
+            "clip" => {
+                self.clip = e;
+                if !b(&self.clip, "apple") {
+                    self.drop_questions();
+                }
+            }
             "display" => {
                 match s(&e, "state") {
                     "off" if !s(&e, "error").is_empty() => {
@@ -1116,7 +1128,10 @@ impl App {
                 }
             }
             "allow" => {
-                let (id, name) = (s(&e, "id"), text::plain(s(&e, "name")));
+                let (id, mut name) = (s(&e, "id"), text::plain(s(&e, "name")));
+                if name.is_empty() {
+                    name = "A device".into();
+                }
                 self.asking.retain(|(asks, _)| asks != id);
                 self.asking.push((id.into(), name.clone()));
                 let what = format!("“{name}” says it is one of your Apple devices, but can’t prove it. Paste here what is copied there?");
@@ -1126,7 +1141,7 @@ impl App {
             "imported" => self.toast(&format!("Imported. It works for {}.", s(&e, "what"))),
             "gone" => {
                 self.clip = Value::Null;
-                self.asking.clear();
+                self.drop_questions();
                 self.display = json!({"state": "off"});
             }
             _ => {}

@@ -653,7 +653,7 @@ fn devices_keep_their_place() {
 #[test]
 fn a_device_that_cannot_prove_whose_it_is() {
     let mut t = T::up(json!({}), vec![]);
-    t.tell(Msg::Helper(json!({"t": "clip", "connected": true, "on": true, "paired": []})));
+    t.tell(Msg::Helper(json!({"t": "clip", "connected": true, "on": true, "apple": true, "paired": []})));
     let asks = |id: &str| Msg::Helper(json!({"t": "allow", "id": id, "name": "Mia’s\niPhone"}));
     let told = |t: &T| t.last.iter().find_map(|e| if let Effect::Helper(v) = e { Some(v.clone()) } else { None });
     t.tell(asks("A:1"));
@@ -667,4 +667,14 @@ fn a_device_that_cannot_prove_whose_it_is() {
     t.ui("helper", json!({"do": "allow", "id": "B", "yes": false}));
     assert_eq!(told(&t), Some(json!({"do": "allow", "id": "B", "yes": false})));
     assert_eq!(t.parts["clip"]["asking"], json!([]));
+    // One without a name
+    t.tell(Msg::Helper(json!({"t": "allow", "id": "C", "name": ""})));
+    assert!(t.notes()[0].1.starts_with("“A device” says"), "{:?}", t.notes());
+    assert_eq!(t.parts["clip"]["asking"][0]["name"], "A device");
+    // The identity it was asked with is gone, or the helper: there is nothing left to answer
+    let gone = |t: &T| t.last.contains(&Effect::Unnotify("allow:C".into()));
+    t.tell(Msg::Helper(json!({"t": "clip", "connected": true, "on": true, "apple": false, "paired": []})));
+    assert!(gone(&t) && t.parts["clip"]["asking"] == json!([]), "{:?}", t.last);
+    t.tell(Msg::Helper(json!({"t": "allow", "id": "C", "name": ""}))).tell(Msg::Helper(json!({"t": "gone"})));
+    assert!(gone(&t), "{:?}", t.last);
 }
