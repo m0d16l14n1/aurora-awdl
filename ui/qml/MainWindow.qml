@@ -57,8 +57,12 @@ Window {
                     enabled: window.page === "settings"
                     function onToast(text, button) { toast.show(text, button); }
                 }
-                Component.onCompleted: Awdl.call("view", {name: "settings", on: true, quiet: true})
-                Component.onDestruction: Awdl.call("view", {name: "settings", on: false})
+                // Closing the window keeps this page, but then nobody is looking at it
+                readonly property bool looked: window.seen && window.page === "settings"
+                function look(on: bool) { Awdl.call("view", {name: "settings", on: on, quiet: true}); }
+                onLookedChanged: look(looked)
+                Component.onCompleted: if (looked) look(true)
+                Component.onDestruction: look(false)
             }
         }
     }

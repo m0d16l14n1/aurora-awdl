@@ -22,7 +22,8 @@ Column {
         Accessible.role: Accessible.RadioButton
         Accessible.checked: chosen
         Accessible.name: text
-        onClicked: if (!chosen) Awdl.call("mode", {mode: value, seconds: value === "everyone" ? 600 : 0})
+        // Once more on Everyone: ten new minutes
+        onClicked: if (!chosen || Awdl.main.timed) Awdl.call("mode", {mode: value, seconds: value === "everyone" ? 600 : 0})
         Keys.onReturnPressed: click()
         contentItem: Item {
             Row {
