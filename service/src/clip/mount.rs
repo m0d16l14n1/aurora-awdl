@@ -10,8 +10,10 @@
 //! library and no privileges are needed.
 
 use std::collections::{HashMap, VecDeque};
+use std::ffi::CString;
 use std::io::{self, IoSlice};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -515,6 +517,8 @@ fn attributes(answer: Answer, id: u64, node: &Node) -> Vec<u8> {
 /// it gets an error at once.
 pub struct Mount {
     path: PathBuf,
+    /// The file system that is ours
+    device: Option<(u32, u32)>,
     files: Arc<Files>,
     alarm: Arc<Alarm>,
     thread: Option<JoinHandle<()>>,
@@ -535,7 +539,7 @@ impl Mount {
         let tree = Tree { nodes: HashMap::from([(ROOT, root)]), last: ROOT, ..Tree::default() };
         let line = Arc::new(line);
         let files = Arc::new(Files { tree: Mutex::new(tree), line: Mutex::new(Some(line.clone())) });
-        let mut mount = Mount { path: path.into(), files: files.clone(), alarm: Arc::new(Alarm::new()?), thread: None };
+        let mut mount = Mount { path: path.into(), device: device(path), files: files.clone(), alarm: Arc::new(Alarm::new()?), thread: None };
         let alarm = mount.alarm.clone();
         mount.thread = Some(thread::Builder::new().name("clip-files".into()).spawn(move || {
             let _end = Ending(files.clone());
@@ -546,9 +550,10 @@ impl Mount {
         Ok(mount)
     }
 
-    /// False when somebody else unmounted it
+    /// False when somebody else unmounted it. We go on as long as a program has a file of it open, but by then
+    /// nobody finds it here.
     pub fn works(&self) -> bool {
-        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+        self.thread.as_ref().is_some_and(|t| !t.is_finished()) && device(&self.path) == self.device
     }
 
     /// Is this folder still there?
@@ -593,6 +598,18 @@ impl Drop for Mount {
 pub fn available() -> bool {
     // SAFETY: a string that ends with a zero
     on_path("fusermount3").is_some() && unsafe { libc::access(c"/dev/fuse".as_ptr(), libc::R_OK | libc::W_OK) } == 0
+}
+
+/// The number of the file system that is mounted here. The kernel says it without a question to that file
+/// system: it may be ours, and we would wait for ourselves.
+fn device(path: &Path) -> Option<(u32, u32)> {
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: only numbers, which may be zero
+    let mut about: libc::statx = unsafe { std::mem::zeroed() };
+    let how = libc::AT_STATX_DONT_SYNC | libc::AT_SYMLINK_NOFOLLOW;
+    // SAFETY: a string that ends with a zero, and room for the answer
+    let failed = unsafe { libc::statx(libc::AT_FDCWD, path.as_ptr(), how, 0, &mut about) } != 0;
+    (!failed).then_some((about.stx_dev_major, about.stx_dev_minor))
 }
 
 /// Take away what is mounted here, also if it is in use. Nothing happens if it is not a mount.
@@ -893,6 +910,19 @@ mod tests {
         assert!(!mounted(&path) && !path.exists());
     }
 
+    /// Somebody else unmounts it, and a program still has a file of it open: that one can read on, but nobody
+    /// finds here what is new.
+    #[test]
+    fn unmounted_with_a_file_open() {
+        let Some((_dir, mount)) = begin() else { return };
+        let open = fs::File::open(&mount.publish("one", vec![plain("f", b"fine")])[0]).unwrap();
+        assert!(mount.works() && mount.has("one"));
+        unmount(&mount.path);
+        assert!(!mounted(&mount.path));
+        assert!(!mount.works() && !mount.has("one"));
+        assert_eq!(open.read_at(&mut [0; 9], 0).unwrap(), 4);
+    }
+
     /// A child has all that we have open until its program starts, the line to the kernel too, so the end of the mount
     /// waits for it. As it starts, it closes the files. If that had to wait for our answer, it would for ever.
     #[test]
@@ -937,7 +967,8 @@ mod tests {
         let open = fs::read_dir(&path).unwrap(); // in use
         let mount = Mount::start(&path).unwrap();
         drop(open);
-        wait_for("end of the old one", || !old.works());
+        assert!(!old.works());
+        wait_for("end of the old one", || old.thread.as_ref().unwrap().is_finished());
         assert!(mount.works());
         assert_eq!(fs::read(&mount.publish("x", vec![plain("z", b"y")])[0]).unwrap(), b"y");
         std::mem::forget(old); // it was killed: it does not unmount this one

@@ -147,10 +147,17 @@ pub struct Tls {
     wire: Wire,
     stop: Arc<Stop>,
     end: bool,
+    /// The link broke off
+    lost: bool,
     /// How long nothing may go out while there is something to send
     patience: Duration,
     /// Bytes that went out
     sent: u64,
+}
+
+/// The other side was not heard of any more
+pub fn link_lost() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "the connection to the other device was lost")
 }
 
 fn timed_out() -> io::Error {
@@ -188,7 +195,7 @@ impl Tls {
 
     fn begin(sock: TcpStream, conn: Connection, stop: Arc<Stop>, within: Duration) -> io::Result<Tls> {
         sock.set_nonblocking(true)?; // whoever sends may have to listen at the same time
-        let mut t = Tls { sock, conn, wire: Wire { buf: vec![0; WIRE].into(), at: 0, end: 0 }, stop, end: false, patience: within, sent: 0 };
+        let mut t = Tls { sock, conn, wire: Wire { buf: vec![0; WIRE].into(), at: 0, end: 0 }, stop, end: false, lost: false, patience: within, sent: 0 };
         let until = Instant::now() + within;
         while t.conn.is_handshaking() {
             t.flush()?;
@@ -209,6 +216,18 @@ impl Tls {
         self.conn.peer_certificates()?.first()
     }
 
+    /// It is over, and the other side did not end it: it was not heard of any more.
+    pub fn lost(&self) -> bool {
+        self.lost
+    }
+
+    /// An error of the socket. The system gives many names to a link that is gone, and says each only once.
+    fn broke(&mut self, e: io::Error) -> io::Error {
+        use io::ErrorKind::*;
+        self.lost |= matches!(e.kind(), TimedOut | HostUnreachable | NetworkUnreachable | NetworkDown);
+        if self.lost { link_lost() } else { e }
+    }
+
     /// How long one write may stall
     pub fn set_write_timeout(&mut self, limit: Duration) {
         self.patience = limit;
@@ -222,7 +241,7 @@ impl Tls {
                 Ok(n) => self.sent += n as u64,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-                Err(e) => return Err(e),
+                Err(e) => return Err(self.broke(e)),
             }
         }
         Ok(true)
@@ -255,7 +274,8 @@ impl Tls {
             }
             match self.sock.read(&mut self.wire.buf) {
                 Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => {}
-                other => break other?,
+                Err(e) => return Err(self.broke(e)),
+                Ok(n) => break n,
             }
         };
         (self.wire.at, self.wire.end) = (0, n);
@@ -404,6 +424,41 @@ mod tests {
         let borrowed = Arc::new(borrowed);
         assert_eq!(shown(borrowed.clone(), client_config().unwrap()).unwrap(), theirs.chain[0]);
         assert!(shown(borrowed, own_cert_config().unwrap()).is_err());
+    }
+
+    /// The system gives up on somebody who takes nothing: that is no goodbye of theirs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_that_is_gone() {
+        use std::os::fd::AsRawFd;
+        let listener = std::net::TcpListener::bind("[::1]:0").unwrap();
+        let to = listener.local_addr().unwrap();
+        let within = Duration::from_secs(20);
+        let far = std::thread::spawn(move || {
+            Tls::accept(listener.accept().unwrap().0, server_config(&Cert::make("far").unwrap()).unwrap(), Arc::default(), within).unwrap()
+        });
+        let mut tls = Tls::connect(to, client_config().unwrap(), Arc::default(), within).unwrap();
+        let far = far.join().unwrap();
+        let ms: libc::c_int = 300;
+        // SAFETY: the number it points to is there, and of this size
+        let set = unsafe { libc::setsockopt(tls.sock.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, (&raw const ms).cast(), size_of_val(&ms) as u32) };
+        assert_eq!(set, 0);
+        let (piece, mut heard) = (vec![0; 1 << 20], Vec::new());
+        let end = loop {
+            match tls.write_while(&[&piece], &mut heard, &mut |_| false) {
+                Ok(true) => {}
+                other => break other,
+            }
+        };
+        assert!(tls.lost(), "{end:?}");
+        assert!(end.as_ref().is_ok_and(|on| !on) || end.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::TimedOut), "{end:?}");
+        // and one who does say goodbye
+        drop(tls);
+        let mut far = far;
+        while far.read(&mut heard, Some(within)) == Got::Data {
+            heard.clear();
+        }
+        assert!(!far.lost());
     }
 
     /// Somebody who sends all the time and reads a little now and then
