@@ -551,6 +551,11 @@ impl Mount {
         self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 
+    /// Is this folder still there?
+    pub fn has(&self, folder: &str) -> bool {
+        self.works() && self.files.tree.hold().children(ROOT).contains_key(folder)
+    }
+
     /// Add a folder with these files, and tell where they are. Those that cannot have their name are left out.
     pub fn publish(&self, folder: &str, entries: Vec<Entry>) -> Vec<PathBuf> {
         let mut tree = self.files.tree.hold();
