@@ -316,15 +316,16 @@ fn handoff(typed: &Typed) -> Done {
         "daemon" => {
             typed.only([], &["--port", "--name", "--passphrase", "--no-clipboard"])?;
             let port = typed.number("--port", handoff::PORT)?;
+            let end = Signals::hold(&[libc::SIGINT, libc::SIGTERM]);
             let given = typed.text("--passphrase").map(String::from).or_else(|| std::env::var("AURORA_AWDL_PASSPHRASE").ok());
-            let passphrase = given.filter(|p| !p.is_empty()).unwrap_or_else(|| secret("Passphrase (the same on both computers): "));
+            let asked = given.filter(|p| !p.is_empty()).or_else(|| secret("Passphrase (the same on both computers): ", &end));
+            let Some(passphrase) = asked else { return Ok(Ok(130)) };
             if passphrase.is_empty() {
                 return Ok(Err(Error::bad("handoff daemon needs a passphrase, the same on both computers: everything you copy goes to the \
                                           computers that know it.\nSet AURORA_AWDL_PASSPHRASE, or use --passphrase.")));
             }
             let name = typed.text("--name").map_or_else(computer_name, String::from);
             let options = handoff::Options { ifname: typed.interface(), name: &name, port, passphrase: &passphrase, watch: !typed.has("--no-clipboard") };
-            let end = Signals::hold(&[libc::SIGINT, libc::SIGTERM]);
             handoff::Service::start(&options).map(|_service| {
                 end.wait();
                 0
@@ -351,11 +352,12 @@ fn handoff(typed: &Typed) -> Done {
     })
 }
 
-/// Ask for something that is not to be seen on the screen. Empty if nobody can be asked.
-fn secret(question: &str) -> String {
+/// Ask for something that is not to be seen on the screen. Empty if nobody can be asked. None: one of these
+/// signals came first. They are held back until here, or they would leave the terminal without its echo.
+fn secret(question: &str, end: &Signals) -> Option<String> {
     let mut line = String::new();
     if !std::io::stdin().is_terminal() {
-        return line;
+        return Some(line);
     }
     eprint!("{question}");
     let _ = std::io::stderr().flush();
@@ -368,13 +370,22 @@ fn secret(question: &str) -> String {
             mode
         })
     };
-    let _ = std::io::stdin().read_line(&mut line);
+    // The terminal hands over whole lines
+    let typed = || unsafe { libc::poll(&mut libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 }, 1, 100) } > 0; // SAFETY: one struct, as it says
+    let ended = loop {
+        if end.wait_for(Duration::ZERO) {
+            break true;
+        }
+        if typed() {
+            break std::io::stdin().read_line(&mut line).is_err();
+        }
+    };
     if let Some(mode) = before {
         // SAFETY: as above
         unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, &mode) };
     }
     eprintln!();
-    line.trim_end_matches(['\r', '\n']).into()
+    (!ended).then(|| line.trim_end_matches(['\r', '\n']).into())
 }
 
 fn shown(name: &str) -> String {
