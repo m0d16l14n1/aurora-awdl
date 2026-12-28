@@ -72,7 +72,7 @@ aurora-awdl handoff: links and texts for your other devices
       --passphrase TEXT  daemon: the same on both computers. Without, it takes AURORA_AWDL_PASSPHRASE or asks
       --no-clipboard     daemon: only take what comes, send nothing
       --name NAME        daemon: what the other computer sees (the name of this computer)
-  -p, --port PORT        daemon: 8774
+  -p, --port PORT        daemon: 8776, or another one if that is taken
       --hci NUMBER       scan: the Bluetooth adapter (0)
 ";
 

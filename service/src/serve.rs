@@ -46,6 +46,18 @@ pub fn listen(addr: SocketAddr, tune: impl FnOnce(&Socket)) -> io::Result<TcpLis
     Ok(sock.into())
 }
 
+/// The same, or on another port if this one is taken
+pub fn listen_near(mut addr: SocketAddr, tune: impl Fn(&Socket)) -> io::Result<TcpListener> {
+    match listen(addr, &tune) {
+        Err(e) if addr.port() != 0 && e.kind() == io::ErrorKind::AddrInUse => {
+            log::info!("Port {} is taken: using another one", addr.port());
+            addr.set_port(0);
+            listen(addr, tune)
+        }
+        other => other,
+    }
+}
+
 impl Server {
     /// `name` is the one of its thread
     pub fn start(name: &str, listener: TcpListener, places: Places, talk: impl Fn(TcpStream, &Arc<Place>) -> Result<()> + Send + Sync + 'static) -> Result<Server> {

@@ -3,12 +3,12 @@
 //! (`portal`), a program turns it into pictures (`capture`), and `DisplayServer` shows them on a page and
 //! moves the pointer here as the page says (`input`). One link pairs one device with one display.
 
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6, TcpListener, UdpSocket};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-use std::{fmt, io};
 
 use serde_json::{Value, json};
 
@@ -215,16 +215,9 @@ impl Drop for DisplayServer {
 
 /// On every address, IPv4 and IPv6
 fn listen(port: u16) -> Result<TcpListener> {
-    let on = |port| serve::listen(SocketAddr::from(([0u16; 8], port)), |sock| {
+    Ok(serve::listen_near(SocketAddr::from(([0u16; 8], port)), |sock| {
         let _ = sock.set_only_v6(false);
-    });
-    match on(port) {
-        Err(e) if port != 0 && e.kind() == io::ErrorKind::AddrInUse => {
-            log::info!("Port {port} is taken: using another one");
-            Ok(on(0)?)
-        }
-        other => Ok(other?),
-    }
+    })?)
 }
 
 /// The address others on this network see
