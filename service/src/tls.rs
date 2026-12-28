@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{CryptoProvider, ring};
+use rustls::crypto::{CryptoProvider, ring, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, Connection, DigitallySignedStruct, ServerConfig, ServerConnection, SignatureScheme};
 
@@ -38,6 +38,30 @@ pub fn server_config(cert: &Cert) -> io::Result<Arc<ServerConfig>> {
 #[derive(Debug)]
 pub struct AnyCert;
 
+/// Any certificate too, but the other side has to have its key: for those who say in another way which
+/// certificate is theirs. With `AnyCert` somebody in the middle could show it as well.
+#[derive(Debug)]
+struct OwnCert(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for OwnCert {
+    fn verify_server_cert(&self, _: &CertificateDer, _: &[CertificateDer], _: &ServerName, _: &[u8], _: UnixTime)
+        -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
 impl ServerCertVerifier for AnyCert {
     fn verify_server_cert(&self, _: &CertificateDer, _: &[CertificateDer], _: &ServerName, _: &[u8], _: UnixTime)
         -> Result<ServerCertVerified, rustls::Error> {
@@ -60,8 +84,17 @@ impl ServerCertVerifier for AnyCert {
 }
 
 pub fn client_config() -> io::Result<Arc<ClientConfig>> {
+    client_config_with(Arc::new(AnyCert))
+}
+
+/// For `peer_certificate`: what it says is true then
+pub fn own_cert_config() -> io::Result<Arc<ClientConfig>> {
+    client_config_with(Arc::new(OwnCert(provider())))
+}
+
+fn client_config_with(verifier: Arc<dyn ServerCertVerifier>) -> io::Result<Arc<ClientConfig>> {
     let mut config = ClientConfig::builder_with_provider(provider()).with_safe_default_protocol_versions().map_err(unusable)?
-        .dangerous().with_custom_certificate_verifier(Arc::new(AnyCert)).with_no_client_auth();
+        .dangerous().with_custom_certificate_verifier(verifier).with_no_client_auth();
     config.enable_sni = false;
     // An iPhone shows its prompt only for a request on a connection of its own: do not tie two together
     config.resumption = rustls::client::Resumption::disabled();
@@ -156,6 +189,11 @@ impl Tls {
         }
         t.flush()?;
         Ok(t)
+    }
+
+    /// The certificate the other side has shown
+    pub fn peer_certificate(&self) -> Option<&CertificateDer<'static>> {
+        self.conn.peer_certificates()?.first()
     }
 
     /// How long one write may stall
@@ -266,5 +304,44 @@ impl Drop for Tls {
         // `Stop` has a second handle to the socket: without this the other side would not see us go
         self.stop.forget();
         let _ = self.sock.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::server::{ClientHello, ResolvesServerCert};
+    use rustls::sign::CertifiedKey;
+
+    /// Shows a certificate that is somebody else's
+    #[derive(Debug)]
+    struct Borrowed(Arc<CertifiedKey>);
+
+    impl ResolvesServerCert for Borrowed {
+        fn resolve(&self, _: ClientHello) -> Option<Arc<CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn a_borrowed_certificate() {
+        let (theirs, own) = (Cert::make("theirs").unwrap(), Cert::make("own").unwrap());
+        let key = ring::sign::any_supported_type(&own.key).unwrap();
+        let borrowed = CertifiedKey::new(theirs.chain.clone(), key);
+        let borrowed = ServerConfig::builder_with_provider(provider()).with_safe_default_protocol_versions().unwrap()
+            .with_no_client_auth().with_cert_resolver(Arc::new(Borrowed(Arc::new(borrowed))));
+        let within = Duration::from_secs(5);
+        let shown = |server: Arc<ServerConfig>, client: Arc<ClientConfig>| {
+            let listener = std::net::TcpListener::bind("[::1]:0").unwrap();
+            let to = listener.local_addr().unwrap();
+            let far = std::thread::spawn(move || Tls::accept(listener.accept().unwrap().0, server, Arc::default(), within).is_ok());
+            let tls = Tls::connect(to, client, Arc::default(), within).map(|t| t.peer_certificate().cloned().unwrap());
+            far.join().unwrap();
+            tls
+        };
+        assert_eq!(shown(server_config(&theirs).unwrap(), own_cert_config().unwrap()).unwrap(), theirs.chain[0]);
+        let borrowed = Arc::new(borrowed);
+        assert_eq!(shown(borrowed.clone(), client_config().unwrap()).unwrap(), theirs.chain[0]);
+        assert!(shown(borrowed, own_cert_config().unwrap()).is_err());
     }
 }

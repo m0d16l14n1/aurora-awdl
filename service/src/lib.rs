@@ -17,6 +17,8 @@ pub mod error;
 #[cfg(target_os = "linux")]
 pub mod fds;
 pub mod h3;
+#[cfg(target_os = "linux")]
+pub mod handoff;
 pub mod http;
 pub mod link;
 pub mod logger;
