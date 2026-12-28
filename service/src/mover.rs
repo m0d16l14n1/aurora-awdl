@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::archive::{disk_space, fits, open_dir, split_ending};
+use crate::archive::{disk_space, fits, open_dir, room_on, split_ending};
 use crate::{Error, Result};
 
 /// What came of it
@@ -113,9 +113,8 @@ pub fn room(sample: &File, downloads: &Path) -> Result<Option<u64>> {
     if clones(sample, downloads) {
         return Ok(None);
     }
-    let usable = crate::archive::usable(disk_space(downloads)?);
     let same_disk = sample.metadata()?.dev() == fs::metadata(downloads)?.dev();
-    Ok(Some(if same_disk { usable / 2 } else { usable })) // there twice until it is copied
+    Ok(Some(room_on(disk_space(downloads)?, if same_disk { 2 } else { 1 }))) // there twice until it is copied
 }
 
 /// Does a copy of this file in there share its place on the disk with it? We try, with a file without a name.

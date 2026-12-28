@@ -33,7 +33,7 @@ use windows_sys::Win32::System::RemoteDesktop::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken};
 use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, KF_FLAG_CREATE, SHGetKnownFolderPath};
 
-use crate::archive::{disk_space, usable};
+use crate::archive::{disk_space, room_on};
 use crate::mover::{self, Moved};
 use crate::util::wide;
 use crate::{Error, Result};
@@ -99,7 +99,7 @@ impl User {
         let disk = |path: &Path| Ok::<_, io::Error>(path.canonicalize()?.components().next().map(|c| c.as_os_str().to_owned()));
         let token = Token::signed_in(self)?;
         let (downloads, ours) = (token.downloads()?, disk(from)?);
-        token.act(|| if disk(&downloads)? == ours { Ok(None) } else { Ok(Some(usable(disk_space(&downloads)?))) })?
+        token.act(|| if disk(&downloads)? == ours { Ok(None) } else { Ok(Some(room_on(disk_space(&downloads)?, 1))) })?
     }
 }
 

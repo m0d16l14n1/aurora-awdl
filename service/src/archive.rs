@@ -1221,6 +1221,12 @@ pub(crate) fn usable((free, all): (u64, u64)) -> u64 {
     free.saturating_sub(DISK_RESERVE.min(all / 20))
 }
 
+/// How much may come that is on a disk so many times in the end. A little may also go into what is to stay free: links
+/// and contacts arrive as long as there is a place for them.
+pub(crate) fn room_on((free, all): (u64, u64), times: u64) -> u64 {
+    (usable((free, all)) / times).max((free / times).min(BIG_FILE))
+}
+
 /// None for no date at all, or one from a clock that is wrong
 fn usable_time(mtime: u64) -> Option<SystemTime> {
     (mtime > 0 && mtime as f64 <= unix_time() + 86400.0).then(|| SystemTime::UNIX_EPOCH + Duration::from_secs(mtime))
@@ -1368,5 +1374,13 @@ mod tests {
         x.feed(&file("b", b"1234")).unwrap();
         x.feed(&file("c", b"")).unwrap();
         full(x.feed(&file("d", b"1")));
+    }
+
+    #[test]
+    fn a_little_always_has_room() {
+        let mb = |n: u64| n << 20;
+        for (free, times, want) in [(mb(500), 1, mb(450)), (mb(500), 2, mb(225)), (mb(30), 1, mb(1)), (mb(30), 2, mb(1)), (mb(1), 2, mb(1) / 2), (0, 1, 0)] {
+            assert_eq!(room_on((free, mb(1000)), times), want, "{free} {times}");
+        }
     }
 }
