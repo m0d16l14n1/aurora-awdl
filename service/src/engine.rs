@@ -38,6 +38,7 @@ use crate::quic::{self, H3};
 use crate::sock::Stop;
 use crate::tlv;
 use crate::trust::{Trust, TrustStore, TrustedDevice, own_sender_id};
+use crate::unheard::{Cure, Unheard};
 use crate::upload::{Cancel, PART_PREFIX, Receiver, Started, UploadGrants, peer_key};
 use crate::util::{Event, Lock, base64, boot_id, sha256, sha256_hex, since_boot, slept, unix_time};
 use crate::{Error, Result};
@@ -359,6 +360,7 @@ struct Window {
     until: Option<Duration>,
     tlvs: Vec<u8>,
     watch: SessionWatch,
+    unheard: Unheard,
 }
 
 #[derive(Default)]
@@ -861,7 +863,7 @@ impl Engine {
             Err(e) => log::warn!("Nothing about us in mDNS: {e}"),
         }
         let watch = SessionWatch::new(self.options.quiet_start, self.link.sessions(), slept());
-        s.window = Some(Window { until, tlvs, watch });
+        s.window = Some(Window { until, tlvs, watch, unheard: Unheard::default() });
         self.sync_bluetooth(s);
         log::info!("Receiving: visible as {}", s.name);
     }
@@ -1269,6 +1271,35 @@ impl Engine {
         }
     }
 
+    /// A device asks who takes files, and knows some. If we are not among them time after time, it does not hear us.
+    fn asked_at(&self, ip: Ipv6Addr, knows_us: bool, now: Instant) {
+        if knows_us {
+            return self.heard_us(ip, "names us", now);
+        }
+        let mut s = self.state.hold();
+        if s.on.as_ref().is_none_or(|on| on.interface.ipv6 == ip) {
+            return; // another program here
+        }
+        // Without our services in the frames there is nothing to cure
+        let Some(window) = s.window.as_mut().filter(|w| !w.watch.is_out()) else { return };
+        let Some(cure) = window.unheard.missed(ip, now) else { return };
+        if window.watch.cure(cure == Cure::Long, now) == Some(Services::TakeOut) {
+            let time = match cure {
+                Cure::Short => "a while",
+                Cure::Long => "longer, until there is a new session: the short time did not help",
+            };
+            log::info!("{ip} asks who takes files and knows others, but not us: our services leave AWDL's frames for {time}");
+            self.link.set_services(&[]);
+        }
+    }
+
+    fn heard_us(&self, ip: Ipv6Addr, how: &str, now: Instant) {
+        let mut s = self.state.hold();
+        if let Some(ago) = s.window.as_mut().and_then(|w| w.unheard.heard(ip, now)) {
+            log::info!("{ip} {how} now, {} s after our services left AWDL's frames for its sake", ago.as_secs());
+        }
+    }
+
     fn look_for_peers(&self) {
         self.ask_for_peers();
         for peer in tlv::peers(&self.link.services(), self.link.name(), Instant::now()) {
@@ -1336,6 +1367,10 @@ impl Nearby for Ears {
 impl mdns::Listener for Engine {
     fn source(&self, ip: Ipv6Addr) {
         self.know(ip);
+    }
+
+    fn asked(&self, ip: Ipv6Addr, knows_us: bool) {
+        self.asked_at(ip, knows_us, Instant::now());
     }
 
     fn peer(&self, new: &SharePeer) {
@@ -1462,6 +1497,7 @@ impl Host for Engine {
     fn peer(&self, remote: &str) {
         if let Ok(ip) = peer_key(remote).parse() {
             self.know(ip);
+            self.heard_us(ip, "has connected", Instant::now());
         }
     }
 

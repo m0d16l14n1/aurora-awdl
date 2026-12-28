@@ -345,6 +345,33 @@ fn the_driver_gets_our_services_in_the_end() {
 }
 
 #[test]
+fn a_device_that_does_not_hear_us() {
+    let air = air_with(|o| o.quiet_start = Duration::from_secs(1));
+    air.turn_on();
+    air.set_receive_mode("everyone", 0).unwrap();
+    // The last of three questions, one second apart, comes now
+    let (stop, mut rounds, start) = (air.stop_of_this_run(), Rounds::default(), Instant::now() - Duration::from_secs(2));
+    let there = || !air.radio.hold().services.is_empty();
+    let asks = |ip: &str, at: u64| for s in 0..3 {
+        air.asked_at(ip.parse().unwrap(), false, start + Duration::from_secs(at + s));
+    };
+    assert!(there());
+    asks("::1", 0); // that is this computer
+    assert!(there());
+    let upload = air.add_unknown(&mut air.engine.state.hold(), "fe80::2");
+    asks("fe80::1", 0);
+    assert!(!there());
+    air.asked_at("fe80::1".parse().unwrap(), true, start + Duration::from_secs(4));
+    assert_eq!(air.state()["status"], "on");
+    assert_eq!(air.transfer(&upload)["state"], "receiving"); // nothing was interrupted
+    assert_eq!(air.radio.hold().turned_off, 0);
+    wait_until("our services to be back", || {
+        air.look_at_driver(&mut rounds, &stop);
+        there()
+    });
+}
+
+#[test]
 fn on_and_off_from_many_sides() {
     let air = air();
     std::thread::scope(|scope| {

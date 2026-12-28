@@ -31,6 +31,7 @@ pub mod sock;
 pub mod tls;
 pub mod tlv;
 pub mod trust;
+pub mod unheard;
 pub mod upload;
 pub mod user;
 pub mod util;

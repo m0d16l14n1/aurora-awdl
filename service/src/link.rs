@@ -355,10 +355,27 @@ pub struct SessionWatch {
 /// Sessions that follow each other within this many quiet times come often: with the usual 20 s that is
 /// two minutes. Scans come every 30 s with a weak signal, else every five minutes.
 const OFTEN: u32 = 6;
+/// The longest wait for the next session, in quiet times: ten minutes, in which there are two scans
+const LONG: u32 = 30;
 
 impl SessionWatch {
     pub fn new(quiet: Duration, sessions: Option<u64>, slept: Duration) -> Self {
         SessionWatch { quiet, sessions, slept, began: None, until: None }
+    }
+
+    /// They are out of the frames now
+    pub fn is_out(&self) -> bool {
+        self.until.is_some()
+    }
+
+    /// Take them out though no session began: for the usual time, or a long one that ends with the next session.
+    /// Nothing if they are out already, or are never to be.
+    pub fn cure(&mut self, long: bool, now: Instant) -> Option<Services> {
+        if self.quiet.is_zero() || self.is_out() {
+            return None;
+        }
+        self.until = Some(now + if long { self.quiet * LONG } else { self.quiet });
+        Some(Services::TakeOut)
     }
 
     /// `sessions` as the driver counts them, and how long the computer has slept in all
@@ -469,7 +486,25 @@ mod tests {
         assert_eq!(w.look(Some(3), s(0), start + s(60)), None);
         // A sleep counts too, whatever the driver says
         assert_eq!(w.look(None, s(300), start + s(200)), Some(Services::TakeOut));
+        assert_eq!(w.look(None, s(300), start + s(220)), Some(Services::PutBack));
+
+        // Out for another reason, for the usual time
+        assert_eq!(w.cure(false, start + s(400)), Some(Services::TakeOut));
+        assert_eq!(w.cure(true, start + s(401)), None);
+        assert_eq!(w.look(Some(3), s(300), start + s(420)), Some(Services::PutBack));
+        // or until there is a new session
+        assert_eq!(w.cure(true, start + s(500)), Some(Services::TakeOut));
+        assert_eq!(w.look(Some(3), s(300), start + s(700)), None);
+        assert_eq!(w.look(Some(4), s(300), start + s(701)), None);
+        assert_eq!(w.look(Some(4), s(300), start + s(720)), None);
+        assert_eq!(w.look(Some(4), s(300), start + s(721)), Some(Services::PutBack));
+        // or for ten minutes, if there is none
+        assert_eq!(w.cure(true, start + s(1000)), Some(Services::TakeOut));
+        assert_eq!(w.look(Some(4), s(300), start + s(1599)), None);
+        assert_eq!(w.look(Some(4), s(300), start + s(1600)), Some(Services::PutBack));
+
         let mut never = SessionWatch::new(s(0), Some(1), s(0));
+        assert_eq!(never.cure(false, start), None);
         assert_eq!(never.look(Some(2), s(9), start), None);
     }
 
