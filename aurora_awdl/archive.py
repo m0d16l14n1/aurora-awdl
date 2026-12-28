@@ -931,7 +931,7 @@ class StreamingArchiveExtractor:
             folder = self._place(rel)
             self._make_dirs(folder)
             self._dir_times[folder] = self._cpio_mtime
-        elif stat.S_ISREG(mode) or mode == 0:
+        elif stat.S_ISREG(mode) or stat.S_IFMT(mode) == 0:  # without a type it is a file
             self._check_space(self._cpio_filesize)
             with _EXTRACT_LOCK:
                 target = _unique_target(self.dest_dir, self._place(rel).relative_to(self._dest_resolved))

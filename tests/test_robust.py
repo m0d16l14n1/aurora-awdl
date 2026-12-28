@@ -311,6 +311,14 @@ class ArchiveTests(unittest.TestCase):
             job.join(5)
             self.assertEqual([str(p.relative_to(tmp)) for p in got], ["a/b/c.txt", "a/d.txt"])
 
+    def test_a_file_whose_entry_has_no_type(self):
+        """Only its permissions: it was left out without a word."""
+        body = b"".join(archive._odc_member(name, 1, mode, 0, len(data)) + data for name, mode, data in (
+            ("typed.txt", 0o100644, b"1"), ("plain.txt", 0o644, b"2"), ("bare.txt", 0, b"3"), ("TRAILER!!!", 0, b"")))
+        got = archive.extract_share_archive(body, self.dir)
+        self.assertEqual([(p.name, p.read_bytes()) for p in got],
+                         [("typed.txt", b"1"), ("plain.txt", b"2"), ("bare.txt", b"3")])
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
