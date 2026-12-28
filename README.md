@@ -214,9 +214,10 @@ background it needs about 17 MB.
 | KDE Plasma 6 | A widget in the system tray, next to Wi-Fi and Bluetooth. A middle click turns AWDL on or off |
 | Hyprland, Sway and others with layer-shell | The icon in Waybar opens the popup in its corner (needs `layer-shell-qt`) |
 | GNOME | The icon needs the AppIndicator extension; it opens the window |
-| Windows 11 on ARM | The icon in the notification area opens the popup above the clock. Windows puts a new icon behind the arrow there: drag it out once. It needs a service for Windows, which does not exist yet |
+| Windows 11 on ARM | The icon in the notification area opens the popup above the clock. Windows puts a new icon behind the arrow there: drag it out once. `install.cmd` installs it for one user. It needs a service for Windows, which does not exist yet |
 
-The icon shows who may send (grey, green, blue), a transfer, and an amber dot for a request.
+The icon is two rings that overlap. It shows who may send (grey and not filled, green, blue), a transfer, and an amber dot
+for a request.
 
 The service behind it (`aurora-awdld`) runs as root on the system bus (`org.aurora.Awdl1`, polkit
 action `org.aurora.awdl.use`), receives files via user-owned `mover.py` into `~/Downloads`, and

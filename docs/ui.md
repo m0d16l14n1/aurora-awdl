@@ -119,8 +119,14 @@ ninja -C win
 python3 ui/windows/bundle.py win QT_FOR_WINDOWS AWDL-win-arm64 --tools LLVM_MINGW/bin --dlls LLVM_MINGW/aarch64-w64-mingw32/bin
 ```
 
-The folder has everything it needs. `try.ps1` in it runs the program with invented devices for about two minutes and
+The folder has everything it needs. `install.cmd` in it installs or updates AWDL for the user who runs it
+(`install.ps1`, no administrator): `%LOCALAPPDATA%\Programs\AWDL`, the Start menu, the start with Windows. Settings >
+Apps removes it. `try.ps1 -Install` tries all of that and leaves AWDL installed. `try.ps1` alone installs nothing: it runs the program with invented devices for about two minutes and
 writes pictures of its windows and numbers to `out\`. It ends with the number of things that failed.
+
+It is drawn without Direct3D there (`QT_QUICK_BACKEND=software`, set in `main.cpp`): the same look, on the screen after
+0.13 s instead of 0.83 s, with 39 MB instead of 100 MB (MacBook Air M5). `QSG_RHI_BACKEND=d3d11` is the other way.
+After a change to `org.aurora.Awdl.svg`, `ui/windows/icon.py` makes the `.ico` for `AWDL.exe`.
 
 Windows 11 puts the icon of a new program behind the arrow beside the clock; the user drags it out once.
 A popup that opened by itself for a request does not have the focus. Windows then paints a plain grey instead of
