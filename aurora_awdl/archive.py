@@ -29,7 +29,9 @@ from typing import Callable, Iterable, Iterator, Optional, Sequence, Union
 
 LOG = logging.getLogger(__name__)
 
-_EXTRACT_LOCK = threading.Lock()
+# Taking a free name and making the file belong together. Taken again inside: a file can be the first
+# thing that comes of its folder.
+_EXTRACT_LOCK = threading.RLock()
 
 CPIO_ODC_MAGIC = b"070707"
 CPIO_ODC_HEADER_LEN = 76

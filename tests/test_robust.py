@@ -299,6 +299,18 @@ class ServerTests(unittest.TestCase):
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_a_file_whose_folder_was_not_announced(self):
+        """It waited for itself, and every later upload with it."""
+        def member(name, data=b"", mode=0o100644):
+            return archive._odc_member(name, 1, mode, 0, len(data)) + data
+        with tempfile.TemporaryDirectory() as tmp:
+            body = member("a/b/c.txt", b"1") + member("a/d.txt", b"2") + member("TRAILER!!!", mode=0)
+            got = []
+            job = threading.Thread(target=lambda: got.extend(archive.extract_share_archive(body, Path(tmp))), daemon=True)
+            job.start()
+            job.join(5)
+            self.assertEqual([str(p.relative_to(tmp)) for p in got], ["a/b/c.txt", "a/d.txt"])
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
