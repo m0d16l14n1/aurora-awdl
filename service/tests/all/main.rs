@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Tests of the service from the outside: what it says to others, and what they can say to it.
+//! The library as others see it, in one program: every further one would be built and linked by itself.
 
 mod answers;
+mod host;
+mod http3;
+mod https;
+mod transfers;
