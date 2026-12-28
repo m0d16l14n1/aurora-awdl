@@ -15,6 +15,7 @@ use awdl::link::{INTERFACE, Link};
 use awdl::mdns::ServiceRecord;
 use awdl::plist::Plist;
 use awdl::sidecar::{self, DisplayServer};
+use awdl::user::{self, User};
 use awdl::util::computer_name;
 use awdl::{Error, Result, names};
 use awdl_ui_core::client::Stop;
@@ -34,7 +35,7 @@ aurora-awdl airplay: photos and videos on a TV, or from others
       --awdl-only        Only those on AWDL, not the ones on your network
       --target NAME      send: the receiver, a part of its name or its address. Without, the first one found
       --wait SECONDS     send: how long to stay for a video. Without, until it was played
-  -d, --dir FOLDER       receive: where the photos go (~/Downloads/AirPlay)
+  -d, --dir FOLDER       receive: where the photos go (AirPlay in your Downloads)
       --name NAME        receive: what others see (the name of this computer)
   -p, --port PORT        receive: 7000
       --hci NUMBER       receive: the Bluetooth adapter (0)
@@ -233,11 +234,16 @@ fn airplay(typed: &Typed) -> Done {
         }
         "receive" => {
             typed.only([], &["--dir", "--name", "--port", "--hci", "--no-ble"])?;
-            let folder = airplay::home(typed.text("--dir").unwrap_or("~/Downloads/AirPlay"));
+            let owner = User::behind_sudo();
+            let folder = match typed.text("--dir") {
+                Some(dir) => airplay::from_home(dir, user::home(owner.as_ref()).ok()),
+                None => user::downloads_of(owner.as_ref())?.join("AirPlay"),
+            };
             let name = typed.text("--name").map_or_else(computer_name, String::from);
             let adapter = typed.number("--hci", 0)?;
             let options = airplay::Options {
-                ifname, name: &name, port: typed.number("--port", airplay::PORT)?, folder: &folder, adapter: (!typed.has("--no-ble")).then_some(adapter),
+                ifname, name: &name, port: typed.number("--port", airplay::PORT)?, folder: &folder, owner,
+                adapter: (!typed.has("--no-ble")).then_some(adapter),
             };
             let end = Signals::hold(&[libc::SIGINT, libc::SIGTERM]);
             Receiver::start(&options).map(|_receiver| {

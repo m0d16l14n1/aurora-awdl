@@ -150,7 +150,7 @@ aurora-awdl display serve --width 1920 --height 1200 --fps 30
 aurora-awdl airplay discover --timeout 8
 aurora-awdl airplay info <host-or-ip>
 aurora-awdl airplay send --target <name-or-ip> /path/to/video.mp4
-aurora-awdl airplay receive --name "Aurora Linux"
+sudo aurora-awdl airplay receive --name "Aurora Linux"  # photos go to AirPlay in your Downloads
 ```
 
 ## Testing with an iPhone, iPad or Mac
