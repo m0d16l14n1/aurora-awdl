@@ -56,13 +56,20 @@ class PermissionTests(unittest.TestCase):
 
     def setUp(self):
         type(self).yes, type(self).asked = False, []
-        state = tempfile.TemporaryDirectory(prefix="awdl-permission-")
-        self.addCleanup(state.cleanup)
+        self.state = tempfile.TemporaryDirectory(prefix="awdl-permission-")
+        self.addCleanup(self.state.cleanup)
+        self.start()
+
+    def start(self):
         # An interface that no computer has: nothing here goes near the radio
-        self.daemon = subprocess.Popen([*DAEMON, "--session-bus", "--no-ble", "--no-neighbors", "-i", "none0", "--state-dir", state.name, "--name", "Air"],
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.addCleanup(lambda: (self.daemon.terminate(), self.daemon.wait(10)))
-        self.wait(lambda: self.owned(), "the service")
+        self.daemon = subprocess.Popen([*DAEMON, "--session-bus", "--no-ble", "--no-neighbors", "-i", "none0", "--state-dir", self.state.name,
+                                        "--name", "Air"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda one=self.daemon: (one.terminate(), one.wait(10)))
+        self.wait(self.owned, "the service")
+
+    def stop(self):
+        self.daemon.terminate()
+        self.daemon.wait(10)
 
     def owned(self):
         return self.bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner",
@@ -84,7 +91,8 @@ class PermissionTests(unittest.TestCase):
         for one in (ui, widget):
             self.wait(lambda: one.part("main").get("page") == "refused", "the page that says no")
             self.assertIn("ot allowed", one.part("main")["line"])
-        self.assertLessEqual(self.asked.count(1), 6)  # the panel's widget begins with every session: it does not ask for a password
+        time.sleep(0.3)  # for all that it wants to know
+        self.assertEqual(self.asked.count(1), 1)  # one password question, and the panel's widget, which begins with every session, has none
         self.assertIn(0, self.asked)
         res = subprocess.run([*COMMAND, "discover"], capture_output=True, text=True, timeout=30)
         self.assertNotEqual(res.returncode, 0)
@@ -103,6 +111,19 @@ class PermissionTests(unittest.TestCase):
         self.wait(lambda: ui.part("main")["page"] != "refused", "the interface to come back", timeout=3)
         self.assertEqual(ui.part("main")["name"], "Air")
         self.wait(lambda: widget.part("main")["page"] != "refused", "the widget to come back", timeout=14)
+
+    def test_it_does_not_ask_more_with_every_restart(self):
+        widget = self.ui(role="widget")
+        for _ in range(4):
+            self.wait(lambda: widget.part("main").get("page") == "refused", "the page that says no")
+            self.stop()
+            self.wait(lambda: widget.part("main")["page"] == "problem", "the page that says it is gone")
+            self.start()
+        self.wait(lambda: widget.part("main")["page"] == "refused", "the page that says no")
+        time.sleep(0.3)
+        self.asked.clear()
+        time.sleep(10.5)
+        self.assertIn(len(self.asked), (1, 2))  # every ten seconds
 
     def test_nobody_starts_a_stopped_service(self):
         ui = self.ui()

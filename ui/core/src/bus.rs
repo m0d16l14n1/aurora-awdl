@@ -172,10 +172,12 @@ async fn listen(session: bool, may_ask: bool, shared: &Arc<Mutex<Shared>>, to: &
     let mut all = json!({});
     let mut held: Option<Vec<Msg>> = None;
     let mut turned_away = false;
+    let mut later = false; // try_later is on its way: one is enough, however often the service starts again
     let ask = async |asked: &mut HashMap<NonZeroU32, &str>| -> zbus::Result<()> {
         asked.clear();
         for (key, method) in ALL {
-            let m = method_call(method, may_ask).build(&())?;
+            // One password question at most: they are answered in this order, and a no is not kept
+            let m = method_call(method, may_ask && key == "trusted").build(&())?;
             asked.insert(m.primary_header().serial_num(), key);
             conn.send(&m).await?;
         }
@@ -205,7 +207,9 @@ async fn listen(session: bool, may_ask: bool, shared: &Arc<Mutex<Shared>>, to: &
                             }
                             if key != "state" {
                                 turned_away = true;
-                                try_later(&conn, shared, to);
+                                if !std::mem::replace(&mut later, true) {
+                                    try_later(&conn, shared, to);
+                                }
                             }
                         }
                         None => all[key] = arguments(&msg).into_iter().next().unwrap_or_default(),
@@ -217,12 +221,16 @@ async fn listen(session: bool, may_ask: bool, shared: &Arc<Mutex<Shared>>, to: &
                     continue;
                 }
                 let Some(call) = shared.lock().unwrap().calls.remove(&serial) else { continue };
+                if call.tag == MAY_WE {
+                    later = false;
+                }
                 if turned_away {
                     if failed.is_none() {
                         turned_away = false;
                         held = Some(vec![]);
                         ask(&mut asked).await?;
                     } else if call.tag == MAY_WE {
+                        later = true;
                         try_later(&conn, shared, to);
                     }
                 }
