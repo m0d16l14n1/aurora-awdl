@@ -323,18 +323,29 @@ pub enum Services {
 }
 
 /// Others answer a session that began with nothing in it and then got our services; not one that began
-/// with them in place. The driver begins a new one on its own, for one after a sleep. So whenever that
-/// happens our services go out, and come back after a while.
+/// with them in place. The driver begins a new one on its own, after a sleep and after every Wi-Fi scan.
+/// So whenever that happens our services go out of AWDL's own frames, and come back after a while.
+///
+/// We can be found all that time: mDNS goes on, and a phone has sent us a file with nothing in the frames.
+/// So where a weak signal means a scan every 30 s, they stay out until there is some peace. Then each new
+/// session begins without them, and has nothing that needs a cure.
 pub struct SessionWatch {
     quiet: Duration,
     sessions: Option<u64>,
     slept: Duration,
+    /// When the last one began
+    began: Option<Instant>,
+    /// They are out until then
     until: Option<Instant>,
 }
 
+/// Sessions that follow each other within this many quiet times come often: with the usual 20 s that is
+/// two minutes. Scans come every 30 s with a weak signal, else every five minutes.
+const OFTEN: u32 = 6;
+
 impl SessionWatch {
     pub fn new(quiet: Duration, sessions: Option<u64>, slept: Duration) -> Self {
-        SessionWatch { quiet, sessions, slept, until: None }
+        SessionWatch { quiet, sessions, slept, began: None, until: None }
     }
 
     /// `sessions` as the driver counts them, and how long the computer has slept in all
@@ -344,17 +355,19 @@ impl SessionWatch {
         self.sessions = sessions.or(self.sessions);
         self.slept = slept;
         if (new || nap > Duration::from_secs(2)) && !self.quiet.is_zero() {
-            let first = self.until.is_none();
-            self.until = Some(now + self.quiet);
-            if first {
-                let why = if new { "A new AWDL session".into() } else { format!("Back after {} s of sleep", nap.as_secs()) };
-                log::info!("{why}: nothing published for {} s", self.quiet.as_secs());
+            let calm = self.quiet * OFTEN;
+            let often = self.began.replace(now).is_some_and(|t| now.duration_since(t) < calm);
+            let time = if often { calm } else { self.quiet };
+            let why = if new { "A new AWDL session".into() } else { format!("Back after {} s of sleep", nap.as_secs()) };
+            if self.until.replace(now + time).is_none() {
+                log::info!("{why}: our services stay out of AWDL's frames for {} s", time.as_secs());
                 return Some(Services::TakeOut);
             }
+            log::debug!("{why}, without our services: {} s more", time.as_secs());
         }
         if self.until.is_some_and(|until| now >= until) {
             self.until = None;
-            log::info!("Publishing the services again in this AWDL session");
+            log::info!("Our services are in AWDL's frames again");
             return Some(Services::PutBack);
         }
         None
@@ -390,6 +403,13 @@ pub fn parse_services(text: &str) -> Vec<Heard> {
         })
     };
     text.lines().filter_map(record).collect()
+}
+
+/// How many sessions its "awdl_status" tells of. A driver that does not count them has at least begun one
+/// after each sleep and each scan.
+pub fn sessions_in(status: &str) -> Option<u64> {
+    let of = |name| status_number(status, name);
+    of("starts").or_else(|| Some(of("resumes")? + of("scan_pauses").unwrap_or(0)))
 }
 
 /// A "name=value" in its "awdl_status"
@@ -431,14 +451,56 @@ mod tests {
         assert_eq!(w.look(Some(2), s(0), start), None);
         assert_eq!(w.look(Some(3), s(0), start), Some(Services::TakeOut));
         assert_eq!(w.look(Some(3), s(0), start + s(19)), None);
-        // Another one in the meantime: the wait begins again, without a second word about it
-        assert_eq!(w.look(Some(4), s(0), start + s(19)), None);
-        assert_eq!(w.look(None, s(0), start + s(38)), None);
-        assert_eq!(w.look(Some(4), s(0), start + s(39)), Some(Services::PutBack));
-        assert_eq!(w.look(Some(4), s(0), start + s(60)), None);
+        assert_eq!(w.look(None, s(0), start + s(19)), None);
+        assert_eq!(w.look(Some(3), s(0), start + s(20)), Some(Services::PutBack));
+        assert_eq!(w.look(Some(3), s(0), start + s(60)), None);
         // A sleep counts too, whatever the driver says
-        assert_eq!(w.look(None, s(300), start + s(61)), Some(Services::TakeOut));
+        assert_eq!(w.look(None, s(300), start + s(200)), Some(Services::TakeOut));
         let mut never = SessionWatch::new(s(0), Some(1), s(0));
         assert_eq!(never.look(Some(2), s(9), start), None);
+    }
+
+    /// The lines the driver of today prints, without a count of the sessions
+    fn status(resumes: u32, scan_pauses: u32) -> String {
+        format!("interface=awdl0 active=1 defaults_loaded=1\nfollowing=1 adoptions=118 reverts=50 follow_fails=0\n\
+                 refreshes=1034 refresh_rc=0 resumes={resumes} resume_rc=0 station_follows=1 scan_pauses={scan_pauses} scan_restart_rc=0\n\
+                 master_channel=6 arpa=aurora mif_tlvs=163 svc_tlvs=141 tlv_pushes=1100\n")
+    }
+
+    #[test]
+    fn sessions_of_a_driver_that_does_not_count_them() {
+        assert_eq!(sessions_in(&status(0, 10)), Some(10));
+        assert_eq!(sessions_in(&status(2, 10)), Some(12));
+        assert_eq!(sessions_in(&(status(2, 10) + "starts=40\n")), Some(40));
+        assert_eq!(sessions_in("resumes=2"), Some(2)); // before it made way for scans
+        assert_eq!(sessions_in(""), None);
+    }
+
+    /// What it does while there is a scan every so many seconds, for an hour: how long the services were in,
+    /// and in how many sessions they were from the start
+    fn an_hour_with_scans_every(seconds: u64) -> (u64, u32) {
+        let (start, s) = (Instant::now(), Duration::from_secs);
+        let mut w = SessionWatch::new(s(20), sessions_in(&status(0, 0)), s(0));
+        let (mut within, mut time_in, mut bad) = (true, 0, 0);
+        for t in 1..=3600 {
+            bad += u32::from(t % seconds == 0 && within);
+            match w.look(sessions_in(&status(0, (t / seconds) as u32)), s(0), start + s(t)) {
+                Some(Services::TakeOut) => within = false,
+                Some(Services::PutBack) => within = true,
+                None => {}
+            }
+            time_in += u64::from(within);
+        }
+        (time_in, bad)
+    }
+
+    #[test]
+    fn scans_now_and_then_or_all_the_time() {
+        // Every five minutes: in for the rest of the time
+        let (within, bad) = an_hour_with_scans_every(303);
+        assert!(within > 3300 && bad == 11, "{within} s, {bad}");
+        // Every 30 s: only the first session begins with them, and the second, before it is clear that there are many
+        let (within, bad) = an_hour_with_scans_every(30);
+        assert!(within < 60 && bad == 2, "{within} s, {bad}");
     }
 }
