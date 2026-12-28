@@ -34,6 +34,17 @@ pub struct Server {
     thread: Option<JoinHandle<()>>,
 }
 
+/// Give memory back once it is free, for a program that runs for days. By itself glibc keeps an arena per
+/// thread, and in them what big requests left: 64 strangers could add 100 MB to that again and again.
+pub fn give_memory_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: it only sets two numbers of the allocator
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 256 << 10);
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
+}
+
 /// A listener on this address. What it accepts inherits what `tune` sets.
 pub fn listen(addr: SocketAddr, tune: impl FnOnce(&Socket)) -> io::Result<TcpListener> {
     let sock = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;

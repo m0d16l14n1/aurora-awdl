@@ -20,6 +20,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -646,6 +647,34 @@ class SameHttp(unittest.TestCase):
             t.join(10)
             self.assertIn(result[0], ("ConnectionReset", "BrokenPipe", "UnexpectedEof", "bad"))
             self.assertEqual(tree(folder), {})
+
+    @unittest.skipUnless(sys.platform == "linux", "it reads /proc")
+    def test_what_strangers_can_hold(self):
+        """Requests as big as they may be, which never end; and nothing of them stays."""
+        rust, _ = self.rust()
+
+        def memory():
+            return int(re.search(r"VmRSS:\s+(\d+)", Path(f"/proc/{rust.p.pid}/status").read_text())[1]) // 1024
+
+        def big(held):
+            sock = CLIENT_TLS.wrap_socket(socket.create_connection(("::1", rust.port), timeout=15))
+            held.append(sock)
+            try:
+                sock.sendall(b"POST /Ask HTTP/1.1\r\nContent-Length: 16777216\r\n\r\n" + bytes(16777000))
+            except OSError:
+                pass  # there is no room for that many
+        seen = []
+        for _ in range(3):
+            held = []
+            threads = [threading.Thread(target=big, args=(held,)) for _ in range(12)]
+            [t.start() for t in threads]
+            [t.join() for t in threads]
+            time.sleep(0.5)
+            seen.append(memory())
+            [s.close() for s in held]
+            time.sleep(0.5)
+        self.assertLess(max(seen), 110)
+        self.assertLess(memory(), 45)
 
     def test_stopping_ends_every_connection(self):
         rust, _ = self.rust("wait")

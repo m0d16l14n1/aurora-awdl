@@ -163,6 +163,7 @@ fn send_over(stop: Arc<Stop>, link: impl Link, v: &Value) -> Result<()> {
 }
 
 fn main() {
+    awdl::serve::give_memory_back();
     let args: Vec<String> = std::env::args().collect();
     let v: Value = serde_json::from_str(&args[2]).expect("the second argument is JSON");
     let run = if args[1] == "serve" { serve } else { send };

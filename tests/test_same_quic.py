@@ -488,7 +488,7 @@ class SameQuic(http.SameHttp):
         self.assertEqual(talk(rust.port, well), b"200")
 
     # Nothing about HTTP, or about what only HTTP/1.1 has
-    test_lists = test_refused_and_left_standing = test_an_answer_that_never_comes = None
+    test_lists = test_refused_and_left_standing = test_an_answer_that_never_comes = test_what_strangers_can_hold = None
 
 
 class Deaf(Talk):
