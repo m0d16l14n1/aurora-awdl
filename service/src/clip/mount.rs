@@ -521,7 +521,8 @@ pub struct Mount {
     device: Option<(u32, u32)>,
     files: Arc<Files>,
     alarm: Arc<Alarm>,
-    thread: Option<JoinHandle<()>>,
+    /// True at its end: the file system is gone
+    thread: Option<JoinHandle<bool>>,
 }
 
 impl Mount {
@@ -543,9 +544,8 @@ impl Mount {
         let alarm = mount.alarm.clone();
         mount.thread = Some(thread::Builder::new().name("clip-files".into()).spawn(move || {
             let _end = Ending(files.clone());
-            if let Err(e) = files.serve(&line, &alarm) {
-                log::warn!("The folder with the files of other devices ended: {e}");
-            }
+            let end = files.serve(&line, &alarm);
+            end.inspect_err(|e| log::warn!("The folder with the files of other devices ended: {e}")).is_ok()
         })?);
         Ok(mount)
     }
@@ -584,8 +584,13 @@ impl Mount {
 
 impl Drop for Mount {
     fn drop(&mut self) {
-        // First of all: nobody can come in any more, and nothing that follows waits for a program that reads
-        unmount(&self.path);
+        // Somebody else may have unmounted it, and a newer one be here by now: that one stays. Its number may be the
+        // one ours had, but only once ours is gone.
+        let gone = self.thread.take_if(|t| t.is_finished()).is_some_and(|t| t.join().unwrap_or(false));
+        if !gone && device(&self.path) == self.device {
+            // First of all: nobody can come in any more, and nothing that follows waits for a program that reads
+            unmount(&self.path);
+        }
         self.alarm.ring();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -921,6 +926,21 @@ mod tests {
         assert!(!mounted(&mount.path));
         assert!(!mount.works() && !mount.has("one"));
         assert_eq!(open.read_at(&mut [0; 9], 0).unwrap(), 4);
+    }
+
+    /// Somebody else unmounts it, and a new one takes its place: that one stays when the old one ends.
+    #[test]
+    fn the_end_of_an_old_one() {
+        for in_use in [false, true] {
+            let Some((_dir, old)) = begin() else { return };
+            let open = in_use.then(|| fs::File::open(&old.publish("one", vec![plain("f", b"old")])[0]).unwrap());
+            unmount(&old.path);
+            let new = Mount::start(&old.path).unwrap();
+            drop(old);
+            assert!(new.works(), "in use: {in_use}");
+            assert_eq!(fs::read(&new.publish("two", vec![plain("g", b"new")])[0]).unwrap(), b"new");
+            drop(open);
+        }
     }
 
     /// A child has all that we have open until its program starts, the line to the kernel too, so the end of the mount
