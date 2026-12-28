@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::archive::{self, Extractor, MAX_EXTRACT};
+use crate::serve::{Busy, Place};
 use crate::util::{Lock, hex, token_hex};
 use crate::{Error, Result};
 
@@ -78,12 +79,14 @@ pub fn peer_key(remote: &str) -> String {
 }
 
 /// One accepted request, good for one upload.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct UploadGrant {
     number: u64,
     until: Instant,
     /// An upload on it has begun and broke off
     tried: bool,
+    /// Keeps the connection open that it was given on
+    busy: Option<Arc<Busy>>,
     pub wrapper_dirs: HashSet<String>,
     pub max_bytes: u64,
     /// The receiver's own name for the request
@@ -115,7 +118,7 @@ impl UploadGrants {
     pub fn grant(&self, remote: &str, files: &[Value], id: &str) -> u64 {
         let number = self.last.fetch_add(1, Ordering::Relaxed) + 1;
         let grant = UploadGrant {
-            number, until: Instant::now() + Self::TTL, tried: false,
+            number, until: Instant::now() + Self::TTL, tried: false, busy: None,
             wrapper_dirs: archive::ask_wrapper_dirs(files),
             max_bytes: archive::ask_size_limit(files),
             id: id.into(),
@@ -134,7 +137,7 @@ impl UploadGrants {
         let waiting = all.get_mut(&peer_key(remote))?;
         let good = |g: &UploadGrant| g.until > now;
         let at = waiting.iter().position(|g| good(g) && first.contains(&g.number)).or_else(|| waiting.iter().position(good))?;
-        waiting.remove(at)
+        waiting.remove(at).map(|g| UploadGrant { busy: None, ..g })
     }
 
     /// The user took this yes back before the sender made use of it.
@@ -153,6 +156,13 @@ impl UploadGrants {
     /// file may have taken longer than TTL already).
     pub fn again(&self, remote: &str, grant: UploadGrant) {
         self.put_back(remote, UploadGrant { until: grant.until.max(Instant::now() + Self::TTL), tried: true, ..grant });
+    }
+
+    /// The connection this was given on is `busy` until it is used.
+    fn keep(&self, remote: &str, number: u64, busy: Busy) {
+        if let Some(g) = self.waiting.hold().get_mut(&peer_key(remote)).and_then(|w| w.iter_mut().find(|g| g.number == number)) {
+            g.busy = Some(Arc::new(busy));
+        }
     }
 
     /// The connection these were given on has ended.
@@ -190,32 +200,29 @@ impl UploadGrants {
 /// under way at once.
 pub struct Granted {
     to: Arc<dyn Receiver>,
-    remote: String,
+    pub place: Arc<Place>,
     numbers: Mutex<Vec<u64>>,
 }
 
 impl Granted {
-    pub fn new(to: Arc<dyn Receiver>, remote: &str) -> Granted {
-        Granted { to, remote: remote.into(), numbers: Mutex::default() }
-    }
-
-    pub fn remote(&self) -> &str {
-        &self.remote
+    pub fn new(to: Arc<dyn Receiver>, place: Arc<Place>) -> Granted {
+        Granted { to, place, numbers: Mutex::default() }
     }
 
     pub fn add(&self, number: u64) {
+        self.to.grants().keep(&self.place.remote, number, self.place.busy());
         self.numbers.hold().push(number);
     }
 
     /// For an upload that comes over this connection
     pub fn take(&self) -> Option<UploadGrant> {
-        self.to.grants().take(&self.remote, &self.numbers.hold())
+        self.to.grants().take(&self.place.remote, &self.numbers.hold())
     }
 }
 
 impl Drop for Granted {
     fn drop(&mut self) {
-        self.to.grants().leave(&self.remote, &self.numbers.hold());
+        self.to.grants().leave(&self.place.remote, &self.numbers.hold());
     }
 }
 

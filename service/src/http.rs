@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::archive::{Bundle, Frames, MAX_EXTRACT};
 use crate::cert::Cert;
 use crate::plist::{Plist, dict};
-use crate::serve::{self, Places};
+use crate::serve::{self, Place, Places};
 use crate::sock::{self, Stop};
 use crate::tls::{self, Got, Tls};
 use crate::upload::{Granted, Headers, IDLE_TIMEOUT, IncomingUpload, Receiver};
@@ -25,6 +25,8 @@ pub(crate) const STALL: Duration = Duration::from_secs(30);
 /// How long a connection may sit there between requests. After /Ask a phone may first fetch the originals
 /// from its cloud; after an upload nothing more is expected, though iPhones hold on to it.
 const REQUEST_IDLE: Duration = Duration::from_secs(900);
+/// Whoever connects has something to say
+pub(crate) const FIRST_REQUEST: Duration = Duration::from_secs(30);
 pub(crate) const AFTER_UPLOAD_IDLE: Duration = Duration::from_secs(30);
 /// After answering an upload early, how long the end of its body may still take to arrive
 const UPLOAD_TAIL: Duration = Duration::from_secs(5);
@@ -360,7 +362,7 @@ pub trait Host: Receiver {
 /// The answer to /Discover and /Ask, whatever carried it: the status and what goes with it. What is granted
 /// is `granted` from then on.
 pub fn respond(host: &dyn Host, path: &str, body: &[u8], granted: &Granted, gone: &mut dyn FnMut() -> bool) -> (u16, Option<Plist>) {
-    let remote = granted.remote();
+    let remote = &*granted.place.remote;
     let ours = || {
         let (name, model) = host.names();
         [("ReceiverComputerName", name.into()), ("ReceiverModelName", model.into())]
@@ -458,7 +460,7 @@ impl Server {
             sock::tune(sock);
         })?;
         let config = tls::server_config(cert)?;
-        Ok(Server(serve::Server::start("awdl-https", listener, Places::default(), move |sock, stop, remote| connection(&host, &config, sock, stop, remote))?))
+        Ok(Server(serve::Server::start("awdl-https", listener, Places::default(), move |sock, place| connection(&host, &config, sock, place))?))
     }
 
     pub fn port(&self) -> u16 {
@@ -472,11 +474,12 @@ impl Server {
     }
 }
 
-fn connection(host: &Arc<dyn Host>, config: &Arc<ServerConfig>, sock: TcpStream, stop: Arc<Stop>, remote: &str) -> Result<()> {
-    let tls = Tls::accept(sock, config.clone(), stop.clone(), HANDSHAKE_TIMEOUT)?;
+fn connection(host: &Arc<dyn Host>, config: &Arc<ServerConfig>, sock: TcpStream, place: &Arc<Place>) -> Result<()> {
+    let remote = &*place.remote;
+    let tls = Tls::accept(sock, config.clone(), place.stop.clone(), HANDSHAKE_TIMEOUT)?;
     tls.set_write_timeout(STALL)?;
-    let mut c = Conversation { host, http: Http::new(tls), remote, granted: Granted::new(host.clone(), remote), stop, keep: true };
-    let mut idle = REQUEST_IDLE;
+    let mut c = Conversation { host, http: Http::new(tls), remote, granted: Granted::new(host.clone(), place.clone()), keep: true };
+    let mut idle = FIRST_REQUEST;
     while c.keep {
         let Head::Lines(lines) = c.http.head(idle)? else { break };
         match c.request(&lines) {
@@ -496,7 +499,6 @@ struct Conversation<'a> {
     http: Http<Tls>,
     remote: &'a str,
     granted: Granted,
-    stop: Arc<Stop>,
     /// The connection stays open for another request
     keep: bool,
 }
@@ -547,7 +549,7 @@ impl Conversation<'_> {
         }
         self.http.expect_body(&headers, MAX_META)?;
         let body = self.http.body(STALL, false)?;
-        let http = &mut self.http;
+        let (http, _busy) = (&mut self.http, self.granted.place.busy());
         let (status, payload) = respond(&**self.host, path, &body, &self.granted, &mut || http.hung_up());
         self.answer(status, payload.as_ref(), false);
         Ok(REQUEST_IDLE)
@@ -568,7 +570,7 @@ impl Conversation<'_> {
             self.refuse(401);
             return Ok(REQUEST_IDLE);
         };
-        let stop = self.stop.clone();
+        let (stop, _busy) = (self.granted.place.stop.clone(), self.granted.place.busy());
         let to: Arc<dyn Receiver> = host.clone();
         let mut up = match IncomingUpload::new(to, remote, headers, Some(grant.clone()), "", Arc::new(move || stop.now())) {
             Ok(up) => up,

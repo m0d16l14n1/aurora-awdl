@@ -621,17 +621,34 @@ class SameHttp(unittest.TestCase):
             socket.create_connection(("::1", rust.port))
 
     def test_no_more_than_twelve_from_one(self):
-        rust, _ = self.rust()
-        first = [self.closing(socket.create_connection(("::1", rust.port))) for _ in range(12)]
-        time.sleep(0.3)
-        one_more = self.closing(socket.create_connection(("::1", rust.port)))
-        one_more.settimeout(5)
-        self.assertEqual(one_more.recv(10), b"")
-        first.pop().close()
-        time.sleep(0.3)
-        again = self.closing(CLIENT_TLS.wrap_socket(socket.create_connection(("::1", rust.port), timeout=5)))
-        again.sendall(self.request("/Discover", b""))
-        self.assertIn(b"200", again.recv(1000))
+        rust, _ = self.rust("wait")
+
+        def connect():
+            return self.closing(CLIENT_TLS.wrap_socket(socket.create_connection(("::1", rust.port), timeout=5)))
+
+        def served(sock):
+            sock.sendall(self.request("/Discover", b""))
+            return b"200" in sock.recv(1000)
+        # Those that say nothing make room, the oldest first
+        silent = [self.closing(socket.create_connection(("::1", rust.port), timeout=5))]
+        time.sleep(0.1)
+        silent += [connect() for _ in range(11)]
+        self.assertTrue(served(silent[1]))
+        for closed in (silent[0], silent[2]):
+            self.assertTrue(served(connect()))
+            self.assertEqual(closed.recv(10), b"")
+        self.assertTrue(served(silent[1]))
+        # Those that wait for an answer do not
+        asking = [connect() for _ in range(12)]
+        for sock in asking:
+            sock.sendall(self.request("/Ask", self.ask_body()))
+            rust.get("ask")
+        with self.assertRaises(OSError):
+            served(connect())
+        asking.pop().close()
+        rust.get("gone")
+        time.sleep(0.1)
+        self.assertTrue(served(connect()))
 
 
 if __name__ == "__main__":

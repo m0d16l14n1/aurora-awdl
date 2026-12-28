@@ -29,8 +29,7 @@ use crate::bluez;
 use crate::cert::Cert;
 use crate::link::{Interface, Link, Neighbors};
 use crate::mdns::{self, Mdns, ServiceRecord};
-use crate::serve::{self, Places};
-use crate::sock::Stop;
+use crate::serve::{self, Place, Places};
 use crate::tls::{self, Got, Tls};
 use crate::util::{Event, Lock, hex, sha256, token_hex, unhex, unix_time};
 use crate::{Error, Result, dns, names, program};
@@ -304,11 +303,12 @@ impl Ours {
         let (ours, cert) = (self.clone(), Cert::make(&self.name)?);
         let config = tls::server_config(&cert)?;
         let listener = serve::listen(addr, |_| {}).map_err(|e| Error::bad(format!("port {} is not free: {}", addr.port(), Error::from(e))))?;
-        serve::Server::start("handoff", listener, Places::new(8, 4), move |sock, stop, remote| ours.receive(sock, stop, remote, &config, &cert.chain[0]))
+        serve::Server::start("handoff", listener, Places::new(8, 4), move |sock, place| ours.receive(sock, place, &config, &cert.chain[0]))
     }
 
-    fn receive(&self, sock: TcpStream, stop: Arc<Stop>, remote: &str, config: &Arc<ServerConfig>, cert: &[u8]) -> Result<()> {
-        let mut lines = Lines { tls: Tls::accept(sock, config.clone(), stop, SILENCE)?, held: Vec::new() };
+    fn receive(&self, sock: TcpStream, place: &Place, config: &Arc<ServerConfig>, cert: &[u8]) -> Result<()> {
+        let remote = &*place.remote;
+        let mut lines = Lines { tls: Tls::accept(sock, config.clone(), place.stop.clone(), SILENCE)?, held: Vec::new() };
         let (hello, mine) = (lines.read(MAX_LINE, LINE)?, token_hex(16));
         let talk = Talk { nonces: [hello["nonce"].as_str().unwrap_or_default(), &mine], cert };
         lines.write(&json!({"nonce": mine, "proof": talk.proof(&self.key, "receiver", b"")}))?;
@@ -642,8 +642,8 @@ mod tests {
         let (tell, heard) = channel();
         let tell = Mutex::new(tell);
         let door = serve::listen("[::1]:0".parse().unwrap(), |_| {}).unwrap();
-        let middle = serve::Server::start("middle", door, Places::default(), move |sock, stop, _| {
-            let mut near = Lines { tls: Tls::accept(sock, config.clone(), stop, SILENCE)?, held: Vec::new() };
+        let middle = serve::Server::start("middle", door, Places::default(), move |sock, place| {
+            let mut near = Lines { tls: Tls::accept(sock, config.clone(), place.stop.clone(), SILENCE)?, held: Vec::new() };
             let mut far = stranger(to);
             far.write(&near.read(MAX_LINE, LINE)?)?;
             near.write(&far.read(MAX_LINE, LINE)?)?;

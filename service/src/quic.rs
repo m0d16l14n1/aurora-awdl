@@ -26,7 +26,7 @@ use crate::archive::Frames;
 use crate::cert::Cert;
 use crate::h3;
 use crate::http::{
-    AFTER_UPLOAD_IDLE, HANDSHAKE_TIMEOUT, Host, Link, MAX_HEAD, MAX_META, STALL, closed, failure_status, respond, timed_out,
+    AFTER_UPLOAD_IDLE, FIRST_REQUEST, HANDSHAKE_TIMEOUT, Host, Link, MAX_HEAD, MAX_META, STALL, closed, failure_status, respond, timed_out,
 };
 use crate::plist::Plist;
 use crate::serve::{Place, Places};
@@ -297,7 +297,7 @@ async fn accept(endpoint: Endpoint, host: Arc<dyn Host>) {
     while let Some(new) = endpoint.accept().await {
         match Place::take(&places, &new.remote_address().ip().to_string()) {
             Some(place) => {
-                tokio::spawn(connection(new, place, host.clone()));
+                tokio::spawn(connection(new, Arc::new(place), host.clone()));
             }
             None => new.refuse(),
         }
@@ -307,27 +307,40 @@ async fn accept(endpoint: Endpoint, host: Arc<dyn Host>) {
 /// The other end of one connection
 struct Caller {
     host: Arc<dyn Host>,
-    place: Place,
     granted: Granted,
     /// Bytes of requests we hold for it
     held: AtomicUsize,
 }
 
-async fn connection(new: Incoming, place: Place, host: Arc<dyn Host>) {
-    let ready = timeout(HANDSHAKE_TIMEOUT, async { new.accept()?.await }).await.unwrap_or(Err(ConnectionError::TimedOut));
-    let conn = match ready {
-        Ok(conn) => conn,
-        Err(e) => return log::info!("HTTP/3 from {}: no connection: {e}", place.remote),
+async fn connection(new: Incoming, place: Arc<Place>, host: Arc<dyn Host>) {
+    let gone = Arc::new(Notify::new());
+    let stop = gone.clone();
+    let _ = place.stop.by(move || stop.notify_one());
+    let ready = timeout(HANDSHAKE_TIMEOUT, async { new.accept()?.await });
+    let conn = match first(gone.notified(), ready).await {
+        Either::Right(Ok(Ok(conn))) => conn,
+        Either::Right(Ok(Err(e))) => return log::info!("HTTP/3 from {}: no connection: {e}", place.remote),
+        Either::Right(Err(_)) | Either::Left(()) => return,
     };
+    let ours = conn.clone();
+    if place.stop.by(move || ours.close(NO_ERROR, b"")).is_err() {
+        return conn.close(NO_ERROR, b"");
+    }
     log::info!("HTTP/3 connection from {}", place.remote);
     greet(&conn);
-    let caller = Arc::new(Caller { granted: Granted::new(host.clone(), &place.remote), host, place, held: AtomicUsize::new(0) });
+    let caller = Arc::new(Caller { granted: Granted::new(host.clone(), place.clone()), host, held: AtomicUsize::new(0) });
+    let mut next = timeout(FIRST_REQUEST, conn.accept_bi()).await.unwrap_or_else(|_| {
+        conn.close(NO_ERROR, b"");
+        Err(ConnectionError::LocallyClosed)
+    });
     loop {
-        match conn.accept_bi().await {
+        match next {
             Ok((send, recv)) => tokio::spawn(request(caller.clone(), send, Reader::new(recv))),
-            Err(e) => return log::info!("HTTP/3 connection from {} ended: {e}", caller.place.remote),
+            Err(e) => break log::info!("HTTP/3 connection from {} ended: {e}", place.remote),
         };
+        next = conn.accept_bi().await;
     }
+    place.stop.forget();
 }
 
 /// The body of a request that is kept in memory. All of those of one connection share the limit.
@@ -352,7 +365,7 @@ impl Drop for Body {
 }
 
 async fn request(caller: Arc<Caller>, mut send: SendStream, mut r: Reader) {
-    let remote = &*caller.place.remote;
+    let remote = &*caller.granted.place.remote;
     let Ok(Step::Head(headers)) = r.step().await else {
         log::debug!("HTTP/3 from {remote}: a stream without a request");
         let _ = send.reset(MESSAGE_ERROR);
@@ -387,6 +400,7 @@ async fn request(caller: Arc<Caller>, mut send: SendStream, mut r: Reader) {
         return;
     }
     // On a thread of its own: an /Ask waits for the user, and the network must go on meanwhile
+    let _busy = caller.granted.place.busy();
     let gone = Arc::new(AtomicBool::new(false));
     let mut work = spawn_blocking({
         let (caller, gone, path) = (caller.clone(), gone.clone(), path.clone());
@@ -433,18 +447,18 @@ async fn upload(caller: Arc<Caller>, mut send: SendStream, mut r: Reader, header
     match r.step().await {
         Ok(Step::Data) => {}
         Ok(_) => {
-            log::info!("HTTP/3 upload: 0 bytes (no body) from {}", caller.place.remote);
+            log::info!("HTTP/3 upload: 0 bytes (no body) from {}", caller.granted.place.remote);
             answer(&mut send, "/Upload", 200, None).await;
             return;
         }
-        Err(e) => return log::info!("HTTP/3 upload from {}: {e}", caller.place.remote),
+        Err(e) => return log::info!("HTTP/3 upload from {}: {e}", caller.granted.place.remote),
     }
-    let rt = Handle::current();
+    let (rt, _busy) = (Handle::current(), caller.granted.place.busy());
     let _ = spawn_blocking(move || take_upload(&rt, &caller, send, r, headers)).await;
 }
 
 fn take_upload(rt: &Handle, caller: &Caller, mut send: SendStream, mut r: Reader, headers: Headers) {
-    let remote = &*caller.place.remote;
+    let remote = &*caller.granted.place.remote;
     let Some(grant) = caller.granted.take() else {
         log::warn!("HTTP/3 upload from {remote} refused: it has no accepted request");
         return rt.block_on(refuse(send, r, "/Upload", 401));
