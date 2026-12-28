@@ -107,7 +107,7 @@ mod tests {
     #[test]
     fn made_kept_and_renewed() {
         let dir = std::env::temp_dir().join(format!("awdl-cert-{}", crate::util::token_hex(6)));
-        let first = Cert::load(&dir, "Nick’s MacBook", true).unwrap();
+        let first = Cert::load(&dir, "Büro’s MacBook", true).unwrap();
         assert_eq!(Cert::load(&dir, "another", true).unwrap().chain, first.chain);
         #[cfg(unix)]
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(dir.join("key.pem")).unwrap().permissions()) & 0o777, 0o600);
