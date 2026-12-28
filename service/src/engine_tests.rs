@@ -681,6 +681,13 @@ fn silent() -> (u16, Arc<AtomicUsize>) {
     (port, count)
 }
 
+fn a_peer() -> Peer {
+    Peer {
+        id: String::new(), ipv6: Ipv6Addr::LOCALHOST, port: 1, host: "iphone.local.".into(), name: String::new(), model: String::new(),
+        takes_files: true, resolved: false, resolving: false, fails: 0, ask_at: Instant::now(), quic_port: 0, last_seen: Instant::now(),
+    }
+}
+
 /// A turn of the loop now
 fn round(air: &Air) {
     air.round(&mut Rounds::default(), &Event::default());
@@ -701,6 +708,24 @@ fn devices_that_go_and_come_back() {
     wait_until("the questions", || asked.load(Ordering::Relaxed) >= MAX_RESOLVING);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(asked.load(Ordering::Relaxed), MAX_RESOLVING); // as many as may be asked at once
+}
+
+#[test]
+fn a_new_device_among_many_that_never_answer() {
+    let ((_phone, port), air, (bad, _)) = (receiver(), air(), silent());
+    air.turn_on();
+    {
+        let mut s = air.engine.state.hold(); // the loop sees them all at once
+        for i in 0..150 {
+            let id = format!("bad{i}");
+            s.peers.insert(id.clone(), Peer { id, port: bad, fails: 1, ..a_peer() });
+        }
+        s.peers.insert("good".into(), Peer { id: "good".into(), port, ..a_peer() });
+    }
+    round(&air);
+    let began = Instant::now();
+    wait_until("its name", || air.peers().iter().any(|p| p["name"] == "Phone"));
+    assert!(began.elapsed() < Duration::from_secs(2)); // the others take five seconds to fail
 }
 
 // ------------------------------------------------------------------------------------------------ sending

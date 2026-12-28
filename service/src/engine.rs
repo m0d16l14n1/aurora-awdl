@@ -1193,7 +1193,9 @@ impl Engine {
             }
         }
         let room = (MAX_RESOLVING + 1).saturating_sub(Arc::strong_count(&self.asking));
-        for p in s.peers.values_mut().filter(|p| !p.resolved && !p.resolving && now >= p.ask_at).take(room) {
+        let mut waiting: Vec<&mut Peer> = s.peers.values_mut().filter(|p| !p.resolved && !p.resolving && now >= p.ask_at).collect();
+        waiting.sort_by_key(|p| (p.fails, p.ask_at)); // those that never answer are not in the way of a new one
+        for p in waiting.into_iter().take(room) {
             let (id, one) = (p.id.clone(), self.asking.clone());
             let ask = move |me: &Engine| {
                 me.resolve(&id);
