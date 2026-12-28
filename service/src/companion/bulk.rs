@@ -99,7 +99,7 @@ impl Fetch<'_> {
         let mut tls = Tls::connect(to, self.tls.clone(), self.stop.clone(), CONNECT_TIME)?;
         let ask = first_question(&note.author);
         tls.write(&[&[1], &(ask.len() as u32).to_be_bytes(), &ask])?;
-        let mut stream = Stream { tls, held: Vec::new(), until: Instant::now() + WHOLE_TIME };
+        let mut stream = Stream::new(tls, WHOLE_TIME);
         let head = stream.take(5)?;
         let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
         if head[0] != 1 || len > MAX_REPLY {
@@ -201,14 +201,21 @@ fn agrees(answer: &[u8]) -> Result<bool> {
 
 struct Stream {
     tls: Tls,
-    /// What was read and not used yet
+    /// What was read, and how much of it is used
     held: Vec<u8>,
+    used: usize,
     until: Instant,
 }
 
 impl Stream {
+    fn new(tls: Tls, within: Duration) -> Stream {
+        Stream { tls, held: Vec::new(), used: 0, until: Instant::now() + within }
+    }
+
     fn take(&mut self, n: usize) -> Result<Vec<u8>> {
-        while self.held.len() < n {
+        while self.held.len() - self.used < n {
+            self.held.drain(..self.used);
+            self.used = 0;
             let left = self.until.saturating_duration_since(Instant::now());
             match self.tls.read(&mut self.held, Some(left.min(SILENCE))) {
                 Got::Data if !left.is_zero() => {}
@@ -216,8 +223,9 @@ impl Stream {
                 _ => return Err(Error::bad("the other device takes too long")),
             }
         }
-        let rest = self.held.split_off(n);
-        Ok(std::mem::replace(&mut self.held, rest))
+        let part = &self.held[self.used..][..n];
+        self.used += n;
+        Ok(part.into())
     }
 
     fn send(&mut self, kind: u32, value: &[u8]) -> Result<()> {
@@ -674,7 +682,7 @@ pub(crate) mod tests {
                 let me = pair::Identity::load(folder.path())?;
                 let tls = Tls::accept(l.accept()?.0, me.server_config()?, Arc::default(), CONNECT_TIME)?;
                 assert_eq!(tls.peer_certificate().map(|c| c.to_vec()), Some(cert));
-                let mut s = Stream { tls, held: Vec::new(), until: Instant::now() + Duration::from_secs(20) };
+                let mut s = Stream::new(tls, Duration::from_secs(20));
                 let head = s.take(5)?;
                 assert_eq!(s.take(u32::from_be_bytes(head[1..].try_into().unwrap()) as usize)?, first_question(b"author"));
                 let answer = dict([("CompanionStreamConnectResponse", u64::from(!self.no).into())]);
@@ -737,6 +745,26 @@ pub(crate) mod tests {
         for bad in [Holder { size: 299, ..holder.clone() }, Holder { size: 301, ..holder.clone() }, Holder { no: true, ..holder }] {
             assert!(matches!(fetch(bad, dir.path()), Err(Fault::Other(_))));
         }
+    }
+
+    #[test]
+    fn many_small_messages() {
+        let l = TcpListener::bind("[::1]:0").unwrap();
+        let to = l.local_addr().unwrap();
+        let t: JoinHandle<Result<()>> = thread::spawn(move || {
+            let mut far = Stream::new(Tls::connect(to, tls::client_config().unwrap(), Arc::default(), CONNECT_TIME)?, WHOLE_TIME);
+            far.tls.write(&[&b"C\x01\0\0\0\x0a\0\0\0\0".repeat(3_000_000)])?;
+            far.send(ABOUT, b"\0")?;
+            let _ = far.take(1); // until the other side has read it all
+            Ok(())
+        });
+        let config = tls::server_config(&Cert::make("me").unwrap()).unwrap();
+        let mut s = Stream::new(Tls::accept(l.accept().unwrap().0, config, Arc::default(), CONNECT_TIME).unwrap(), WHOLE_TIME);
+        let start = Instant::now();
+        assert_eq!(s.wait(ABOUT).unwrap(), [MARK, b"\0"].concat());
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        drop(s);
+        t.join().unwrap().unwrap();
     }
 
     #[test]
