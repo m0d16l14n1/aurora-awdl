@@ -20,6 +20,7 @@ use crate::dns::{self, AIRPLAY_SERVICE, RAOP_SERVICE, Txt};
 use crate::link::{Link, Neighbors, look, mac_text};
 use crate::mdns::{self, Mdns, ServiceRecord};
 use crate::plist::{Plist, dict};
+use crate::user::User;
 use crate::util::{Lock, token_hex};
 use crate::web::{self, Answered, Fault, Request, escape, host_of, query_value};
 use crate::{Error, Result, names, program, serve};
@@ -282,7 +283,7 @@ pub fn cast(to: &Target, media: &str, wait: Option<Duration>) -> Result<u16> {
     if media.starts_with("http://") || media.starts_with("https://") {
         return client.play(media);
     }
-    let path = fs::canonicalize(home(media)).map_err(|e| Error::bad(format!("{media}: {}", Error::from(e))))?;
+    let path = fs::canonicalize(from_home(media, std::env::var_os("HOME").map(PathBuf::from))).map_err(|e| Error::bad(format!("{media}: {}", Error::from(e))))?;
     if !path.is_file() {
         return Err(Error::bad(format!("{media} is not a file")));
     }
@@ -302,10 +303,10 @@ pub fn cast(to: &Target, media: &str, wait: Option<Duration>) -> Result<u16> {
     Ok(status)
 }
 
-/// ~ stands for the home folder
-pub fn home(path: &str) -> PathBuf {
-    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) => Path::new(&home).join(rest),
+/// ~ stands for this home folder
+pub fn from_home(path: &str, home: Option<PathBuf>) -> PathBuf {
+    match (path.strip_prefix("~/"), home) {
+        (Some(rest), Some(home)) => home.join(rest),
         _ => path.into(),
     }
 }
@@ -474,6 +475,8 @@ pub struct Options<'a> {
     pub name: &'a str,
     pub port: u16,
     pub folder: &'a Path,
+    /// Whose photos they are, if we run as root for somebody
+    pub owner: Option<User>,
     /// The Bluetooth adapter to tell devices nearby with
     pub adapter: Option<u16>,
 }
@@ -481,11 +484,16 @@ pub struct Options<'a> {
 impl Receiver {
     pub fn start(o: &Options) -> Result<Receiver> {
         let on = Link::new(o.ifname).ready()?;
-        fs::create_dir_all(o.folder).map_err(|e| Error::bad(format!("{}: {}", o.folder.display(), Error::from(e))))?;
+        let photos = Photos { folder: o.folder.into(), owner: o.owner.clone() };
+        photos.there(prepare)?.map_err(|e| {
+            let whose = o.owner.is_some() && e.kind() == io::ErrorKind::PermissionDenied;
+            let hint = if whose { " (photos are saved with your own rights, not with those of root)" } else { "" };
+            Error::bad(format!("{}: {}{hint}", o.folder.display(), Error::from(e)))
+        })?;
         let id = mac_text(on.mac).to_uppercase();
         let addr = SocketAddrV6::new(on.ipv6, o.port, 0, on.index);
         let listener = serve::listen(addr.into(), |_| {}).map_err(|e| Error::bad(format!("port {} is not free: {}", o.port, Error::from(e))))?;
-        let server = receive(listener, o.folder.into(), id.clone())?;
+        let server = receive(listener, photos, id.clone())?;
         let neighbors = Arc::new(Neighbors::start(&on));
         let mdns = Mdns::start(mdns::Core::new(&on.name, &[], Duration::from_secs(5)), on.index, neighbors)?;
         let txt = [("deviceid", &*id), ("features", "0x5A7FFFF7,0x1E"), ("flags", "0x4"), ("model", MODEL), ("srcvers", VERSION), ("vv", "2")];
@@ -500,7 +508,7 @@ impl Receiver {
             // The service may be using the first place for its own
             Advertiser::start(adapter, 2, &ours).map_err(|e| log::warn!("Devices nearby are not told over Bluetooth: {e}")).ok()
         });
-        log::info!("AirPlay receiver on [{}%{}]:{} as {}", on.ipv6, on.name, server.port(), o.name);
+        log::info!("AirPlay receiver on [{}%{}]:{} as {}. Photos go to {}", on.ipv6, on.name, server.port(), o.name, o.folder.display());
         Ok(Receiver { _beacon: beacon, _mdns: mdns, _server: server })
     }
 }
@@ -512,7 +520,32 @@ struct Playing {
     position: f64,
 }
 
-fn receive(listener: TcpListener, folder: PathBuf, id: String) -> Result<web::Server> {
+/// Where the photos go
+struct Photos {
+    folder: PathBuf,
+    owner: Option<User>,
+}
+
+impl Photos {
+    /// Do this in the folder, with the rights of its owner
+    fn there<T>(&self, job: impl FnOnce(&Path) -> T) -> Result<T> {
+        match &self.owner {
+            #[cfg(target_os = "linux")]
+            Some(owner) => owner.on_disk(|| job(&self.folder)),
+            _ => Ok(job(&self.folder)),
+        }
+    }
+}
+
+/// Is there a folder that takes files? Better now than with the first photo.
+fn prepare(folder: &Path) -> io::Result<()> {
+    fs::create_dir_all(folder)?;
+    let trial = folder.join(format!(".airplay-{}.part", token_hex(4)));
+    File::options().write(true).create_new(true).open(&trial)?;
+    fs::remove_file(trial)
+}
+
+fn receive(listener: TcpListener, photos: Photos, id: String) -> Result<web::Server> {
     let playing = Mutex::new(Playing::default());
     web::Server::start("airplay", listener, move |r| {
         let path = r.path.clone();
@@ -531,8 +564,10 @@ fn receive(listener: TcpListener, folder: PathBuf, id: String) -> Result<web::Se
             }
             "PUT" if path("/photo") => {
                 let size = r.expect(MAX_PHOTO)?;
-                let room = disk_space(&folder)?.0.checked_sub(DISK_RESERVE).filter(|room| size <= *room).ok_or(Fault::Status(507))?;
-                let (photo, size) = save(r, &folder, room)?;
+                let (photo, size) = photos.there(|folder| {
+                    let room = disk_space(folder)?.0.checked_sub(DISK_RESERVE).filter(|room| size <= *room).ok_or(Fault::Status(507))?;
+                    save(r, folder, room)
+                })??;
                 log::info!("AirPlay: a photo ({size} bytes): {}", photo.display());
                 r.answer(200, &[], b"")
             }
@@ -620,7 +655,7 @@ mod tests {
 
     fn receiver(folder: &Path) -> (web::Server, Target) {
         let listener = serve::listen("[::1]:0".parse().unwrap(), |_| {}).unwrap();
-        let server = receive(listener, folder.into(), "02:00:00:00:00:01".into()).unwrap();
+        let server = receive(listener, Photos { folder: folder.into(), owner: None }, "02:00:00:00:00:01".into()).unwrap();
         let target = here(&server);
         (server, target)
     }

@@ -18,7 +18,7 @@ pub use system::User;
 #[cfg(windows)]
 pub use system::{Access, Token, private_dir};
 #[cfg(target_os = "linux")]
-pub use system::{as_user, uid};
+pub use system::{as_user, downloads_of, home, uid};
 
 impl User {
     /// Move everything in this folder of the service's into the user's Downloads; the folder is gone then. If that
