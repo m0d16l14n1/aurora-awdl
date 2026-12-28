@@ -273,7 +273,7 @@ fn display(typed: &Typed) -> Done {
                 display.urls().iter().for_each(|url| say(format!("  {url}")));
                 while !end.wait_for(Duration::from_millis(500)) {
                     if display.over() {
-                        return Err(Error::bad("the desktop ended the second display"));
+                        return Err(Error::bad(if display.showed() { "the desktop ended the second display" } else { sidecar::NO_PICTURE }));
                     }
                 }
                 Ok(0)

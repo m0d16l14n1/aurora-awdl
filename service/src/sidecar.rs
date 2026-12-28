@@ -8,7 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6, TcpListener, UdpSocke
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -25,7 +25,7 @@ mod input;
 mod portal;
 
 use capture::{How, Hub, Plan, Wanted};
-use input::{Input, Pointer, Tablet};
+use input::{Input, Pointer, Tablet, Touch};
 use portal::{Ask, Portal};
 
 pub const PORT: u16 = 8775;
@@ -41,6 +41,10 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// For the user to say yes to the second monitor
 const PROMPT: Duration = Duration::from_secs(30);
 const COOKIE: &str = "aurora_disp";
+/// The page says something every four seconds for as long as somebody can see it
+const GONE: Duration = Duration::from_secs(12);
+/// Why there is no display after all, when the desktop had one to give
+pub const NO_PICTURE: &str = "no picture came from the desktop. Is GStreamer's plugin for PipeWire installed?";
 
 /// Devices of the user's own on AWDL, and displays like this one
 pub fn discover(ifname: &str, time: Duration) -> Result<Vec<ServiceRecord>> {
@@ -149,7 +153,7 @@ impl DisplayServer {
              capture: impl FnOnce(&Show) + Send + 'static) -> Result<DisplayServer> {
         let show = Arc::new(Show {
             name: o.name, size: (o.width, o.height), fps: o.fps, input: o.input, auth: o.auth.then(|| (token_hex(24), token_hex(32))),
-            paired: Mutex::new(false), portal, tablet, hub,
+            paired: Mutex::new(false), hand: Mutex::default(), portal, tablet, hub,
         });
         let port = listener.local_addr()?.port();
         let mut display = DisplayServer { show: show.clone(), urls: Vec::new(), server: None, mdns: None, capture: None };
@@ -191,6 +195,11 @@ impl DisplayServer {
     /// No more pictures will come
     pub fn over(&self) -> bool {
         self.show.hub.over()
+    }
+
+    /// There was a picture at least once
+    pub fn showed(&self) -> bool {
+        self.show.hub.any()
     }
 
     pub fn stop(&mut self) {
@@ -303,6 +312,16 @@ fn share(wanted: &Wanted, pointer: bool, hub: &Arc<Hub>) -> Result<Option<Shared
     Ok(portal)
 }
 
+/// What we know of the finger on the other device
+#[derive(Default)]
+struct Hand {
+    /// It holds the left button down, and the right one
+    down: [bool; 2],
+    /// Streams of pictures it has open
+    streams: usize,
+    heard: Option<Instant>,
+}
+
 struct Show {
     name: String,
     size: (u32, u32),
@@ -311,6 +330,7 @@ struct Show {
     /// What the link has, and what the device that opened it has from then on. None: anybody gets in.
     auth: Option<(String, String)>,
     paired: Mutex<bool>,
+    hand: Mutex<Hand>,
     portal: Option<Shared>,
     tablet: Option<Box<dyn Pointer>>,
     hub: Arc<Hub>,
@@ -367,6 +387,7 @@ impl Show {
         if !self.knows(r) {
             return NO;
         }
+        self.hand.hold().heard = Some(Instant::now());
         match (&*r.method, &*r.path) {
             ("GET", "/") => r.answer(200, &[("Content-Type", "text/html; charset=utf-8")], PAGE),
             ("GET", "/info") => r.answer(200, &[("Content-Type", "application/json")], self.info().to_string().as_bytes()),
@@ -387,11 +408,20 @@ impl Show {
         let _ = socket2::SockRef::from(r.sock()).set_tcp_notsent_lowat(UNSENT);
         r.begin(200, &[("Cache-Control", "no-store, no-cache, must-revalidate"), ("Content-Type", "multipart/x-mixed-replace; boundary=auroraframe")])?;
         r.write(&[b"--auroraframe\r\n"])?;
-        let mut number = 0;
+        self.hand.hold().streams += 1;
+        let _open = Open(self);
+        let (mut number, mut taken) = (0, Instant::now());
         while !self.hub.over() {
-            if !sock::writable(r.sock(), PATIENCE, &|| r.stopped())? {
-                break;
+            if self.hand.hold().heard.is_some_and(|at| at.elapsed() > GONE) {
+                self.let_go();
             }
+            if !sock::writable(r.sock(), Duration::from_secs(5), &|| r.stopped())? {
+                if r.stopped() || taken.elapsed() > PATIENCE {
+                    break;
+                }
+                continue;
+            }
+            taken = Instant::now();
             let Some((new, picture)) = self.hub.latest(number, Duration::from_secs(2)) else { continue };
             number = new;
             let head = format!("Content-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", picture.len());
@@ -410,9 +440,59 @@ impl Show {
             _ => return Err(Fault::Status(400)),
         };
         if let Some(pointer) = self.pointer() {
-            let _ = inputs.iter().filter_map(Input::read).all(|input| pointer.apply(input));
+            let mut hand = self.hand.hold();
+            for input in inputs.iter().filter_map(Input::read) {
+                let Some(input) = hand.does(input) else { continue };
+                if !pointer.apply(input) {
+                    break;
+                }
+            }
         }
         r.answer(204, &[], b"")
+    }
+
+    /// The other device may go away in the middle of a drag: nobody is left there to end it.
+    fn let_go(&self) {
+        let mut hand = self.hand.hold();
+        for right in [false, true] {
+            if std::mem::take(&mut hand.down[usize::from(right)]) && let Some(pointer) = self.pointer() {
+                log::info!("The other device has gone and held a button down: let go");
+                pointer.apply(Input::Button { right, down: false });
+            }
+        }
+    }
+}
+
+impl Hand {
+    /// What is left of an input: the page may tell twice that it let go.
+    fn does(&mut self, input: Input) -> Option<Input> {
+        let (right, down) = match input {
+            Input::Button { right, down } => (right, down),
+            Input::Point { what, right, .. } if what != Touch::Move => (right, what == Touch::Down),
+            _ => return Some(input),
+        };
+        let before = std::mem::replace(&mut self.down[usize::from(right)], down);
+        match input {
+            _ if before || down => Some(input),
+            Input::Point { x, y, right, .. } => Some(Input::Point { what: Touch::Move, x, y, right }),
+            _ => None,
+        }
+    }
+}
+
+/// A stream of pictures that is open
+struct Open<'a>(&'a Show);
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        let last = {
+            let mut hand = self.0.hand.hold();
+            hand.streams -= 1;
+            hand.streams == 0
+        };
+        if last {
+            self.0.let_go();
+        }
     }
 }
 
@@ -605,16 +685,41 @@ mod tests {
         let test = display(|_| {});
         let post = |body: &[u8]| test.ask("POST", "/input", &test.cookie, body).0;
         assert_eq!(post(br#"[{"type": "btn"}, {"type": "what"}, 7, {"type": "wheel", "deltaY": -3, "x": NaN}]"#), 400);
-        assert_eq!(post(br#"[{"type": "btn"}, {"type": "what"}, 7, {"type": "wheel", "deltaY": -3}]"#), 204);
+        assert_eq!(post(br#"[{"type": "btn", "state": 1}, {"type": "what"}, 7, {"type": "wheel", "deltaY": -3}]"#), 204);
         assert_eq!(post(br#"{"type": "rel", "dx": 2}"#), 204);
         assert_eq!((post(b""), post(b"[]")), (204, 204));
         let got: Vec<Input> = test.inputs.try_iter().collect();
-        assert_eq!(got, [Input::Button { right: false, down: false }, Input::Wheel(-1), Input::Relative { dx: 2.0, dy: 0.0 }]);
+        assert_eq!(got, [Input::Button { right: false, down: true }, Input::Wheel(-1), Input::Relative { dx: 2.0, dy: 0.0 }]);
         let many = serde_json::to_vec(&vec![json!({}); MAX_INPUTS + 1]).unwrap();
         for body in [&b"\xff"[..], b"7", &[b'['; 60_000], &many] {
             assert_eq!(post(body), 400, "{:?}", &body[..1]);
         }
         assert_eq!(post(&vec![b' '; MAX_BODY as usize + 1]), 413);
+    }
+
+    /// It goes away in the middle of a drag, and may also tell twice that it let go.
+    #[test]
+    fn no_button_stays_down() {
+        let test = display(|_| {});
+        let post = |body: &[u8]| assert_eq!(test.ask("POST", "/input", &test.cookie, body).0, 204);
+        let next = || test.inputs.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut sock = test.stream(None);
+        test.hub.publish(picture(b"x"));
+        until(&mut sock, b"--auroraframe\r\n");
+        post(br#"[{"type": "down", "x": 1, "y": 1}, {"type": "btn", "button": 2, "state": 1}]"#);
+        let point = |what| Input::Point { what, x: 1.0, y: 1.0, right: false };
+        assert_eq!([next(), next()], [point(Touch::Down), Input::Button { right: true, down: true }]);
+        drop(sock);
+        // Whether anybody is there shows when something is sent
+        let end = Instant::now() + Duration::from_secs(5);
+        while test.display.show.hand.hold().streams > 0 && Instant::now() < end {
+            test.hub.publish(picture(b"y"));
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!([next(), next()], [false, true].map(|right| Input::Button { right, down: false }));
+        post(br#"[{"type": "up", "x": 1, "y": 1}, {"type": "btn", "button": 2, "state": 0}, {"type": "wheel", "deltaY": 1}]"#);
+        assert_eq!([next(), next()], [point(Touch::Move), Input::Wheel(1)], "nothing is let go twice");
+        assert!(test.inputs.try_recv().is_err());
     }
 
     #[test]

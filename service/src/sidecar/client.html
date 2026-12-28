@@ -98,10 +98,22 @@ async function flushQueue(){
   flushing = true;
   while (queue.length) {
     const events = queue.splice(0, 256);
+    const ctl = new AbortController();
+    const timer = setTimeout(()=>ctl.abort(), 5000);
     try {
       await fetch('/input', {method:'POST', headers:{'Content-Type':'application/json'},
-                             body: JSON.stringify(events), credentials:'same-origin'});
-    } catch (_) {}
+                             body: JSON.stringify(events), credentials:'same-origin', signal: ctl.signal});
+    } catch (_) {
+      // What was done without a connection must not happen all at once later. But no button may stay
+      // down: that it was let go is told again. The computer takes it once.
+      const late = {};
+      for (const e of events.concat(queue)) {
+        if (e.type === 'up' || (e.type === 'btn' && !e.state)) late[e.button === 2 ? 2 : 0] = e;
+      }
+      queue.splice(0, queue.length, ...Object.values(late));
+      await new Promise(done => setTimeout(done, 500));
+    }
+    clearTimeout(timer);
   }
   flushing = false;
 }
@@ -117,6 +129,15 @@ let dragDown = false;
 let tpLast = null;
 let tpMoved = false;
 let twoFingerY = null;
+// A finger that is not told of yet: with a second one it is a gesture and no click.
+let pending = null;
+let pendingTimer = null;
+let pendingAt = null;
+function press(){
+  clearTimeout(pendingTimer);
+  if (pending) enqueue(pending);
+  pending = null;
+}
 
 pad.addEventListener('pointerdown', e=>{
   e.preventDefault();
@@ -125,13 +146,17 @@ pad.addEventListener('pointerdown', e=>{
   activePts.set(e.pointerId, {x: e.clientX, y: e.clientY});
   if (activePts.size === 2) {
     // Two-finger gesture: release any single-finger drag and track vertical scroll.
-    if (dragDown) {
+    tpMoved = true;
+    if (pending) {
+      clearTimeout(pendingTimer);
+      pending = null;
+    } else if (dragDown) {
       // Where the first finger is, not the second one
       const first = activePts.get(primaryId) || {x: e.clientX, y: e.clientY};
       const p = normPos(first.x, first.y);
       enqueue(trackpadMode ? {type:'btn', button:0, state:0} : {type:'up', x:p.x, y:p.y, button:0});
-      dragDown = false;
     }
+    dragDown = false;
     const pts = Array.from(activePts.values());
     twoFingerY = (pts[0].y + pts[1].y) / 2;
     return;
@@ -144,7 +169,10 @@ pad.addEventListener('pointerdown', e=>{
   } else {
     const p = normPos(e.clientX, e.clientY);
     dragDown = true;
-    enqueue({type:'down', x:p.x, y:p.y, pressure:e.pressure||0.5, button:e.button||0, pointerType:e.pointerType});
+    pending = {type:'down', x:p.x, y:p.y, pressure:e.pressure||0.5, button:e.button||0, pointerType:e.pointerType};
+    pendingAt = {x: e.clientX, y: e.clientY};
+    if (e.pointerType === 'touch') pendingTimer = setTimeout(press, 80);
+    else press();
   }
 });
 
@@ -171,6 +199,8 @@ pad.addEventListener('pointermove', e=>{
     enqueue({type:'rel', dx, dy});
   } else {
     if (!dragDown && e.pointerType !== 'pen') return;
+    if (pending && Math.hypot(e.clientX - pendingAt.x, e.clientY - pendingAt.y) < 8) return;
+    press();
     const p = normPos(e.clientX, e.clientY);
     enqueue({type:'move', x:p.x, y:p.y, pressure:e.pressure||0.5, button:e.button||0, pointerType:e.pointerType});
   }
@@ -188,6 +218,7 @@ function endPointer(e){
     }
     tpLast = null;
   } else if (dragDown) {
+    press();
     dragDown = false;
     const p = normPos(e.clientX, e.clientY);
     enqueue({type:'up', x:p.x, y:p.y, pressure:0, button:e.button||0, pointerType:e.pointerType});
