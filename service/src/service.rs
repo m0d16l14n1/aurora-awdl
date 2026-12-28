@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -25,6 +25,9 @@ use crate::{Error, Result};
 const LINGER: Duration = Duration::from_secs(4);
 /// Files that could not be saved are tried again that often: the disk was full, or not there
 const AGAIN: Duration = Duration::from_secs(60);
+/// If they were copied for nothing it takes twice as long every time, up to this: a disk that takes no file so big, or
+/// not that name, would be written to all day long
+const AT_LAST: Duration = Duration::from_secs(24 * 3600);
 
 pub struct Service {
     pub engine: Arc<Engine>,
@@ -85,7 +88,7 @@ impl Service {
         let _ = fs::remove_dir_all(dir.join("outgoing")); // of a version that made copies
 
         let kept: Arc<Mutex<Kept>> = Arc::default();
-        let boxes = Arc::new(Boxes { incoming: incoming.clone(), kept: kept.clone(), known: Mutex::default(), take });
+        let boxes = Arc::new(Boxes { incoming: incoming.clone(), kept: kept.clone(), known: Mutex::default(), turn: Mutex::default(), take });
         let (saving, looking) = (boxes.clone(), boxes.clone());
         options.deliver = Some(Arc::new(move |transfer, files| saving.deliver(transfer, files)));
         options.room = Some(Arc::new(move || looking.room()));
@@ -291,6 +294,8 @@ struct Boxes {
     incoming: PathBuf,
     kept: Arc<Mutex<Kept>>,
     known: Mutex<HashMap<PathBuf, Known>>,
+    /// Those that are tried again go one by one: each may fit alone, and all together fill the disk
+    turn: Mutex<()>,
     /// `User::take`, except in tests
     take: fn(&User, &Path) -> Moved,
 }
@@ -301,6 +306,8 @@ struct Known {
     transfer: String,
     /// It is being saved at this moment
     busy: bool,
+    /// Copied for nothing: not again before then, and how long that was
+    wait: Option<(Instant, Duration)>,
 }
 
 /// A box that nobody else takes until this is dropped
@@ -313,8 +320,12 @@ struct Taking {
 impl Taking {
     fn save(self) -> Moved {
         let mut moved = (self.boxes.take)(&self.owner, &self.at);
+        if moved.in_vain && let Some(this) = self.boxes.known.hold().get_mut(&self.at) {
+            let long = this.wait.map_or(AGAIN, |(_, before)| before * 2).min(AT_LAST);
+            this.wait = Some((Instant::now() + long, long));
+        }
         if let Some(e) = &mut moved.error {
-            *e = format!("{e} (what is left is in {}, and is tried again every minute)", self.at.display());
+            *e = format!("{e} (what is left is in {}, and is tried again later)", self.at.display());
         }
         moved
     }
@@ -349,7 +360,7 @@ impl Boxes {
             let mut known = self.known.hold(); // before anybody else sees the box
             match boxed(&self.incoming, transfer, files) {
                 Ok(at) => {
-                    known.insert(at.clone(), Known { transfer: transfer.into(), busy: true });
+                    known.insert(at.clone(), Known { transfer: transfer.into(), busy: true, wait: None });
                     Taking { boxes: self.clone(), at, owner }
                 }
                 Err(e) => return Moved::failed(e),
@@ -375,17 +386,18 @@ impl Boxes {
     fn save_the_rest(self: &Arc<Self>, engine: &Engine) {
         let Some(owner) = self.owner() else { return };
         for at in boxes(&self.incoming) {
-            let mut files: Vec<String> = fs::read_dir(&at).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into()).collect();
-            files.sort();
             let of = {
                 let mut known = self.known.hold();
                 let this = known.entry(at.clone()).or_default();
-                if std::mem::replace(&mut this.busy, true) {
+                if this.wait.is_some_and(|(until, _)| Instant::now() < until) || std::mem::replace(&mut this.busy, true) {
                     continue;
                 }
                 this.transfer.clone()
             };
             let taking = Taking { boxes: self.clone(), at: at.clone(), owner: owner.clone() };
+            // Not before it is ours: it may just have been saved, and is empty or gone then
+            let mut files: Vec<String> = fs::read_dir(&at).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into()).collect();
+            files.sort();
             if of.is_empty() && files.is_empty() {
                 let _ = fs::remove_dir(&at);
                 continue;
@@ -393,7 +405,11 @@ impl Boxes {
             if of.is_empty() {
                 log::info!("Received before we were stopped, saved now: {}", at.display());
             }
-            let id = engine.recover(Some(&*of).filter(|of| !of.is_empty()), files, move || taking.save());
+            let id = engine.recover(Some(&*of).filter(|of| !of.is_empty()), files, move || {
+                let boxes = taking.boxes.clone();
+                let _turn = boxes.turn.hold();
+                taking.save()
+            });
             if let Some(this) = self.known.hold().get_mut(&at) {
                 this.transfer = id;
             }
@@ -433,6 +449,8 @@ fn boxes(incoming: &Path) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
     use crate::util::TempDir;
 
@@ -475,13 +493,7 @@ mod tests {
 
     /// One that has run before, and was used by `somebody`. Files go to "Downloads" in its folder, if that is there.
     fn service(dir: &Path) -> Service {
-        fs::create_dir_all(dir.join("incoming")).unwrap();
-        fs::write(dir.join("state.json"), json!({"owner": somebody()}).to_string()).unwrap();
-        let options = Options {
-            name: "PC".into(), model: "PC".into(), port: 0, quic: false, quic_port: 0, quiet_start: Duration::ZERO, bluetooth: None, neighbors: false,
-            staging: PathBuf::new(), certificate: None, known: None, deliver: None, room: None, times: Default::default(),
-        };
-        Service::with(Link::new("no-such-one"), options, dir, Box::new(|_, _| {}), |_, from| {
+        service_with(dir, |_, from| {
             let to = from.ancestors().nth(2).unwrap().join("Downloads");
             if !to.exists() {
                 return Moved::failed("there is no Downloads");
@@ -489,7 +501,17 @@ mod tests {
             let moved = crate::mover::move_all(from, &to);
             fs::remove_dir(from).unwrap();
             moved
-        }).unwrap()
+        })
+    }
+
+    fn service_with(dir: &Path, take: fn(&User, &Path) -> Moved) -> Service {
+        fs::create_dir_all(dir.join("incoming")).unwrap();
+        fs::write(dir.join("state.json"), json!({"owner": somebody()}).to_string()).unwrap();
+        let options = Options {
+            name: "PC".into(), model: "PC".into(), port: 0, quic: false, quic_port: 0, quiet_start: Duration::ZERO, bluetooth: None, neighbors: false,
+            staging: PathBuf::new(), certificate: None, known: None, deliver: None, room: None, times: Default::default(),
+        };
+        Service::with(Link::new("no-such-one"), options, dir, Box::new(|_, _| {}), take).unwrap()
     }
 
     #[track_caller]
@@ -539,6 +561,82 @@ mod tests {
         fs::create_dir(dir.path().join("Downloads")).unwrap();
         service.boxes.save_the_rest(&service.engine);
         assert!(at.join("a").exists()); // somebody else has it
+        service.engine.shutdown();
+    }
+
+    #[test]
+    fn what_is_copied_for_nothing_waits_longer() {
+        static TRIES: AtomicUsize = AtomicUsize::new(0);
+        let dir = TempDir::new();
+        fs::create_dir_all(dir.path().join("incoming/t1-0123abcd")).unwrap();
+        fs::write(dir.path().join("incoming/t1-0123abcd/a"), "a").unwrap();
+        let service = service_with(dir.path(), |_, _| {
+            TRIES.fetch_add(1, Ordering::Relaxed);
+            Moved { in_vain: true, ..Moved::failed("the disk takes no file of this size") }
+        });
+        service.begin();
+        for tries in 1..=15 {
+            ended(&service, "failed");
+            assert_eq!(TRIES.load(Ordering::Relaxed), tries);
+            service.boxes.save_the_rest(&service.engine); // much too early
+            ended(&service, "failed");
+            assert_eq!(TRIES.load(Ordering::Relaxed), tries);
+            let mut known = service.boxes.known.hold();
+            let this = known.values_mut().next().unwrap();
+            let long = this.wait.unwrap().1;
+            assert_eq!(long, (AGAIN * (1 << (tries - 1))).min(AT_LAST));
+            this.wait = Some((Instant::now(), long)); // the time is over
+            drop(known);
+            service.boxes.save_the_rest(&service.engine);
+        }
+        service.engine.shutdown();
+    }
+
+    #[test]
+    fn one_after_the_other() {
+        static NOW: AtomicUsize = AtomicUsize::new(0);
+        let dir = TempDir::new();
+        for i in 0..5 {
+            fs::create_dir_all(dir.path().join(format!("incoming/t{i}-0123abcd"))).unwrap();
+            fs::write(dir.path().join(format!("incoming/t{i}-0123abcd/a")), "a").unwrap();
+        }
+        let service = service_with(dir.path(), |_, from| {
+            let others = NOW.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(20));
+            NOW.fetch_sub(1, Ordering::Relaxed);
+            fs::remove_dir_all(from).unwrap();
+            if others == 0 { vec![from.join("a")].into() } else { Moved::failed("two at once") }
+        });
+        service.begin();
+        for _ in 0..500 {
+            if service.boxes.known.hold().is_empty() && !service.engine.busy() { break }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let states: Vec<Value> = service.engine.transfers().iter().map(|t| t["state"].clone()).collect();
+        assert_eq!(states, vec!["done"; 5]);
+        service.engine.shutdown();
+    }
+
+    #[test]
+    fn a_box_that_is_saved_meanwhile_is_no_other_transfer() {
+        let dir = TempDir::new();
+        fs::create_dir_all(dir.path().join("Downloads")).unwrap();
+        let service = Arc::new(service(dir.path()));
+        service.begin();
+        let end = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let looking = std::thread::spawn({
+            let (service, end) = (service.clone(), end.clone());
+            move || while !end.load(Ordering::Relaxed) { service.boxes.save_the_rest(&service.engine) }
+        });
+        for i in 0..2000 {
+            let file = dir.path().join(format!("incoming/{i}"));
+            fs::write(&file, "").unwrap();
+            assert_eq!(service.boxes.deliver("t1", &[file]).error, None);
+        }
+        end.store(true, Ordering::Relaxed);
+        looking.join().unwrap();
+        assert_eq!(service.engine.transfers(), [Value::Null; 0]);
+        assert!(service.boxes.known.hold().is_empty());
         service.engine.shutdown();
     }
 

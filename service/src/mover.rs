@@ -20,29 +20,32 @@ pub struct Moved {
     pub files: Vec<PathBuf>,
     /// Why some of them, or all, are still where they were
     pub error: Option<String>,
+    /// Something was copied to the other disk, and all of that for nothing
+    pub in_vain: bool,
 }
 
 impl Moved {
     pub fn failed(why: impl ToString) -> Moved {
-        Moved { files: Vec::new(), error: Some(why.to_string()) }
+        Moved { error: Some(why.to_string()), ..Moved::default() }
     }
 
     /// For another process
     pub fn to_json(&self) -> Value {
-        json!({"files": self.files, "error": self.error})
+        json!({"files": self.files, "error": self.error, "in_vain": self.in_vain})
     }
 
     pub fn from_json(v: &Value) -> Moved {
         Moved {
             files: v["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(PathBuf::from)).collect(),
             error: v["error"].as_str().map(String::from),
+            in_vain: v["in_vain"] == true,
         }
     }
 }
 
 impl From<Vec<PathBuf>> for Moved {
     fn from(files: Vec<PathBuf>) -> Moved {
-        Moved { files, error: None }
+        Moved { files, ..Moved::default() }
     }
 }
 
@@ -58,7 +61,7 @@ pub fn move_all(from: &Path, downloads: &Path) -> Moved {
         Ok(mut all) => {
             all.sort();
             for path in all {
-                match move_one(&path, downloads, &part) {
+                match move_one(&path, downloads, &part, &mut moved.in_vain) {
                     Ok(now) => moved.files.push(now),
                     Err(e) => failed(e),
                 }
@@ -69,7 +72,7 @@ pub fn move_all(from: &Path, downloads: &Path) -> Moved {
     moved
 }
 
-fn move_one(path: &Path, downloads: &Path, part: &Path) -> Result<PathBuf> {
+fn move_one(path: &Path, downloads: &Path, part: &Path, in_vain: &mut bool) -> Result<PathBuf> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     match place(path, downloads, &name) {
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
@@ -84,6 +87,7 @@ fn move_one(path: &Path, downloads: &Path, part: &Path) -> Result<PathBuf> {
     }
     let placed = copy(path, part).and_then(|()| place(part, downloads, &name));
     if placed.is_err() {
+        *in_vain = true;
         let _ = remove(part);
     } else if let Err(e) = remove(path) {
         log::warn!("{}: {e}", path.display()); // it has arrived all the same
@@ -221,7 +225,7 @@ mod tests {
             for name in ["a.tar.gz", ".hidden", "no ending", "folder/sub/x"] {
                 fs::write(from.join(name), round).unwrap();
             }
-            let Moved { files: at, error: None } = move_all(&from, &to) else { panic!("not everything was moved") };
+            let Moved { files: at, error: None, .. } = move_all(&from, &to) else { panic!("not everything was moved") };
             assert_eq!(at.len(), 4);
             assert!(at.iter().all(|p| p.exists()));
             assert_eq!(fs::read_to_string(at.iter().find(|p| p.to_string_lossy().contains("a.tar")).unwrap()).unwrap(), round);

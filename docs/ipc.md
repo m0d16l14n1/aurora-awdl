@@ -71,7 +71,7 @@ when nobody answered, `gone` when the sender gave up), `TransferChanged [transfe
   `expires_in` (seconds).
 - **transfer**: `id`, `direction` (`in`, `out`), `peer`, `peer_id`, `files` (names), `state` (`waiting`, `sending`, `receiving`, `done`,
   `declined`, `cancelled`, `failed`), `done` and `total` (bytes), `error`, `paths` (where received files are). Received files that could
-  not all be saved make it `failed`, with those that were in `paths`; the rest is tried again every minute, and it may still become `done`.
+  not all be saved make it `failed`, with those that were in `paths`; the rest is tried again later, and it may still become `done`.
 - **trusted device**: `id`, `name`, `model`, `auto_accept`.
 
 ## Trying it

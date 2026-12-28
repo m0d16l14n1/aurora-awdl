@@ -589,7 +589,7 @@ fn files_of_an_earlier_run() {
 #[test]
 fn files_that_are_saved_bit_by_bit() {
     let air = air();
-    let full = |files: &[&str]| Moved { files: files.iter().map(PathBuf::from).collect(), error: Some("the disk is full".into()) };
+    let full = |files: &[&str]| Moved { files: files.iter().map(PathBuf::from).collect(), ..Moved::failed("the disk is full") };
     let id = air.recover(None, vec!["a".into(), "b".into()], move || full(&[]));
     assert_eq!(air.ended(&id)["error"], "could not save the files: the disk is full");
     let told = |n| wait_until("the news", || air.told("TransferChanged").len() == n);
@@ -599,7 +599,10 @@ fn files_that_are_saved_bit_by_bit() {
         wait_until("another try", || air.engine.state.hold().saving == 0);
     };
     again(&[]);
+    air.recover(Some(&id), vec![], || Moved::failed("the disk is full, in other words"));
+    wait_until("another try", || air.engine.state.hold().saving == 0);
     told(2); // nothing new
+    assert_eq!(air.transfer(&id)["error"], "could not save the files: the disk is full, in other words");
     again(&["/there/a"]);
     told(3);
     let t = air.transfer(&id);

@@ -1029,12 +1029,15 @@ impl Engine {
             0 => format!("could not save the files: {e}"),
             n => format!("could not save all the files, only {n} of them: {e}"),
         };
-        if t.stage == Stage::Failed && t.error == why {
-            return; // tried again, and nothing is new
+        // Tried again, and still nothing: that is no news, though the words may be others (how much room there is)
+        let news = t.stage != Stage::Failed || !moved.files.is_empty();
+        if news {
+            log::warn!("Saving the files of {id}: {why}");
         }
-        log::warn!("Saving the files of {id}: {why}");
         t.now(Stage::Failed, why);
-        self.tell_transfer(t);
+        if news {
+            self.tell_transfer(t);
+        }
     }
 
     fn arrived(&self, t: &mut Transfer, paths: &[PathBuf]) {
