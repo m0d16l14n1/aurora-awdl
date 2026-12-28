@@ -4,6 +4,7 @@
 //! It comes as an archive of objects that point at each other. Up to some 10 KB the contents are in it. For
 //! more there is only a note where to fetch them (`elsewhere`), in the place where the contents would be.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 
 use sha2::{Digest, Sha256};
@@ -13,6 +14,8 @@ use crate::{Error, Result};
 
 /// All types of all things together. What people copy has some tens; the archive can point many times at one list.
 const MAX_KINDS: usize = 4096;
+/// Entries looked at and bytes copied while one archive is read, its contents aside: a few KB can stand for much more
+const MAX_STEPS: usize = 4 << 20;
 
 /// One type a thing can be had in
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -36,22 +39,31 @@ pub struct Pasteboard {
     pub elsewhere: bool,
 }
 
-pub(super) struct Archive<'a>(&'a [Plist]);
+pub(super) struct Archive<'a> {
+    objects: &'a [Plist],
+    /// The steps there may still be. With none left everything looks empty.
+    left: Cell<usize>,
+}
 
 impl<'a> Archive<'a> {
     /// The archive, and the object that everything else hangs on
     pub(super) fn open(archive: &'a Plist) -> Result<(Archive<'a>, &'a Plist)> {
         let bad = || Error::bad("an archive in a form we do not know");
-        let objects = Archive(archive.get("$objects").ok_or_else(bad)?.array());
+        let objects = Archive { objects: archive.get("$objects").ok_or_else(bad)?.array(), left: Cell::new(MAX_STEPS) };
         let root = objects.at(archive.get("$top").and_then(|t| t.get("root")).ok_or_else(bad)?);
         Ok((objects, root))
+    }
+
+    fn pay(&self, steps: usize) -> bool {
+        self.left.set(self.left.get().saturating_sub(steps));
+        self.left.get() > 0
     }
 
     /// The object itself, where this only points at it
     fn at(&self, mut v: &'a Plist) -> &'a Plist {
         for _ in 0..8 {
             match v {
-                Plist::Uid(n) => v = usize::try_from(*n).ok().and_then(|n| self.0.get(n)).unwrap_or(&Plist::Null),
+                Plist::Uid(n) => v = usize::try_from(*n).ok().and_then(|n| self.objects.get(n)).unwrap_or(&Plist::Null),
                 Plist::Text(t) if t == "$null" => return &Plist::Null,
                 _ => return v,
             }
@@ -60,21 +72,27 @@ impl<'a> Archive<'a> {
     }
 
     fn get(&self, v: &'a Plist, key: &str) -> &'a Plist {
-        v.get(key).map_or(&Plist::Null, |v| self.at(v))
+        let steps = if let Plist::Dict(d) = v { d.len() } else { 0 };
+        if self.pay(steps) { v.get(key).map_or(&Plist::Null, |v| self.at(v)) } else { &Plist::Null }
     }
 
     fn list(&self, v: &'a Plist) -> Vec<&'a Plist> {
         let items = if let Plist::Dict(_) = v { self.get(v, "NS.objects") } else { v };
-        items.array().iter().map(|v| self.at(v)).collect()
+        let items = Some(items.array()).filter(|i| self.pay(i.len())).unwrap_or_default();
+        items.iter().map(|v| self.at(v)).collect()
     }
 
     /// A dictionary, or the object that stands for one
     pub(super) fn entries(&self, v: &'a Plist) -> Vec<(&'a str, &'a Plist)> {
-        if v.get("NS.keys").is_some() {
-            let keys = self.list(self.get(v, "NS.keys"));
+        let keys = self.get(v, "NS.keys");
+        if *keys != Plist::Null {
+            let keys = self.list(keys);
             return keys.iter().map(|k| k.text().unwrap_or_default()).zip(self.list(v)).collect();
         }
         let Plist::Dict(d) = v else { return Vec::new() };
+        if !self.pay(d.len()) {
+            return Vec::new();
+        }
         d.iter().filter(|(k, _)| k != "$class").map(|(k, v)| (k.as_str(), self.at(v))).collect()
     }
 
@@ -104,13 +122,17 @@ impl Pasteboard {
             let kinds = objects.entries(objects.get(item, "UASharedPasteboardItemInfoTypesKey"));
             left = left.checked_sub(kinds.len().max(1)).ok_or_else(|| Error::bad("a clipboard with too many types"))?;
             items.push(kinds.into_iter().filter_map(|(uti, kind)| Some(Kind {
-                uti: uti.into(),
+                uti: if objects.pay(uti.len()) { uti.into() } else { return None },
                 offset: objects.number(kind, "UASharedPasteboardTypeInfoOffsetKey")?,
                 size: objects.number(kind, "UASharedPasteboardTypeInfoSizeKey")?,
                 preferred: objects.number(kind, "UASharedPasteboardTypeInfoPrefRepKey") != Some(0),
                 file: *objects.get(kind, "UASharedPasteboardTypeInfoDataFileKey") != Plist::Null,
-                uuid: objects.get(objects.get(kind, "UASharedPasteboardTypeInfoUUIDKey"), "NS.uuidbytes").data().unwrap_or_default().into(),
+                uuid: objects.get(objects.get(kind, "UASharedPasteboardTypeInfoUUIDKey"), "NS.uuidbytes").data()
+                    .filter(|id| objects.pay(id.len())).unwrap_or_default().into(),
             })).collect());
+        }
+        if objects.left.get() == 0 {
+            return Err(Error::bad("a clipboard with too much in it"));
         }
         Ok(Pasteboard { items, elsewhere: extra.is_some_and(|e| size > e.len()), contents: extra.unwrap_or_default().into(), size })
     }
@@ -181,17 +203,23 @@ mod tests {
     use crate::plist::dict;
     use std::time::Instant;
 
-    /// `things` that all point at the same list of `kinds` types
-    fn archive(things: usize, kinds: usize) -> Vec<u8> {
-        let kind = dict([("UASharedPasteboardTypeInfoOffsetKey", Plist::Int(0)), ("UASharedPasteboardTypeInfoSizeKey", Plist::Int(100_000))]);
-        let types = Plist::Dict((0..kinds).map(|n| (format!("type.{n}"), Plist::Uid(3))).collect());
+    /// `things` that all point at the same list of types; `more` are the objects from number 3 on
+    fn board(things: usize, types: Plist, more: Vec<Plist>) -> Vec<u8> {
         let info = dict([("UASharedPasteboardInfoItemsKey", Plist::Array(vec![Plist::Uid(2); things])),
                          ("UASharedPasteboardInfoDataSizeKey", Plist::Int(100_000))]);
         let root = dict([("UASharedPasteboardInfoWrapperPBInfoKey", info),
                          ("UASharedPasteboardInfoWrapperExtraDataKey", Plist::Data(vec![1; 100_000]))]);
         let item = dict([("UASharedPasteboardItemInfoTypesKey", types)]);
-        dict([("$objects", Plist::Array(vec![Plist::Text("$null".into()), root, item, kind])), ("$top", dict([("root", Plist::Uid(1))]))])
-            .to_binary()
+        let objects = [vec![Plist::Text("$null".into()), root, item], more].concat();
+        dict([("$objects", Plist::Array(objects)), ("$top", dict([("root", Plist::Uid(1))]))]).to_binary()
+    }
+
+    fn kind() -> Plist {
+        dict([("UASharedPasteboardTypeInfoOffsetKey", Plist::Int(0)), ("UASharedPasteboardTypeInfoSizeKey", Plist::Int(100_000))])
+    }
+
+    fn archive(things: usize, kinds: usize) -> Vec<u8> {
+        board(things, Plist::Dict((0..kinds).map(|n| (format!("type.{n}"), Plist::Uid(3))).collect()), vec![kind()])
     }
 
     #[test]
@@ -207,6 +235,30 @@ mod tests {
         assert_eq!(pb.generation(), before);
         pb.contents[3_999_999] = 2;
         assert_ne!(pb.generation(), before);
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn little_that_stands_for_much() {
+        let start = Instant::now();
+        let types = |keys: Plist, objects: Vec<Plist>| dict([("NS.keys", keys), ("NS.objects", Plist::Array(objects))]);
+        let same = |n: usize, at: u64| Plist::Array(vec![Plist::Uid(at); n]);
+        let few = types(same(2, 4), vec![Plist::Uid(3); 2]);
+        assert_eq!(Pasteboard::read(&board(2, few, vec![kind(), "public.text".into()])).unwrap().items[1][1].uti, "public.text");
+        // One long name for every type
+        let long = types(same(2000, 4), vec![Plist::Uid(3); 2000]);
+        assert!(Pasteboard::read(&board(1, long, vec![kind(), "x".repeat(50_000).into()])).is_err());
+        // Many names, and nothing that has them
+        assert!(Pasteboard::read(&board(500, types(Plist::Uid(3), Vec::new()), vec![same(100_000, 0)])).is_err());
+        // A type with much in it that nobody asks for
+        let Plist::Dict(mut large) = kind() else { unreachable!() };
+        large.splice(..0, (0..20_000).map(|n| (n.to_string(), Plist::Null)));
+        let all = types(same(2000, 4), vec![Plist::Uid(3); 2000]);
+        assert!(Pasteboard::read(&board(1, all, vec![Plist::Dict(large), "x".into()])).is_err());
+        // The same without anything we ask for
+        let other = Plist::Dict((0..20_000).map(|n| (n.to_string(), Plist::Null)).collect());
+        let all = types(same(2000, 4), vec![Plist::Uid(3); 2000]);
+        assert!(Pasteboard::read(&board(1, all, vec![other, "x".into()])).is_err());
         assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 }
