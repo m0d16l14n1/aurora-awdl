@@ -81,6 +81,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Wanted>, Str
                 return Ok(None);
             }
             "--" => words.extend(args.by_ref()),
+            "-v" | "--verbose" => return Err(format!("{name} is gone: the service writes the log, and aurora-awdld has the option")),
+            "--direct" => return Err("--direct is gone: everything goes through the service now".into()),
+            "receive" if words.is_empty() => return Err("receive is gone: the service receives while AWDL is on (“aurora-awdl on”), from whom the AWDL window says".into()),
             _ if name.starts_with('-') && name.len() > 1 => return Err(format!("There is no option {name}")),
             _ => words.push(arg.clone()),
         }
@@ -211,6 +214,10 @@ mod tests {
         for line in ["", "-i", "fly", "send", "send a --text b", "on now", "discover -t soon", "discover -t -1", "discover -t inf", "status --to Anna",
                      "send a --fast", "--fast=1 send a"] {
             assert!(said(line).is_err(), "{line}");
+        }
+        // Of the version before this one
+        for line in ["receive", "receive --dir x", "-v status", "--verbose on", "send --direct a"] {
+            assert!(said(line).unwrap_err().contains(" is gone: "), "{line}");
         }
     }
 }
