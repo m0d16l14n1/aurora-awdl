@@ -8,7 +8,9 @@ pipe. The methods, signals and fields are the same; this page describes the pipe
 
 - Name: `\\.\pipe\org.aurora.Awdl1`, byte mode. Make it with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so that no other
   program can have taken the name before, and with `PIPE_REJECT_REMOTE_CLIENTS`.
-- Access: the users who are signed in at this computer, SYSTEM and administrators.
+- Access: the users who are signed in at this computer, SYSTEM and administrators. Users have the rights `0x12019b`: reading
+  and writing, but not `FILE_CREATE_PIPE_INSTANCE`, which would be to answer in the service's place. `GENERIC_WRITE` includes
+  that one, so a program has to ask for these rights by number.
 - A message is one line of JSON in UTF-8, ended by `\n`. A line can be up to 16 MiB long.
 - Each call has a connection of its own. So do the events.
 
