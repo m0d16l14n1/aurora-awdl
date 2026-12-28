@@ -43,7 +43,7 @@ use crate::tlv;
 use crate::trust::{Trust, TrustStore, TrustedDevice, own_sender_id};
 use crate::unheard::{Cure, Unheard};
 use crate::upload::{Cancel, PART_PREFIX, Receiver, Started, UploadGrants, peer_key};
-use crate::util::{Event, Lock, base64, boot_id, sha256, sha256_hex, since_boot, slept, unix_time};
+use crate::util::{Event, Lock, base64, boot_id, sha256, sha256_hex, since_boot, slept, unix_time, unless_it_panics};
 use crate::{Error, Result};
 
 /// A device not heard from for this long leaves the list. One that says goodbye leaves at once; this is for
@@ -721,7 +721,7 @@ impl Engine {
         if cancel.is_set() {
             return true; // another start may be running already: leave it alone
         }
-        let error = match self.bring_up(cancel) {
+        let error = match unless_it_panics(|| self.bring_up(cancel)) {
             Err(e) => e,
             Ok(on) => {
                 let mut s = self.state.hold();
@@ -1068,7 +1068,7 @@ impl Engine {
         s.saving += 1;
         let transfer = id.to_string();
         let run = move |me: &Engine| {
-            let result = job();
+            let result = unless_it_panics(|| Ok(job())).unwrap_or_else(Moved::failed);
             let mut s = me.state.hold();
             me.now_saved(&mut s, &transfer, result);
         };
@@ -1130,7 +1130,7 @@ impl Engine {
             let (Some(peer), Some(on)) = (s.peers.get(id), &s.on) else { return };
             (SocketAddrV6::new(peer.ipv6, peer.port, 0, on.interface.index), self.as_sender(&s))
         };
-        let reply = Client { link: Https::new(to, Duration::from_secs(5)), sender }.discover();
+        let reply = unless_it_panics(|| Client { link: Https::new(to, Duration::from_secs(5)), sender }.discover());
         let mut s = self.state.hold();
         let Some(peer) = s.peers.get_mut(id) else { return };
         peer.resolving = false;
@@ -1685,19 +1685,24 @@ struct Sending {
 
 impl Sending {
     fn run(mut self, engine: &Engine, peer: Peer) {
-        engine.know(peer.ipv6);
-        let result = self.over_any(engine, peer);
+        let result = unless_it_panics(|| {
+            engine.know(peer.ipv6);
+            self.over_any(engine, peer)
+        });
         let cancelled = self.cancelled.is_set();
-        engine.change(&self.id, |t| match result {
-            Ok(()) => {
-                t.done = t.total;
-                t.now(Stage::Done, "");
-            }
-            Err(_) if cancelled => t.now(Stage::Cancelled, ""),
-            Err(Error::Declined) => t.now(Stage::Declined, ""),
-            Err(e) => {
-                log::warn!("Sending {} to {} failed: {e}", t.id, t.peer);
-                t.now(Stage::Failed, self.explain(&e, t));
+        engine.change(&self.id, |t| {
+            t.stop = None;
+            match result {
+                Ok(()) => {
+                    t.done = t.total;
+                    t.now(Stage::Done, "");
+                }
+                Err(_) if cancelled => t.now(Stage::Cancelled, ""),
+                Err(Error::Declined) => t.now(Stage::Declined, ""),
+                Err(e) => {
+                    log::warn!("Sending {} to {} failed: {e}", t.id, t.peer);
+                    t.now(Stage::Failed, self.explain(&e, t));
+                }
             }
         });
     }

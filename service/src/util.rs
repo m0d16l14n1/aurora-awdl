@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Small things several modules need.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -198,6 +199,11 @@ impl<T> Lock<T> for Mutex<T> {
     fn hold(&self) -> MutexGuard<'_, T> {
         self.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// What this job gives. A panic in it is an error like others, so that whoever waits for the job hears of its end.
+pub fn unless_it_panics<T>(job: impl FnOnce() -> crate::Result<T>) -> crate::Result<T> {
+    catch_unwind(AssertUnwindSafe(job)).unwrap_or_else(|_| Err(crate::Error::bad("AWDL sharing has a bug here (its log says where)")))
 }
 
 /// Something that happens once, and that threads can wait for
