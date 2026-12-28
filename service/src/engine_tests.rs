@@ -106,7 +106,7 @@ fn air_with(change: impl FnOnce(&mut Options)) -> Air {
     let mut options = Options {
         name: "Air".into(), model: "MacBookAir".into(), port: 0, quic: false, quic_port: 0, quiet_start: Duration::ZERO,
         bluetooth: None, neighbors: false, staging: dir.path().join("in"), certificate: Some(dir.path().join("tls")),
-        known: Some(dir.path().join("known.json")), deliver: None,
+        known: Some(dir.path().join("known.json")), deliver: None, room: None,
         times: Times {
             ask: Duration::from_secs(5), refused_for: Duration::from_secs(5), refused_again: Duration::from_millis(20),
             retry: [100, 100, 30_000].map(Duration::from_millis).into(), link_check: Duration::from_secs(3600),
@@ -216,7 +216,7 @@ impl Air {
         let grant = self.grants.take("fe80::1", &[]).unwrap();
         assert_eq!(grant.id, id);
         self.started(Started { id: "u", remote: "fe80::1", total: 0, cancel: Arc::new(|| {}), ask: &grant.id });
-        let dir = self.options.staging.canonicalize().unwrap();
+        let dir = &self.options.staging;
         let files: Vec<PathBuf> = names.iter().map(|name| {
             let link = name.ends_with(".webloc");
             std::fs::write(dir.join(name), if link { plist::webloc(&format!("https://{name}.example")).unwrap() } else { b"x".into() }).unwrap();
@@ -619,7 +619,7 @@ fn it_waits_for_what_is_being_saved() {
     let wait = go.clone();
     let air = air_with(|o| o.deliver = Some(Arc::new(move |_, files| {
         wait.wait(A_WHILE);
-        Ok(files.to_vec())
+        files.to_vec().into()
     })));
     air.turn_on();
     air.set_receive_mode("everyone", 0).unwrap();
@@ -640,10 +640,69 @@ fn it_waits_for_what_is_being_saved() {
 #[test]
 fn files_of_an_earlier_run() {
     let air = air();
-    let good = air.recover(vec!["a".into()], || Ok(vec!["/there/a".into()]));
-    let bad = air.recover(vec!["b".into()], || Err(Error::bad("the disk is full")));
+    let good = air.recover(None, vec!["a".into()], || vec!["/there/a".into()].into());
+    let bad = air.recover(None, vec!["b".into()], || Moved::failed("the disk is full"));
     assert_eq!(air.ended(&good)["paths"], json!(["/there/a"]));
     assert_eq!(air.ended(&bad)["error"], "could not save the files: the disk is full");
+}
+
+#[test]
+fn files_that_are_saved_bit_by_bit() {
+    let air = air();
+    let full = |files: &[&str]| Moved { files: files.iter().map(PathBuf::from).collect(), ..Moved::failed("the disk is full") };
+    let id = air.recover(None, vec!["a".into(), "b".into()], move || full(&[]));
+    assert_eq!(air.ended(&id)["error"], "could not save the files: the disk is full");
+    let told = |n| wait_until("the news", || air.told("TransferChanged").len() == n);
+    told(2); // that it came, and that it failed
+    let again = |files: &'static [&str]| {
+        assert_eq!(air.recover(Some(&id), vec![], move || full(files)), id);
+        wait_until("another try", || air.engine.state.hold().saving == 0);
+    };
+    again(&[]);
+    air.recover(Some(&id), vec![], || Moved::failed("the disk is full, in other words"));
+    wait_until("another try", || air.engine.state.hold().saving == 0);
+    told(2); // nothing new
+    assert_eq!(air.transfer(&id)["error"], "could not save the files: the disk is full, in other words");
+    again(&["/there/a"]);
+    told(3);
+    let t = air.transfer(&id);
+    assert_eq!((&t["state"], &t["paths"]), (&"failed".into(), &json!(["/there/a"])));
+    assert_eq!(t["error"], "could not save all the files, only 1 of them: the disk is full");
+    air.recover(Some(&id), vec![], || vec!["/there/b".into()].into());
+    told(4);
+    let t = air.transfer(&id);
+    assert_eq!((&t["state"], &t["error"], &t["paths"]), (&"done".into(), &"".into(), &json!(["/there/a", "/there/b"])));
+    // One that is no longer in the list
+    air.clear_finished();
+    air.recover(Some(&id), vec![], move || full(&[]));
+    wait_until("another try", || air.engine.state.hold().saving == 0);
+    assert!(air.transfers().is_empty());
+}
+
+#[test]
+#[cfg(unix)]
+fn names_of_what_came_through_a_link() {
+    let place = TempDir::new();
+    std::os::unix::fs::symlink("elsewhere", place.path().join("in")).unwrap();
+    std::fs::create_dir(place.path().join("elsewhere")).unwrap();
+    let air = air_with(|o| o.staging = place.path().join("in"));
+    air.turn_on();
+    air.set_receive_mode("everyone", 0).unwrap();
+    let asking = air.asked(|o| o.files = vec![json!({"FileName": "IMG_1.HEIC"})]);
+    air.say(true);
+    asking.join().unwrap();
+    assert_eq!(air.last()["files"], json!(["IMG_1.HEIC"]));
+    assert_eq!(air.upload(&["IMG_1.JPG"])["files"], json!(["IMG_1.JPG"])); // the sender made another file of it
+}
+
+#[test]
+fn a_request_that_is_too_long() {
+    let long = "x".repeat(1 << 20);
+    let offer = http::Offer {
+        sender: long.clone(), model: long.clone(), sender_id: long.clone(), files: vec![json!({"FileName": long, "FileType": long})],
+        ..http::Offer::default()
+    };
+    assert!(shown_offer("o1", &offer, false).to_string().len() < 2000);
 }
 
 #[test]
@@ -680,9 +739,12 @@ fn a_device_with_an_odd_name_for_itself() {
 
 // ------------------------------------------------------------------------------------------------ sending
 
-/// Nothing listens there
-fn closed_port() -> u16 {
-    std::net::TcpListener::bind("[::1]:0").unwrap().local_addr().unwrap().port()
+/// Nothing listens there, and nobody else gets that port as long as the socket is there.
+fn closed_port() -> (socket2::Socket, u16) {
+    let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None).unwrap();
+    socket.bind(&"[::1]:0".parse::<std::net::SocketAddr>().unwrap().into()).unwrap();
+    let port = socket.local_addr().unwrap().as_socket_ipv6().unwrap().port();
+    (socket, port)
 }
 
 fn answers_with(air: &Air, yes: bool) -> std::thread::JoinHandle<()> {
@@ -695,7 +757,14 @@ fn answers_with(air: &Air, yes: bool) -> std::thread::JoinHandle<()> {
 
 /// One that takes files, and the port it does that on
 fn receiver() -> (Air, u16) {
-    let air = air_with(|o| o.name = "Phone".into());
+    receiver_with(|_| {})
+}
+
+fn receiver_with(change: impl FnOnce(&mut Options)) -> (Air, u16) {
+    let air = air_with(|o| {
+        o.name = "Phone".into();
+        change(o);
+    });
     air.turn_on();
     air.set_receive_mode("everyone", 0).unwrap();
     let port = air.engine.state.hold().on.as_ref().unwrap().https.port();
@@ -795,6 +864,21 @@ fn many_shares_over_http3() {
 }
 
 #[test]
+fn more_than_downloads_has_room_for() {
+    let ((phone, port), air) = (receiver_with(|o| o.room = Some(Arc::new(|| Some(299_999)))), air());
+    air.turn_on();
+    let answer = answers_with(&phone, true);
+    let t = air.ended(&air.send_to(port));
+    answer.join().unwrap();
+    assert_eq!(t["state"], "failed");
+    assert_eq!(t["error"], "The other device has not enough free space");
+    let got = phone.ended(phone.last()["id"].as_str().unwrap());
+    assert_eq!(got["state"], "failed");
+    assert!(got["error"].as_str().unwrap().starts_with("not enough disk space"), "{got}");
+    assert_eq!(std::fs::read_dir(&phone.options.staging).unwrap().count(), 0);
+}
+
+#[test]
 fn it_says_no() {
     let ((phone, port), air) = (receiver(), air());
     air.turn_on();
@@ -809,7 +893,8 @@ fn a_phone_that_is_still_waking_up() {
     // It is in the list, but refuses connections until its receiver runs, on another port here
     let ((phone_air, port), air) = (receiver(), air());
     air.turn_on();
-    let id = air.send_to(closed_port());
+    let (_socket, closed) = closed_port();
+    let id = air.send_to(closed);
     std::thread::sleep(Duration::from_millis(100));
     air.peer_gone("abc");
     Listener::peer(&**air, &phone("abc", "::1", port));
@@ -822,7 +907,8 @@ fn a_phone_that_is_still_waking_up() {
 fn a_phone_that_keeps_refusing() {
     let air = air_with(|o| o.times.refused_for = Duration::from_millis(200));
     air.turn_on();
-    let t = air.ended(&air.send_to(closed_port()));
+    let (_socket, port) = closed_port();
+    let t = air.ended(&air.send_to(port));
     assert_eq!(t["state"], "failed");
     assert!(t["error"].as_str().unwrap().contains("Everyone for 10 Minutes"), "{t}");
 }
@@ -832,7 +918,8 @@ fn cancel_and_off_while_a_phone_refuses() {
     for off in [false, true] {
         let air = air_with(|o| (o.times.refused_for, o.times.refused_again) = (A_WHILE, A_WHILE));
         air.turn_on();
-        let id = air.send_to(closed_port());
+        let (_socket, port) = closed_port();
+        let id = air.send_to(port);
         std::thread::sleep(Duration::from_millis(100));
         let began = Instant::now();
         if off { air.set_enabled(false) } else { assert!(air.cancel(&id)) }

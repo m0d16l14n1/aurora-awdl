@@ -44,7 +44,7 @@ impl Setup {
 
 /// We are also the child process that puts files into somebody's Downloads.
 pub fn other_job(args: &[String]) -> Option<ExitCode> {
-    (args.first()? == user::MOVE).then(|| match user::move_as_user(&args[1..]) {
+    Some(match user::as_user(args)? {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");

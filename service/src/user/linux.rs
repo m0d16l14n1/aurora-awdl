@@ -2,20 +2,24 @@
 //! A user is a number here, and the moving is done by a child process that has become that user.
 
 use std::ffi::{CStr, CString, OsStr, OsString};
+use std::fs::File;
 use std::io;
+use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::lchown;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, lchown};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
-use crate::mover;
+use crate::mover::{self, Moved};
 use crate::{Error, Result};
 
-/// The service's first argument when it is that child process
-pub const MOVE: &str = "--move-to-downloads";
+/// The service's first argument when it is that child process: move what is in a folder,
+const MOVE: &str = "--move-to-downloads";
+/// or say how much there is room for. The standard input is a file on the disk that things would come from.
+const ROOM: &str = "--room-in-downloads";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct User(u32);
@@ -40,15 +44,34 @@ impl User {
         self.0.into()
     }
 
-    pub(super) fn move_all(&self, from: &Path) -> Result<Vec<PathBuf>> {
+    pub(super) fn move_all(&self, from: &Path) -> Result<Moved> {
         let account = account(self.0)?;
-        give(from, self.0, account.group)?;
-        let groups = groups(&account);
+        match std::fs::symlink_metadata(from)?.uid() {
+            // Tried before. What the user can change by now must not lead us, who may do anything, somewhere else.
+            owner if owner == self.0 => {}
+            // SAFETY: a plain system call
+            owner if owner == unsafe { libc::geteuid() } => give(from, self.0, account.group)?,
+            _ => return Err(Error::bad("These files were given to another user")),
+        }
+        Ok(Moved::from_json(&self.child(&account, MOVE, Some(from), Stdio::null())?))
+    }
+
+    /// How many bytes may arrive in this folder of the service's so that they can be moved to the user's Downloads,
+    /// too. None: as many as there is room for in here.
+    pub fn room(&self, from: &Path) -> Result<Option<u64>> {
+        let sample = File::options().read(true).write(true).custom_flags(libc::O_TMPFILE).mode(0o600).open(from)?;
+        sample.write_all_at(&[7; 4096], 0)?;
+        Ok(self.child(&account(self.0)?, ROOM, None, sample.into())?.as_u64())
+    }
+
+    /// Do one of our jobs as this user; returns what it said.
+    fn child(&self, account: &Account, job: &str, arg: Option<&Path>, input: Stdio) -> Result<Value> {
+        let groups = groups(account);
         let (uid, group) = (self.0, account.group);
         let user = OsStr::from_bytes(account.name.as_bytes());
         let mut child = Command::new("/proc/self/exe"); // also after an update has put another file in its place
-        child.arg(MOVE).arg(from).env_clear().env("HOME", &account.home).env("USER", user).env("PATH", "/usr/bin:/bin");
-        child.current_dir("/").stdin(Stdio::null());
+        child.arg(job).args(arg).env_clear().env("HOME", &account.home).env("USER", user).env("PATH", "/usr/bin:/bin");
+        child.current_dir("/").stdin(input);
         // SAFETY: nothing but system calls between fork and exec, and `groups` was made before
         unsafe {
             child.pre_exec(move || {
@@ -65,15 +88,21 @@ impl User {
     }
 }
 
-/// What the child process does. `args` are those after MOVE.
-pub fn move_as_user(args: &[String]) -> Result<()> {
-    let [from] = args else { return Err(Error::bad("one folder is needed")) };
+/// What the child process does. None: these are not the arguments of one.
+pub fn as_user(args: &[String]) -> Option<Result<()>> {
+    let (job, rest) = args.split_first()?;
+    let answer = match (job.as_str(), rest) {
+        (MOVE, [from]) => downloads_of_user().map(|to| mover::move_all(Path::new(from), &to).to_json()),
+        (ROOM, []) => downloads_of_user().and_then(|to| Ok(mover::room(&io::stdin().as_fd().try_clone_to_owned()?.into(), &to)?.into())),
+        _ => return None,
+    };
+    Some(answer.map(|answer| println!("{answer}")))
+}
+
+fn downloads_of_user() -> Result<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute()).ok_or_else(|| Error::bad("The user has no home folder"))?;
     let config = std::fs::read_to_string(home.join(".config/user-dirs.dirs")).unwrap_or_default();
-    let downloads = downloads(&config, &home);
-    let files = mover::move_all(Path::new(from), &downloads).map_err(|e| Error::bad(format!("{}: {e}", downloads.display())))?;
-    println!("{}", serde_json::to_string(&files).map_err(io::Error::from)?);
-    Ok(())
+    Ok(downloads(&config, &home))
 }
 
 /// XDG_DOWNLOAD_DIR from user-dirs.dirs, else ~/Downloads. That file says the home folder where there is none.

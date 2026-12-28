@@ -32,6 +32,12 @@ pub const MAX_EXTRACT: u64 = 64 << 30;
 /// Room left on the disk after a transfer (or 5 % of a small disk): a full system disk takes the
 /// desktop down with it.
 const DISK_RESERVE: u64 = 1 << 30;
+/// The disk is asked about its free space for every file this big,
+const BIG_FILE: u64 = 1 << 20;
+/// and after so many bytes, whatever they were
+const LOOK_AGAIN: u64 = 16 << 20;
+/// What a file or folder takes on the disk even if it is empty
+const SMALLEST: u64 = 4 << 10;
 /// Of the 255 bytes Linux allows: room for the "-2" a taken name gets
 const MAX_NAME_BYTES: usize = 240;
 /// Bytes of the archive in one frame
@@ -603,18 +609,21 @@ pub fn ask_size_limit(files: &[Value]) -> u64 {
 pub fn settle(part: &Path, files: &[PathBuf], dest: &Path) -> Result<Vec<PathBuf>> {
     let mut tops: Vec<PathBuf> = fs::read_dir(part)?.map(|e| Ok(e?.path())).collect::<Result<_>>()?;
     tops.sort();
-    let mut now = Vec::new();
+    let (mut now, mut places) = (Vec::new(), HashMap::new());
     for top in tops {
-        let name = top.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let name = top.file_name().unwrap_or_default();
         let _names = NAMES.hold();
-        let to = free_name(dest, &name)?;
+        let to = free_name(dest, &name.to_string_lossy())?;
         fs::rename(&top, &to)?;
+        places.insert(name.to_owned(), now.len());
         now.push((top, to, false));
     }
     fs::remove_dir(part)?;
     let mut out = Vec::new();
     for f in files {
-        if let Some((top, to, used)) = now.iter_mut().find(|(top, ..)| f.starts_with(top)) {
+        let top = f.strip_prefix(part).ok().and_then(|inside| inside.iter().next());
+        if let Some(&place) = top.and_then(|name| places.get(name)) {
+            let (top, to, used) = &mut now[place];
             let rest = f.strip_prefix(&*top).unwrap_or(Path::new(""));
             out.push(if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) });
             *used = true;
@@ -761,8 +770,14 @@ struct Cpio {
     made_files: Vec<PathBuf>,
     made_dirs: Vec<PathBuf>,
     dir_times: Vec<(PathBuf, u64)>,
+    /// Where each folder went, by its name in the archive
     remap: HashMap<String, PathBuf>,
     links: u32,
+    /// The most bytes that can be saved where they go in the end
+    room: u64,
+    /// Bytes written since the disk was asked about its free space
+    unchecked: u64,
+    disk_space: fn(&Path) -> Result<(u64, u64)>,
 }
 
 impl Extractor {
@@ -780,8 +795,14 @@ impl Extractor {
                 dest, max_total, wrappers, state: State::Header(Vec::new()), mode: 0, mtime: 0, size: 0,
                 newc: false, current: None, complete: false, extracted: 0, files: Vec::new(), made_files: Vec::new(),
                 made_dirs: Vec::new(), dir_times: Vec::new(), remap: HashMap::new(), links: 0,
+                room: u64::MAX, unchecked: 0, disk_space,
             },
         })
+    }
+
+    /// The files go on to another place, which has room for so many bytes.
+    pub fn set_room(&mut self, bytes: u64) {
+        self.cpio.room = bytes;
     }
 
     pub fn complete(&self) -> bool {
@@ -941,12 +962,16 @@ impl Cpio {
                     let (piece, rest) = data.split_at(data.len().min(usize::try_from(*left).unwrap_or(usize::MAX)));
                     data = rest;
                     *left -= piece.len() as u64;
-                    let ended = *left == 0;
+                    let left = *left;
                     if let Some((file, _)) = &mut self.current {
                         file.write_all(piece)?;
                         self.extracted += piece.len() as u64;
+                        self.unchecked += piece.len() as u64;
+                        if self.unchecked >= LOOK_AGAIN {
+                            self.check_space(left)?;
+                        }
                     }
-                    if ended {
+                    if left == 0 {
                         self.end_data()?;
                     }
                 }
@@ -1046,20 +1071,22 @@ impl Cpio {
                 return Ok(());
             }
         }
-        let parts: Vec<String> = parts.into_iter()
+        let top = parts[0];
+        let parts: Vec<String> = parts.iter()
             .map(|p| if cfg!(windows) { fit_name(&names::windows_name(p)) } else { fit_name(p) }).collect();
         match self.mode & 0o170000 {
             // Could point anywhere here, and we send none either; the rest of the folder is fine
             0o120000 => self.links += 1,
             0o010000 | 0o020000 | 0o060000 => return Err(Error::bad(format!("special file type rejected: {raw:?}"))),
             0o040000 => {
-                let folder = self.place(&parts, true)?;
+                self.check_space(0)?;
+                let folder = self.place(top, &parts, true)?;
                 self.make_dirs(&folder)?;
                 self.dir_times.push((folder, self.mtime));
             }
             0o100000 | 0 => {
                 self.check_space(self.size)?;
-                let wanted = self.place(&parts, false)?;
+                let wanted = self.place(top, &parts, false)?;
                 let dir = wanted.parent().unwrap_or(&self.dest).to_path_buf();
                 let _names = NAMES.hold();
                 self.make_dirs(&dir)?;
@@ -1073,18 +1100,19 @@ impl Cpio {
         Ok(())
     }
 
-    /// Where a member goes: a folder whose name is taken becomes "folder-1" for all its files.
-    fn place(&mut self, parts: &[String], dir: bool) -> Result<PathBuf> {
+    /// Where a member goes: a folder whose name is taken becomes "folder-1" for all its files. `top` is the first
+    /// part as it came: two long names may be the same once they are cut.
+    fn place(&mut self, top: &str, parts: &[String], dir: bool) -> Result<PathBuf> {
         if parts.len() == 1 && !dir {
             return Ok(self.dest.join(&parts[0]));
         }
-        let root = match self.remap.get(&parts[0]) {
+        let root = match self.remap.get(top) {
             Some(root) => root.clone(),
             None => {
                 let _names = NAMES.hold();
                 let root = free_name(&self.dest, &parts[0])?;
                 self.make_dirs(&root)?;
-                self.remap.insert(parts[0].clone(), root.clone());
+                self.remap.insert(top.into(), root.clone());
                 root
             }
         };
@@ -1117,17 +1145,15 @@ impl Cpio {
         Ok(())
     }
 
-    fn check_space(&self, size: u64) -> Result<()> {
-        if size < 1 << 20 {
+    /// Is there room for so many bytes more?
+    fn check_space(&mut self, size: u64) -> Result<()> {
+        fits(size, self.room.saturating_sub(self.extracted))?;
+        self.unchecked += SMALLEST;
+        if size < BIG_FILE && self.unchecked < LOOK_AGAIN {
             return Ok(());
         }
-        let (free, all) = disk_space(&self.dest)?;
-        let usable = free.saturating_sub(DISK_RESERVE.min(all / 20));
-        if size > usable {
-            let text = format!("not enough disk space: the file needs {:.0} MB, {:.0} MB can be used", size as f64 / 1e6, usable as f64 / 1e6);
-            return Err(std::io::Error::new(std::io::ErrorKind::StorageFull, text).into());
-        }
-        Ok(())
+        self.unchecked = 0;
+        fits(size.max(1), usable((self.disk_space)(&self.dest)?))
     }
 
     fn begin_data(&mut self) -> Result<()> {
@@ -1181,6 +1207,26 @@ impl Cpio {
     }
 }
 
+/// An error if it does not
+pub(crate) fn fits(size: u64, room: u64) -> Result<()> {
+    if size <= room {
+        return Ok(());
+    }
+    let text = format!("not enough disk space: {:.0} MB are needed, {:.0} MB can be used", size as f64 / 1e6, room as f64 / 1e6);
+    Err(std::io::Error::new(std::io::ErrorKind::StorageFull, text).into())
+}
+
+/// How much of a disk may be filled, from what `disk_space` says
+pub(crate) fn usable((free, all): (u64, u64)) -> u64 {
+    free.saturating_sub(DISK_RESERVE.min(all / 20))
+}
+
+/// How much may come that is on a disk so many times in the end. A little may also go into what is to stay free: links
+/// and contacts arrive as long as there is a place for them.
+pub(crate) fn room_on((free, all): (u64, u64), times: u64) -> u64 {
+    (usable((free, all)) / times).max((free / times).min(BIG_FILE))
+}
+
 /// None for no date at all, or one from a clock that is wrong
 fn usable_time(mtime: u64) -> Option<SystemTime> {
     (mtime > 0 && mtime as f64 <= unix_time() + 86400.0).then(|| SystemTime::UNIX_EPOCH + Duration::from_secs(mtime))
@@ -1215,13 +1261,126 @@ pub fn disk_space(path: &Path) -> Result<(u64, u64)> {
 
 /// A folder, to set its date
 #[cfg(unix)]
-fn open_dir(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_dir(path: &Path) -> std::io::Result<File> {
     File::open(path)
 }
 
 #[cfg(windows)]
-fn open_dir(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_dir(path: &Path) -> std::io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES};
     OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::TempDir;
+
+    fn member(name: &str, mode: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = format!("070707{:06o}{:06o}{mode:06o}{:06o}{:06o}{:06o}{:06o}{:011o}{:06o}{:011o}{name}\0", 0, 0, 0, 0, 1, 0, 0, name.len() + 1, data.len())
+            .into_bytes();
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn file(name: &str, data: &[u8]) -> Vec<u8> {
+        member(name, 0o100644, data)
+    }
+
+    fn unpack(to: &Path) -> Extractor {
+        Extractor::new(to, "", MAX_EXTRACT, HashSet::new()).unwrap()
+    }
+
+    #[track_caller]
+    fn full(result: Result<bool>) {
+        let Err(Error::Io(e)) = result else { panic!("there was room") };
+        assert_eq!(e.kind(), std::io::ErrorKind::StorageFull);
+    }
+
+    #[test]
+    fn ten_thousand_files_settle_at_once() {
+        let dir = TempDir::new();
+        let (part, to) = (dir.path().join("part"), dir.path().join("in"));
+        fs::create_dir_all(part.join("Trip/day 1")).unwrap();
+        fs::create_dir_all(part.join("empty")).unwrap();
+        fs::create_dir_all(&to).unwrap();
+        let mut files: Vec<PathBuf> = (0..10_000).map(|i| part.join(format!("{i}.heic"))).collect();
+        files.push(part.join("Trip/day 1/a"));
+        files.iter().for_each(|f| fs::write(f, "").unwrap());
+        fs::write(to.join("7.heic"), "of before").unwrap();
+        let began = Instant::now();
+        let now = settle(&part, &files, &to).unwrap();
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        assert_eq!(now.len(), 10_002);
+        assert_eq!((&now[6], &now[7]), (&to.join("6.heic"), &to.join("7-1.heic")));
+        assert_eq!(now[10_000..], [to.join("Trip/day 1/a"), to.join("empty")]);
+        assert!(now.iter().all(|f| f.exists()) && !part.exists());
+    }
+
+    #[test]
+    fn long_names_that_begin_alike() {
+        let dir = TempDir::new();
+        let mut x = unpack(dir.path());
+        let long = "ф".repeat(121);
+        for n in ["1", "2"] {
+            x.feed(&member(&format!("{long} {n}"), 0o040755, b"")).unwrap();
+            x.feed(&file(&format!("{long} {n}/a.txt"), n.as_bytes())).unwrap();
+        }
+        x.feed(&file(&format!("{long} 1/b.txt"), b"1")).unwrap();
+        assert!(x.feed(&member(TRAILER, 0, b"")).unwrap());
+        let files = x.finish().unwrap();
+        assert_eq!(files.iter().map(|f| fs::read_to_string(f).unwrap()).collect::<Vec<_>>(), ["1", "2", "1"]);
+        assert!(files.iter().all(|f| ["a.txt", "b.txt"].contains(&f.file_name().unwrap().to_str().unwrap())));
+        assert_ne!(files[0].parent(), files[1].parent());
+        assert_eq!(files[0].parent(), files[2].parent());
+    }
+
+    #[test]
+    fn small_files_do_not_fill_the_disk() {
+        let dir = TempDir::new();
+        let mut x = unpack(dir.path());
+        x.cpio.disk_space = |_| Ok((10 << 20, 100 << 20));
+        let small = vec![7; 1 << 19];
+        for i in 0..20 {
+            x.feed(&file(&i.to_string(), &small)).unwrap();
+        }
+        x.cpio.disk_space = |_| Ok((5 << 20, 100 << 20)); // what is to stay free
+        let more = (20..40).map(|i| x.feed(&file(&i.to_string(), &small))).find(Result::is_err);
+        full(more.expect("an error"));
+        // Empty ones take room, too
+        let mut x = unpack(&dir.path().join("empty"));
+        x.cpio.disk_space = |_| Ok((5 << 20, 100 << 20));
+        full((0..5000).map(|i| x.feed(&file(&i.to_string(), b""))).find(Result::is_err).expect("an error"));
+    }
+
+    #[test]
+    fn another_fills_the_disk_during_a_big_file() {
+        let dir = TempDir::new();
+        let mut x = unpack(dir.path());
+        x.cpio.disk_space = |_| Ok((1 << 40, 1 << 40));
+        let whole = file("video", &vec![7; 40 << 20]);
+        x.feed(&whole[..10 << 20]).unwrap();
+        x.cpio.disk_space = |_| Ok((0, 1 << 40));
+        full(x.feed(&whole[10 << 20..]));
+    }
+
+    #[test]
+    fn no_more_than_fits_where_it_goes() {
+        let dir = TempDir::new();
+        let mut x = unpack(dir.path());
+        x.set_room(10);
+        x.feed(&file("a", b"123456")).unwrap();
+        x.feed(&file("b", b"1234")).unwrap();
+        x.feed(&file("c", b"")).unwrap();
+        full(x.feed(&file("d", b"1")));
+    }
+
+    #[test]
+    fn a_little_always_has_room() {
+        let mb = |n: u64| n << 20;
+        for (free, times, want) in [(mb(500), 1, mb(450)), (mb(500), 2, mb(225)), (mb(30), 1, mb(1)), (mb(30), 2, mb(1)), (mb(1), 2, mb(1) / 2), (0, 1, 0)] {
+            assert_eq!(room_on((free, mb(1000)), times), want, "{free} {times}");
+        }
+    }
 }

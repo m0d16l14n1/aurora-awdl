@@ -17,7 +17,7 @@ use crate::serve::{self, Place, Places};
 use crate::sock::{self, Stop};
 use crate::tls::{self, Got, Tls};
 use crate::upload::{Granted, Headers, IDLE_TIMEOUT, IncomingUpload, Receiver};
-use crate::util::Lock;
+use crate::util::{Lock, brief};
 use crate::{Error, Result};
 
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -561,8 +561,9 @@ fn read_ask(body: &[u8], remote: &str) -> Result<Offer> {
     if log::log_enabled!(log::Level::Info) {
         let mut keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_str()).collect();
         keys.sort();
-        log::info!("Ask keys {keys:?}; {} file(s), the first ones {}; ConvertMediaFormats {:?}", offer.files.len(),
-                   Value::from(offer.files.iter().take(20).cloned().collect::<Vec<_>>()), req.get("ConvertMediaFormats"));
+        let first: Vec<String> = offer.files.iter().take(20).map(|f| brief(format_args!("{f}"), 400)).collect();
+        log::info!("Ask keys {}; {} file(s), the first ones [{}]; ConvertMediaFormats {}", brief(format_args!("{keys:?}"), 1000),
+                   offer.files.len(), first.join(","), brief(format_args!("{:?}", req.get("ConvertMediaFormats")), 100));
     }
     Ok(offer)
 }

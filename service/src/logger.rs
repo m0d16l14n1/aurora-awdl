@@ -3,30 +3,52 @@
 
 use std::fs::File;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
 use crate::util::{Lock, unix_time};
 
-/// A log that has grown this big makes room when we start again
+/// A log that has grown this big is put aside, and the one put aside before it is gone
 const OLD_AT: u64 = 2 << 20;
+
+struct LogFile {
+    path: PathBuf,
+    /// None only for a moment, or if it cannot be opened
+    file: Option<File>,
+    size: u64,
+}
+
+impl LogFile {
+    fn open(path: &Path) -> Option<LogFile> {
+        let file = File::options().create(true).append(true).open(path).ok()?;
+        Some(LogFile { path: path.into(), size: file.metadata().map_or(0, |m| m.len()), file: Some(file) })
+    }
+
+    fn write(&mut self, line: &str) -> std::io::Result<()> {
+        if self.size > OLD_AT {
+            self.file = None; // Windows renames no file that is open
+            let _ = std::fs::rename(&self.path, self.path.with_extension("old.log"));
+        }
+        if self.file.is_none() && let Some(new) = LogFile::open(&self.path) {
+            *self = new;
+        }
+        let Some(file) = &mut self.file else { return Ok(()) };
+        self.size += line.len() as u64;
+        file.write_all(line.as_bytes())
+    }
+}
 
 struct Logger {
     /// The journal knows the time, and wants to know how bad it is
     journal: bool,
-    file: Option<Mutex<File>>,
+    file: Option<Mutex<LogFile>>,
 }
 
 /// `verbose`: everything of ours; other crates only when something is wrong
 pub fn start(verbose: bool, file: Option<&Path>) {
-    let file = file.and_then(|path| {
-        if path.metadata().is_ok_and(|m| m.len() > OLD_AT) {
-            let _ = std::fs::rename(path, path.with_extension("old.log"));
-        }
-        File::options().create(true).append(true).open(path).ok().map(Mutex::new)
-    });
+    let file = file.and_then(LogFile::open).map(Mutex::new);
     let journal = file.is_none() && std::env::var_os("JOURNAL_STREAM").is_some();
     if log::set_boxed_logger(Box::new(Logger { journal, file })).is_ok() {
         log::set_max_level(if verbose { LevelFilter::Debug } else { LevelFilter::Info });
@@ -55,7 +77,7 @@ impl Log for Logger {
         };
         // Written at once, or the lines of two threads would mix. There is nobody to tell when it fails.
         let _ = match &self.file {
-            Some(file) => file.hold().write_all(line.as_bytes()),
+            Some(file) => file.hold().write(&line),
             None => std::io::stderr().write_all(line.as_bytes()),
         };
     }
@@ -79,7 +101,25 @@ fn clock(time: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::clock;
+    use super::*;
+    use crate::util::TempDir;
+
+    #[test]
+    fn a_long_log_is_put_aside() {
+        let dir = TempDir::new();
+        let (path, old) = (dir.path().join("service.log"), dir.path().join("service.old.log"));
+        std::fs::write(&path, "of before\n").unwrap();
+        let mut log = LogFile::open(&path).unwrap();
+        let line = "x".repeat(99_999) + "\n";
+        for _ in 0..100 {
+            log.write(&line).unwrap();
+        }
+        let size = |path: &Path| path.metadata().unwrap().len();
+        assert!(size(&path) <= OLD_AT + 100_000 && size(&old) <= OLD_AT + 100_000);
+        assert!(!std::fs::read_to_string(&old).unwrap().contains("of before"));
+        log.write("the last\n").unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().ends_with("the last\n"));
+    }
 
     #[test]
     fn dates() {
