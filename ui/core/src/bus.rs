@@ -212,7 +212,13 @@ async fn listen(session: bool, may_ask: bool, shared: &Arc<Mutex<Shared>>, to: &
                                 }
                             }
                         }
-                        None => all[key] = arguments(&msg).into_iter().next().unwrap_or_default(),
+                        None => {
+                            all[key] = arguments(&msg).into_iter().next().unwrap_or_default();
+                            // It says its state to anybody, at once; from here on it is polkit that may take its time
+                            if key == "state" && may_ask {
+                                to.send(Msg::Asking);
+                            }
+                        }
                     }
                     if asked.is_empty() && let Some(signals) = held.take() {
                         to.send(Msg::Up(std::mem::replace(&mut all, json!({}))));

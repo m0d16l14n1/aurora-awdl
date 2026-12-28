@@ -15,6 +15,8 @@ pub enum Msg {
     /// The service is there (again), and this is all it knows:
     /// {state, trusted, contacts, peers, offers, transfers}
     Up(Value),
+    /// The service is there and has begun to answer, but may be waiting until somebody has typed a password
+    Asking,
     /// The service is gone or was never there, and why
     Down(String),
     /// The service is there, but this session may not use it
@@ -253,7 +255,7 @@ impl App {
                 None => self.choose_here(),
             },
             Msg::Chosen { .. } => {} // of a dialog that another one has replaced
-            Msg::Tick => {}
+            Msg::Asking | Msg::Tick => {}
         }
         if self.stop_browse.is_some_and(|at| now >= at) {
             self.stop_browse = None;

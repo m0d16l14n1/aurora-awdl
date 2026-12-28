@@ -27,13 +27,20 @@ class OnABus(unittest.TestCase):
             self.skipTest("PyGObject, dbus-run-session or ui/core's probe is missing")
         if os.getuid() == 0:
             self.skipTest("root may always use it")
+        # One case is slow by nature: it runs beside the others, on a bus of its own
+        slow = "test_a_command_waits_for_the_password"
+        others = [n for n in unittest.defaultTestLoader.getTestCaseNames(PermissionTests) if n != slow]
         with tempfile.NamedTemporaryFile("w", suffix=".conf") as conf:
             conf.write(BUS)
             conf.flush()
-            res = subprocess.run(["dbus-run-session", f"--config-file={conf.name}", "--", sys.executable, "-W", "ignore", "-m", "unittest", "-v",
-                                  "tests.test_permission"], env={**os.environ, "AWDL_TEST_POLKIT": "1", "AURORA_AWDL_BUS": "session"}, cwd=ROOT,
-                                 capture_output=True, text=True, timeout=90)
-        self.assertEqual(res.returncode, 0, f"\n{res.stdout[-3000:]}\n{res.stderr[-6000:]}")
+            runs = [subprocess.Popen(["dbus-run-session", f"--config-file={conf.name}", "--", sys.executable, "-W", "ignore", "-m", "unittest", "-v",
+                                      *(f"tests.test_permission.PermissionTests.{n}" for n in names)],
+                                     env={**os.environ, "AWDL_TEST_POLKIT": "1", "AURORA_AWDL_BUS": "session"}, cwd=ROOT,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for names in ([slow], others)]
+            for run in runs:
+                self.addCleanup(run.kill)
+            said = [run.communicate(timeout=90)[0] for run in runs]
+        self.assertEqual([run.returncode for run in runs], [0, 0], "\n".join(s[-9000:] for s in said))
 
 
 @unittest.skipUnless(INSIDE, "runs on its own bus")
@@ -47,7 +54,8 @@ class PermissionTests(unittest.TestCase):
 
         def check(_bus, _sender, _path, _interface, _method, args, answer):
             cls.asked.append(args.unpack()[3])
-            answer.return_value(GLib.Variant("((bba{ss}))", ((cls.yes, False, {}),)))
+            says = GLib.Variant("((bba{ss}))", ((cls.yes, False, {}),))
+            GLib.timeout_add(int(cls.typing * 1000), lambda: answer.return_value(says))
         node = Gio.DBusNodeInfo.new_for_xml(POLKIT)
         bus.register_object("/org/freedesktop/PolicyKit1/Authority", node.interfaces[0], check, None, None)
         got = threading.Event()
@@ -55,7 +63,7 @@ class PermissionTests(unittest.TestCase):
         assert got.wait(5)
 
     def setUp(self):
-        type(self).yes, type(self).asked = False, []
+        type(self).yes, type(self).typing, type(self).asked = False, 0, []  # typing: seconds until the password is there
         self.state = tempfile.TemporaryDirectory(prefix="awdl-permission-")
         self.addCleanup(self.state.cleanup)
         self.start()
@@ -111,6 +119,13 @@ class PermissionTests(unittest.TestCase):
         self.wait(lambda: ui.part("main")["page"] != "refused", "the interface to come back", timeout=3)
         self.assertEqual(ui.part("main")["name"], "Air")
         self.wait(lambda: widget.part("main")["page"] != "refused", "the widget to come back", timeout=14)
+
+    def test_a_command_waits_for_the_password(self):
+        # A service that says nothing gets 20 s. This one does, and it is the user who is slow.
+        type(self).yes, type(self).typing = True, 21
+        res = subprocess.run([COMMAND, "status", "-i", "lo"], capture_output=True, text=True, timeout=30)
+        self.assertIn("service:   off", res.stdout)  # its own answer, not "not running"
+        self.assertEqual(self.asked, [1])
 
     def test_it_does_not_ask_more_with_every_restart(self):
         widget = self.ui(role="widget")

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-/// A service that hangs is as good as none
+/// A service that hangs is as good as none. The time somebody needs to type a password does not count.
 const ANSWERS_WITHIN: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +34,8 @@ pub struct Client {
     reply: Option<std::result::Result<Value, String>>,
     line: Option<String>,
     connected: bool,
+    /// It answers, but a password may have to be typed before it says more
+    asking: bool,
     /// Why the service is not there, or no longer. One that comes back knows nothing of what we began.
     gone: Option<Stop>,
     pub state: Value,
@@ -61,18 +63,25 @@ impl Client {
     pub fn connect(backend: &str, ready: impl FnOnce(Teller)) -> Result<Client> {
         let (to, rx) = To::new();
         ready(Teller(to.clone()));
-        let mut new = Client {
-            service: service(backend, &Value::Null, &to), to, rx, tag: 0, reply: None, line: None, connected: false, gone: None,
+        Client::new(service(backend, &Value::Null, &to), to, rx).connected(ANSWERS_WITHIN)
+    }
+
+    fn new(service: Box<dyn Service>, to: To, rx: Receiver<Option<Msg>>) -> Client {
+        Client {
+            service, to, rx, tag: 0, reply: None, line: None, connected: false, asking: false, gone: None,
             state: Value::Null, peers: vec![], transfers: HashMap::new(),
-        };
-        let end = Instant::now() + ANSWERS_WITHIN;
-        while !new.connected {
-            if !new.wait(Some(end))? {
+        }
+    }
+
+    fn connected(mut self, within: Duration) -> Result<Client> {
+        let end = Instant::now() + within;
+        while !self.connected {
+            if !self.wait((!self.asking).then_some(end))? {
                 return Err(Stop::Problem("The AWDL service does not answer".into()));
             }
-            new.there()?;
+            self.there()?;
         }
-        Ok(new)
+        Ok(self)
     }
 
     /// Still the one we began with?
@@ -96,6 +105,7 @@ impl Client {
                 self.peers = list(&mut all["peers"]);
                 self.transfers = list(&mut all["transfers"]).into_iter().map(|t| (id(&t), t)).collect();
             }
+            Some(Msg::Asking) => self.asking = true,
             Some(Msg::Down(why)) => self.gone = Some(Stop::Problem(why)),
             Some(Msg::NotAllowed(why)) => self.gone = Some(Stop::NotAllowed(why)),
             Some(Msg::Signal { name, mut args }) if !args.is_empty() => match &*name {
@@ -177,4 +187,41 @@ impl Client {
 
 fn id(v: &Value) -> String {
     v["id"].as_str().unwrap_or_default().into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Nobody;
+
+    impl Service for Nobody {
+        fn call(&self, _: u64, _: &'static str, _: &Value) {}
+        fn send_files(&self, _: u64, _: &str, _: Vec<PathBuf>) {}
+    }
+
+    /// A service that says these, each after so many milliseconds; it has 200 for its first answer
+    fn meet(says: Vec<(u64, Msg)>) -> Result<Client> {
+        let (to, rx) = To::new();
+        let client = Client::new(Box::new(Nobody), to.clone(), rx);
+        std::thread::spawn(move || {
+            for (after, msg) in says {
+                std::thread::sleep(Duration::from_millis(after));
+                to.send(msg);
+            }
+        });
+        client.connected(Duration::from_millis(200))
+    }
+
+    #[test]
+    fn a_password_takes_as_long_as_it_does() {
+        let up = || Msg::Up(json!({"state": {"name": "Air"}, "peers": [], "transfers": []}));
+        assert_eq!(meet(vec![(0, Msg::Asking), (600, up())]).ok().unwrap().state["name"], "Air");
+        assert_eq!(meet(vec![(0, Msg::Asking), (600, Msg::NotAllowed("no".into()))]).err(), Some(Stop::NotAllowed("no".into())));
+        assert_eq!(meet(vec![(0, Msg::Asking), (600, Msg::Down("gone".into()))]).err(), Some(Stop::Problem("gone".into())));
+        let interrupt = Msg::Ui { name: "interrupt".into(), args: Value::Null };
+        assert_eq!(meet(vec![(0, Msg::Asking), (600, interrupt)]).err(), Some(Stop::Interrupted));
+        // One that says nothing at all is not waited for
+        assert_eq!(meet(vec![(600, up())]).err(), Some(Stop::Problem("The AWDL service does not answer".into())));
+    }
 }
