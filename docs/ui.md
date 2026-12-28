@@ -52,6 +52,7 @@ Each is a JSON object; `t` says what it is.
 | `chosen` | | Files wait for a device: show the devices again |
 | `paste` | | Read the clipboard and call `pick` |
 | `open` | `url`, `token` | Open a link or a file |
+| `launch` | `args` | Start `aurora-awdl-ui` with these arguments. Only from Plasma's widget: what it could not send goes to the program next to it, which notifies (`--failed ID FILES…`, see `args`) |
 | `pair`, `pair_end` | `name`, `digits` | A Mac wants to share the clipboard: show the number; it is over |
 | `notify`, `unnotify` | `key`, `title`, `body`, `urgent`, `actions` | A notification (Windows; on Linux the core talks to the desktop itself) |
 | `quit` | | End the program |
@@ -73,12 +74,13 @@ Each is a JSON object; `t` says what it is.
 | `send` | `id`, `files`? | To a device: these files, else what waits, else it asks for some |
 | `choose` | `id`? / `folder` | Ask for files, for this device or for one that is chosen afterwards; or for the folder with the Apple account's files |
 | `chosen` | `files` | What the interface's own dialog brought, nothing if it was closed |
-| `retry`, `cancel`, `open`, `folder`, `copy` | `id` | Of a transfer |
+| `retry`, `cancel`, `open`, `folder`, `copy` | `id` | Of a transfer. `retry` looks for the device for up to 25 seconds; one that only has the same name gets it after 10 at the earliest |
 | `clear` | | Forget the finished transfers |
 | `copy_text` | `text` | |
 | `notice` | `key`, `action` | A button of a toast or a notification |
 | `tray` | `id` | An entry of the icon's menu |
-| `args` | `argv`, `cwd`, `token` | A command line, also that of a second start |
+| `args` | `argv`, `cwd`, `token` | A command line, also that of a second start. `--failed ID FILES…` is from the widget: the files of a transfer that failed, for "Try Again". A program that does not know the transfer ignores it, and none is started for it |
+| `allow` | | The service said no to this session (`main` has the `page` `refused`): ask again, and the desktop may ask for a password |
 | `helper` | a message, see below | For the shared clipboard and the second display |
 | `display_send` | | Send the link of the second display: it waits like a text |
 

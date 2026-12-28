@@ -18,7 +18,7 @@ Item {
     property bool compact: false
     readonly property color ink: incoming ? Theme.good : Theme.everyone
 
-    implicitHeight: 58
+    implicitHeight: Math.max(58, words.implicitHeight + 18)
 
     HoverHandler { id: hover }
     Rectangle {
@@ -55,6 +55,7 @@ Item {
         }
     }
     Column {
+        id: words
         anchors.left: thumb.right
         anchors.leftMargin: 14
         anchors.right: actions.left
@@ -69,11 +70,15 @@ Item {
             elide: Text.ElideMiddle
         }
         Label {
+            id: lineLabel
             width: parent.width
             text: row.line
             color: row.tone === "bad" ? Theme.bad : Theme.soft
             font.pixelSize: Theme.small
             font.features: {"tnum": 1}
+            // What went wrong has to be read to the end
+            wrapMode: row.tone === "bad" ? Text.WordWrap : Text.NoWrap
+            maximumLineCount: row.tone === "bad" ? 3 : 1
         }
     }
     Row {
@@ -108,6 +113,7 @@ Item {
             onClicked: Awdl.call("cancel", {id: row.key})
         }
     }
+    Hint { text: row.line; shown: hover.hovered && lineLabel.truncated }
     Rectangle {
         visible: row.active
         anchors.left: thumb.right

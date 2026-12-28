@@ -126,6 +126,7 @@ fn connect(link: &Link) -> Result<Client, Stop> {
             let why = if link.present() { "The AWDL service (aurora-awdld) is not running".into() } else { link.why_not().0 };
             Stop::Problem(format!("{why}. “aurora-awdl doctor” says what to do"))
         }
+        Stop::NotAllowed(why) => Stop::NotAllowed(format!("{why}. {}", system::RIGHTS_HINT)),
         stop => stop,
     })
 }
@@ -134,11 +135,11 @@ fn run(wanted: Wanted) -> Result<u8, Stop> {
     let link = Link::new(&wanted.interface);
     match wanted.command {
         Command::Doctor => {
-            let found = doctor::examine(&link, connect(&link).ok());
+            let found = doctor::examine(&link, connect(&link));
             share::say(doctor::report(&found));
             Ok(found.iter().any(|f| f.state == doctor::State::Bad).into())
         }
-        Command::Status => Ok(share::status(&link, connect(&link).ok())),
+        Command::Status => Ok(share::status(&link, connect(&link))),
         Command::Switch(on) => {
             share::say(share::switch(&mut connect(&link)?, on)?);
             Ok(0)
@@ -179,7 +180,7 @@ fn main() -> ExitCode {
     match run(wanted) {
         Ok(code) => code.into(),
         Err(Stop::Interrupted) => 130.into(),
-        Err(Stop::Problem(why)) => {
+        Err(Stop::Problem(why) | Stop::NotAllowed(why)) => {
             eprintln!("aurora-awdl: {why}");
             ExitCode::FAILURE
         }

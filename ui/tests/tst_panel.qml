@@ -26,6 +26,10 @@ Item {
             Thumb { objectName: "thumb"; anchors.fill: parent; corner: 20; picture: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAICAIAAABsw6g0AAAAGElEQVR42mNg+M+AFeEQZiBZYtSgkWAQAHPOv0HONq5iAAAAAElFTkSuQmCC" }
         }
     }
+    Component { id: newWindow; MainWindow {} }
+    Component { id: newPlace; Item { width: 340; height: 200 } }
+    Component { id: newToast; Toast {} }
+    Component { id: newRow; TransferRow { key: "t"; title: "a.txt"; incoming: false; active: false; part: 0; kind: "file"; picture: ""; saved: false } }
     SignalSpy { id: toasts; target: Awdl; signalName: "toast" }
     SignalSpy { id: asked; target: Awdl; signalName: "choose" }
 
@@ -75,6 +79,36 @@ Item {
             tryVerify(() => Qt.colorEqual(grabImage(box).pixel(30, 30), "#ff0000"));
             verify(Qt.colorEqual(grabImage(box).pixel(8, 30), "#ff0000"), "the sides are cut off, not squeezed in");
             verify(Qt.colorEqual(grabImage(box).pixel(1, 1), "#0000ff"), "the corner is round");
+        }
+
+        // What went wrong can be read to its end
+        function test_0_whyItFailed() {
+            const line = "Peer refused connection (on iPhone/iPad, set AirDrop to 'Everyone for 10 Minutes')";
+            for (const again of [true, false]) {
+                const bad = createTemporaryObject(newRow, root, {width: 360, line, again, tone: "bad"});
+                const label = find(i => i instanceof Text && i.text === line, bad);
+                tryVerify(() => label.lineCount > 1);
+                verify(!label.truncated);
+                verify(bad.implicitHeight >= label.parent.height + 16, "the row is as high as its text");
+                compare(createTemporaryObject(newRow, root, {width: 360, line, again, tone: ""}).implicitHeight, 58);
+            }
+        }
+
+        // A message is read to its end before the button beside it is pressed
+        function test_0_messageWithAButton() {
+            const place = createTemporaryObject(newPlace, root);
+            const message = createTemporaryObject(newToast, place);
+            for (const name of ["Mia", "The name of a device can be as long as this one here is, no more"]) {
+                message.show(`A device called “${name}” couldn’t send: only known devices may. Let everyone in, then it can try again.`,
+                             {key: "", action: "", label: "Everyone for 10 Minutes"});
+                const words = findChild(message, "words");
+                verify(!words.truncated, name);
+                tryVerify(() => message.width > 200 && message.width <= place.width - 32 && message.height >= words.height + 28 + 10);
+            }
+            message.show("Copied", null);
+            tryCompare(message, "height", 40);
+            message.show("Received a.jpg", {key: "", action: "", label: "Open"});
+            tryCompare(message, "height", 40);
         }
 
         function test_1_whatIsThere() {
@@ -165,6 +199,28 @@ Item {
             tryCompare(asked, "count", 1);
             keyClick(Qt.Key_Space);
             tryCompare(asked, "count", 2);
+        }
+
+        // A window that was closed on the Settings page shows nothing: messages have to go elsewhere
+        function test_9_settingsThatNobodySees() {
+            const nothingThere = () => { toasts.clear(); Awdl.call("pick", {files: ["/nowhere/x.txt"]}); };
+            panel.shown = false;
+            Awdl.call("focus", {on: false}); // what tst_chooser.qml left behind
+            const win = createTemporaryObject(newWindow, root, {visible: true, page: "settings"});
+            tryVerify(() => win.seen);
+            wait(300);
+            nothingThere();
+            tryCompare(toasts, "count", 1);
+            win.visible = false;
+            wait(100);
+            nothingThere();
+            wait(300);
+            compare(toasts.count, 0);
+            win.visible = true;
+            wait(100);
+            nothingThere();
+            tryCompare(toasts, "count", 1);
+            panel.shown = true;
         }
     }
 }

@@ -59,19 +59,22 @@ A time limit on `everyone` ends by itself, and a restart of the service must not
 ## Signals
 
 `StateChanged [state]`, `PeersChanged [peers]`, `OfferAdded [offer]`, `OfferClosed [offer ID, outcome]` (`expired`
-when nobody answered, `gone` when the sender gave up), `TransferChanged [transfer]`, `TrustedChanged [devices]`, `HandoffReceived [item]`.
+when nobody answered, `gone` when the sender gave up), `TransferChanged [transfer]`, `TransfersCleared []` (those that are over left the list), `TrustedChanged [devices]`,
+`RequestRefused [sender, kind]` (a device wanted to send, but only known ones may; a few in ten minutes at most),
+`HandoffReceived [item]`.
 
 ## Fields
 
 - **state**: `available` (there is a radio for it), `wanted` (the switch), `enabled` (it runs), `status` (`on`, `off`,
   `starting`, `error`, `unavailable`), `detail` (why not, for the user), `receive_mode`, `until` (Unix time, 0: no limit), `name`.
 - **peer**: `id`, `name`, `model`, `kind` (`phone`, `tablet`, `laptop`, `desktop`, `computer` or `other`), `resolved` (it can be sent to),
-  `takes_files`.
+  `silent` (it is near, but does not answer), `takes_files`.
 - **offer**: `id`, `sender`, `model`, `kind`, `trusted`, `files` (`[{name, type}]`), `total` (bytes), `icon` (a preview, JPEG or PNG in base64),
   `expires_in` (seconds).
-- **transfer**: `id`, `direction` (`in`, `out`), `peer`, `peer_id`, `files` (names), `state` (`waiting`, `sending`, `receiving`, `done`,
-  `declined`, `cancelled`, `failed`), `done` and `total` (bytes), `error`, `paths` (where received files are). Received files that could
-  not all be saved make it `failed`, with those that were in `paths`; the rest is tried again later, and it may still become `done`.
+- **transfer**: `id` (not used again, not even after a restart of the service), `direction` (`in`, `out`), `peer`, `peer_id`,
+  `files` (names), `state` (`waiting`, `sending`, `receiving`, `done`, `declined`, `cancelled`, `failed`), `done` and `total` (bytes),
+  `error`, `paths` (where received files are). Received files that could not all be saved make it `failed`, with those that were in
+  `paths`; the rest is tried again later, and it may still become `done`.
 - **trusted device**: `id`, `name`, `model`, `auto_accept`.
 
 ## Trying it
