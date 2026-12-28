@@ -1194,16 +1194,17 @@ mod tests {
         let mac = rig.mac("Studio");
         rig.share.start();
         let files = |age: f64| json!({"id": "a", "age": age, "files": [{"name": "film.mov", "size": 50_000_000}]});
-        let (folder, broken) = (rig.dir.path().join("mount"), || !rig.share.shared.mount.hold().as_ref().is_some_and(|m| m.works()));
+        let folder = rig.dir.path().join("mount");
         let here = || folder.join("a/film.mov").exists();
         assert_eq!(mac.copied(files(1.0)), 200);
         assert_eq!(mac.copied(files(0.9)), 200);
         assert!(rig.desk.offers() == 1 && here());
+        let open = File::open(folder.join("a/film.mov")).unwrap(); // by a program that looks at it
         mount::unmount(&folder);
-        wait_for("the end of the folder", broken);
         assert!(!here());
         assert_eq!(mac.copied(files(0.8)), 200);
         assert!(rig.desk.offers() == 2 && here());
+        drop(open);
         rig.share.stop();
         rig.share.start();
         assert!(!here());
