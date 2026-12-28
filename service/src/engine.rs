@@ -54,6 +54,11 @@ const MAX_OFFERS: usize = 8;
 const MAX_OFFERS_PER_PEER: usize = 2;
 /// Transfers that are over and still in the list
 const KEEP_FINISHED: usize = 50;
+/// The user hears about so many senders that may not send, in this time: strangers must not fill the screen
+const MAX_REFUSALS: usize = 3;
+const REFUSALS_IN: Duration = Duration::from_secs(600);
+/// A device that has not told us its name after so many tries does not answer
+const SILENT_AFTER: u32 = 2;
 /// A bookmark has a few hundred bytes. Anything big with that ending is something else.
 const MAX_WEBLOC: u64 = 64 << 10;
 /// How long stopping waits for files that are on their way to Downloads. The rest gets there the next time.
@@ -257,10 +262,14 @@ impl Peer {
         self.name.clone()
     }
 
+    fn silent(&self) -> bool {
+        !self.resolved && self.fails >= SILENT_AFTER
+    }
+
     fn json(&self) -> Value {
         json!({
             "id": self.id, "name": self.shown_name(), "model": self.model, "kind": device_kind(&self.model, &self.name),
-            "resolved": self.resolved, "takes_files": self.takes_files, "quic": self.quic_port != 0,
+            "resolved": self.resolved, "silent": self.silent(), "takes_files": self.takes_files, "quic": self.quic_port != 0,
         })
     }
 }
@@ -389,13 +398,32 @@ struct State {
     saving: usize,
     copies: IndexMap<(u16, u8), Instant>,
     woken: Option<Instant>,
+    /// The last one that was given out
     ids: u64,
+    /// When the user heard about one that may not send, and its address
+    refusals: Vec<(Instant, String)>,
 }
 
 impl State {
+    /// Never one of an earlier run: programs still know those, and would take one transfer for the other.
     fn new_id(&mut self, kind: char) -> String {
+        if self.ids == 0 {
+            self.ids = (unix_time() * 1000.0) as u64;
+        }
         self.ids += 1;
         format!("{kind}{}", self.ids)
+    }
+
+    /// Is this one worth a word to the user?
+    fn is_news(&mut self, remote: &str) -> bool {
+        let now = Instant::now();
+        self.refusals.retain(|(at, _)| now.saturating_duration_since(*at) < REFUSALS_IN);
+        let again = self.refusals.iter().any(|(at, who)| who == remote && now.saturating_duration_since(*at) < Duration::from_secs(10));
+        let news = !again && self.refusals.len() < MAX_REFUSALS;
+        if news {
+            self.refusals.push((now, remote.into()));
+        }
+        news
     }
 
     /// What we call the one at this address: name and ID
@@ -1069,7 +1097,11 @@ impl Engine {
             Err(e) => {
                 log::debug!("/Discover to {id}: {e}");
                 peer.ask_at = Instant::now() + Duration::from_secs((2 << peer.fails.min(3)).min(15));
+                let was = peer.silent();
                 peer.fails += 1;
+                if peer.silent() != was {
+                    self.tell_peers(&s);
+                }
             }
         }
     }
@@ -1161,7 +1193,9 @@ impl Engine {
 
     /// Those that are over leave the list.
     pub fn clear_finished(&self) {
-        self.state.hold().transfers.retain(|_, t| !t.over());
+        let mut s = self.state.hold();
+        s.transfers.retain(|_, t| !t.over());
+        (self.tell)("TransfersCleared", Vec::new());
     }
 
     // ----------------------------------------------------------------------------------------- again and again
@@ -1350,11 +1384,12 @@ impl mdns::Listener for Engine {
         if let Some(p) = s.peers.get_mut(&id) {
             let quic_port = if quic_port == 0 { p.quic_port } else { quic_port };
             let news = (p.quic_port, &p.host) != (quic_port, &new.host_name);
+            let was = p.silent();
             if (p.ipv6, p.port) != (new.ipv6, new.port) {
                 (p.ask_at, p.fails) = (now, 0); // it moved: worth asking again
             }
             (p.ipv6, p.port, p.quic_port, p.last_seen) = (new.ipv6, new.port, quic_port, now);
-            if news {
+            if news || was != p.silent() {
                 p.host = new.host_name.clone();
                 self.tell_peers(s);
             }
@@ -1478,6 +1513,10 @@ impl Host for Engine {
             let refused = if s.window.is_none() || s.mode == Mode::Off {
                 Some("we are not receiving".into())
             } else if s.mode == Mode::Contacts && !may_ask {
+                if s.is_news(&remote) {
+                    let kind = device_kind(&offer.model, &offer.sender);
+                    (self.tell)("RequestRefused", vec![shown(&offer.sender, "", MAX_NAME_CHARS).into(), kind.into()]);
+                }
                 Some("we do not know it".into())
             } else if !auto && (s.offers.len() >= MAX_OFFERS || same >= MAX_OFFERS_PER_PEER) {
                 Some(format!("{} requests are waiting already, {same} of them its own", s.offers.len()))

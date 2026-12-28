@@ -443,6 +443,36 @@ fn who_is_let_in_without_asking() {
 }
 
 #[test]
+fn the_user_hears_about_a_stranger() {
+    let air = air();
+    air.turn_on();
+    air.set_receive_mode("contacts", 0).unwrap();
+    let ask = |n: u8| air.asked(move |o| (o.sender, o.remote) = (format!("Phone\n{n}"), format!("fe80::{n}"))).join().unwrap();
+    assert!(!ask(1) && !ask(1)); // its second try is no news
+    assert_eq!(air.told("RequestRefused"), [[Value::from("Phone 1"), "phone".into()]]);
+    for n in 2..9 {
+        assert!(!ask(n));
+    }
+    assert_eq!(air.told("RequestRefused").len(), MAX_REFUSALS); // no flood of them
+    air.set_receive_mode("off", 0).unwrap();
+    air.engine.state.hold().refusals.clear();
+    assert!(!ask(9));
+    assert_eq!(air.told("RequestRefused").len(), MAX_REFUSALS); // nobody may send, and the user wanted it so
+}
+
+#[test]
+fn ids_of_another_run() {
+    let ids = |air: &Air| {
+        let mut s = air.engine.state.hold();
+        [s.new_id('t'), s.new_id('t')]
+    };
+    let first = ids(&air());
+    std::thread::sleep(Duration::from_millis(3));
+    let second = ids(&air());
+    assert!(first[0] != first[1] && !second.contains(&first[0]) && !second.contains(&first[1]));
+}
+
+#[test]
 fn yes_and_from_now_on() {
     let air = air();
     air.turn_on();
@@ -665,6 +695,20 @@ fn from_one_to_the_other() {
     wait_until("the link", || !phone.links().is_empty());
     assert_eq!(phone.links(), [("https://example.org/?a=1".into(), true)]);
     assert!(air.send("nobody", air.file()).is_err());
+}
+
+#[test]
+fn a_device_that_does_not_answer() {
+    let air = air();
+    air.turn_on();
+    Listener::peer(&**air, &phone("abc", "::1", closed_port()));
+    let silent = |air: &Air| air.peers().first().is_some_and(|p| p["silent"] == true && p["resolved"] == false);
+    assert!(!silent(&air));
+    wait_until("the device to count as silent", || {
+        air.engine.state.hold().peers.values_mut().for_each(|p| p.ask_at = Instant::now());
+        silent(&air)
+    });
+    assert!(air.told("PeersChanged").pop().unwrap()[0][0]["silent"] == true); // the programs know it too
 }
 
 #[test]
