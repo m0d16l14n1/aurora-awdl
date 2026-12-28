@@ -155,6 +155,8 @@ struct Shared {
     state: Mutex<State>,
     changed: Condvar,
     mount: Mutex<Option<Arc<Mount>>>,
+    /// The copy that was last taken from each device. Held while one is taken.
+    taken: Mutex<HashMap<String, String>>,
     /// Held during a start or stop: is it wanted, and the server
     control: Mutex<(bool, Option<Server>)>,
     /// Questions that are being answered
@@ -474,7 +476,8 @@ impl Shared {
             if let Some(fresh) = &mut state.fresh {
                 fresh.at = fresh.at.max(sel.at);
             }
-        } else if state.fresh.as_ref().is_none_or(|fresh| fresh.at <= sel.at) {
+        } else if sel.at >= self.latest.at() && state.fresh.as_ref().is_none_or(|fresh| fresh.at <= sel.at) {
+            // Nothing newer has come from elsewhere while it was read
             state.last = digest.map(|digest| (digest, sel.at));
             state.fresh = None;
             if !copy.is_empty() {
@@ -740,6 +743,13 @@ impl Shared {
         }
         let types: HashMap<&str, i64> = entries("types").map(|(mime, size)| (mime.as_str(), size.as_i64().unwrap_or(-1))).collect();
         let files = msg.get("files").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        // A device that did not get our answer tells us again, maybe while we are still at it. It took another time to
+        // come, so it can look newer than what is here
+        let mut taken = self.taken.hold();
+        if taken.get(&device.id).is_some_and(|last| last == id) {
+            log::debug!("{}: that is here already", device.name);
+            return Ok(());
+        }
         let made = if files.is_empty() { Ok(self.types(device, id, &data, &types)) } else { self.files(device, id, files) };
         let put = made.and_then(|(content, what)| {
             if content.is_empty() {
@@ -747,6 +757,10 @@ impl Shared {
             }
             Ok(self.latest.put(at, || self.board.offer(content))?.map(|_| what))
         });
+        if let Ok(Some(_)) = put {
+            taken.insert(device.id.clone(), id.into());
+        }
+        drop(taken);
         match put {
             Ok(None) => Ok(()),
             Ok(Some(what)) => {
@@ -882,7 +896,7 @@ impl Share {
         let state = State { seq: (unix_time() * 1000.0) as i64, port: net.port, ..State::default() };
         let shared = Arc::new(Shared {
             folder: folder.into(), board, latest, mount_at: mount.into(), told, net, known: Arc::new(Devices::new(&folder.join("devices.json"))),
-            pairing: Mutex::default(), me: Mutex::default(), state: Mutex::new(state), changed: Condvar::new(), mount: Mutex::default(),
+            pairing: Mutex::default(), me: Mutex::default(), state: Mutex::new(state), changed: Condvar::new(), mount: Mutex::default(), taken: Mutex::default(),
             control: Mutex::default(), answering: AtomicU64::new(0),
         });
         let keeper = shared.clone();
@@ -1150,6 +1164,38 @@ mod tests {
         assert!(!asking.is_finished());
         mac.ask(-1); // ends the one before
         assert_eq!(asking.join().unwrap(), json!({"seq": seq + 2, "wants": [], "bye": false}));
+    }
+
+    #[test]
+    fn told_twice() {
+        let rig = rig();
+        let mac = rig.mac("Studio");
+        rig.share.start();
+        assert_eq!(mac.copied(text("a", 1.0, "one")), 200);
+        // Our answer got lost, so it tells us again. This time it was faster on its way
+        assert_eq!(mac.copied(text("a", 0.5, "one")), 200);
+        assert_eq!((rig.desk.offers(), rig.said.try_iter().count()), (1, 1));
+        // The desktop did not take it: then it is no repetition
+        rig.desk.broken.store(true, Ordering::Release);
+        assert_eq!(mac.copied(text("b", 0.3, "two")), 403);
+        rig.desk.broken.store(false, Ordering::Release);
+        assert_eq!(mac.copied(text("b", 0.2, "two")), 200);
+        assert_eq!((rig.desk.offers(), rig.desk.text()), (2, "two".into()));
+    }
+
+    #[test]
+    fn read_too_late() {
+        let rig = rig();
+        let mac = rig.mac("Studio");
+        rig.share.start();
+        let seq = mac.seq();
+        // The program it was copied in takes its time, and something newer comes from the Mac meanwhile
+        let slow = rig.desk.copy(text_content("mine"));
+        assert_eq!(mac.copied(text("a", 0.0, "theirs")), 200);
+        rig.share.local_change(&slow);
+        // A clipboard manager puts that there once more: the Mac is not told of its own text
+        rig.copy(text_content("theirs"));
+        assert_eq!(mac.seq(), seq);
     }
 
     #[test]

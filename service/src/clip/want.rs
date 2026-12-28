@@ -19,6 +19,8 @@ pub const PATIENCE: Duration = Duration::from_secs(20);
 pub const AGAIN: f64 = 3.0;
 /// A device that has not heard it so many times never will
 const TIMES: usize = 8;
+/// How long the program that reads it may pause, as a film does. It goes on from there with a new request.
+const PAUSE: Duration = Duration::from_secs(600);
 /// Bytes that wait to be read
 const LIMIT: usize = 4 << 20;
 
@@ -134,9 +136,17 @@ impl Want {
 
     /// False if nobody reads it any more
     pub fn feed(&self, piece: Vec<u8>) -> bool {
+        self.feed_within(piece, PAUSE)
+    }
+
+    fn feed_within(&self, piece: Vec<u8>, pause: Duration) -> bool {
         let full = |i: &mut Inside| i.held >= LIMIT && !i.closed && i.over.is_none();
-        let mut inside = self.wait(self.inside.hold(), Duration::from_secs(600), full);
-        if inside.closed || inside.over.is_some() || inside.held >= LIMIT {
+        let mut inside = self.wait(self.inside.hold(), pause, full);
+        if full(&mut inside) {
+            // Whoever reads on is not to wait for more of this one
+            inside.over = Some(Err("it was not read for too long".into()));
+        }
+        if inside.closed || inside.over.is_some() {
             return false;
         }
         if !piece.is_empty() {
@@ -219,6 +229,19 @@ mod tests {
             }
             assert!(n == 20 << 20 && pieces >= 70 && sends.join().unwrap() == 20);
         });
+    }
+
+    #[test]
+    fn a_long_pause() {
+        let w = want();
+        while w.feed_within(vec![7; 1 << 20], Duration::from_millis(20)) {}
+        // What had come is still there. Then it is over at once, so that the rest is asked for
+        let began = Instant::now();
+        for _ in 0..4 {
+            assert_eq!(w.read(1 << 20).unwrap().len(), 1 << 20);
+        }
+        assert_eq!(w.read(1).unwrap_err().kind(), io::ErrorKind::Other);
+        assert!(began.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
