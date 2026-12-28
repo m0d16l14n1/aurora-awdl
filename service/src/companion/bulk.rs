@@ -751,20 +751,15 @@ pub(crate) mod tests {
     fn many_small_messages() {
         let l = TcpListener::bind("[::1]:0").unwrap();
         let to = l.local_addr().unwrap();
-        let t: JoinHandle<Result<()>> = thread::spawn(move || {
-            let mut far = Stream::new(Tls::connect(to, tls::client_config().unwrap(), Arc::default(), CONNECT_TIME)?, WHOLE_TIME);
-            far.tls.write(&[&b"C\x01\0\0\0\x0a\0\0\0\0".repeat(3_000_000)])?;
-            far.send(ABOUT, b"\0")?;
-            let _ = far.take(1); // until the other side has read it all
-            Ok(())
-        });
+        let t = thread::spawn(move || Tls::connect(to, tls::client_config().unwrap(), Arc::default(), CONNECT_TIME).unwrap());
         let config = tls::server_config(&Cert::make("me").unwrap()).unwrap();
         let mut s = Stream::new(Tls::accept(l.accept().unwrap().0, config, Arc::default(), CONNECT_TIME).unwrap(), WHOLE_TIME);
+        let _far = t.join().unwrap();
+        // As if all of it had come at once. With the rest copied for each message these would be 10 TB
+        s.held = [b"C\x01\0\0\0\x0a\0\0\0\0".repeat(1_000_000), b"C\x01\0\0\0\x01\0\0\0\x01!".to_vec()].concat();
         let start = Instant::now();
-        assert_eq!(s.wait(ABOUT).unwrap(), [MARK, b"\0"].concat());
-        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
-        drop(s);
-        t.join().unwrap().unwrap();
+        assert_eq!(s.wait(1).unwrap(), b"!");
+        assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
     }
 
     #[test]

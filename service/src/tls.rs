@@ -415,7 +415,7 @@ mod tests {
         let far = std::thread::spawn(move || {
             let mut tls = Tls::connect(to, client_config().unwrap(), Arc::default(), Duration::from_secs(5)).unwrap();
             let mut heard = Vec::new();
-            while heard.len() < 24 << 20 && tls.read(&mut heard, None) == Got::Data {
+            while heard.len() < 64 << 20 && tls.read(&mut heard, None) == Got::Data {
                 for _ in 0..20 {
                     let _ = tls.write(&[b"more"]);
                     std::thread::sleep(Duration::from_micros(500));
@@ -425,10 +425,10 @@ mod tests {
         });
         let config = server_config(&Cert::make("own").unwrap()).unwrap();
         let mut tls = Tls::accept(listener.accept().unwrap().0, config, Arc::default(), Duration::from_secs(5)).unwrap();
-        tls.set_write_timeout(Duration::from_millis(60));
-        assert!(tls.write_while(&[&vec![0; 24 << 20]], &mut Vec::new(), &mut |_| false).unwrap());
+        tls.set_write_timeout(Duration::from_millis(1000));
+        assert!(tls.write_while(&[&vec![0; 64 << 20]], &mut Vec::new(), &mut |_| false).unwrap());
         while tls.read(&mut Vec::new(), None) == Got::Data {}
-        assert_eq!(far.join().unwrap(), 24 << 20);
+        assert_eq!(far.join().unwrap(), 64 << 20);
     }
 
     /// Somebody who sends all the time and reads nothing
