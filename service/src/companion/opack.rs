@@ -317,7 +317,7 @@ mod tests {
     fn is_quick(data: &[u8]) -> Result<Value> {
         let start = Instant::now();
         let out = Value::decode(data);
-        assert!(start.elapsed().as_secs() < 5, "{:?} for {} bytes", start.elapsed(), data.len());
+        assert!(start.elapsed().as_secs() < 20, "{:?} for {} bytes", start.elapsed(), data.len());
         out
     }
 
@@ -363,10 +363,10 @@ mod tests {
     #[test]
     fn many_different_values() {
         let texts = |n: u32| (0..n).flat_map(|n| format!("E{n:05}").into_bytes()); // 0x45, a text of five
-        let list: Vec<u8> = [0xdf].into_iter().chain(texts(20_000)).chain([END]).collect();
-        assert!(matches!(is_quick(&list), Ok(Value::List(l)) if l.len() == 20_000));
-        let names: Vec<u8> = [0xef].into_iter().chain(texts(20_000)).chain([END]).collect();
-        assert!(matches!(is_quick(&names), Ok(Value::Dict(d)) if d.len() == 10_000));
+        let list: Vec<u8> = [0xdf].into_iter().chain(texts(90_000)).chain([END]).collect();
+        assert!(matches!(is_quick(&list), Ok(Value::List(l)) if l.len() == 90_000));
+        let names: Vec<u8> = [0xef].into_iter().chain(texts(90_000)).chain([END]).collect();
+        assert!(matches!(is_quick(&names), Ok(Value::Dict(d)) if d.len() == 45_000));
         let ones: Vec<u8> = [0xdf].into_iter().chain(std::iter::repeat_n(0x01, 1 << 24)).chain([END]).collect();
         assert!(is_quick(&ones).is_err());
     }

@@ -744,9 +744,10 @@ impl Shared {
         let types: HashMap<&str, i64> = entries("types").map(|(mime, size)| (mime.as_str(), size.as_i64().unwrap_or(-1))).collect();
         let files = msg.get("files").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
         // A device that did not get our answer tells us again, maybe while we are still at it. It took another time to
-        // come, so it can look newer than what is here
+        // come, so it can look newer than what is here. Files can be gone meanwhile with the folder they were in
         let mut taken = self.taken.hold();
-        if taken.get(&device.id).is_some_and(|last| last == id) {
+        let here = || files.is_empty() || self.mount.hold().as_ref().is_some_and(|m| m.has(id));
+        if taken.get(&device.id).is_some_and(|last| last == id) && here() {
             log::debug!("{}: that is here already", device.name);
             return Ok(());
         }
@@ -1034,7 +1035,7 @@ impl Drop for Share {
 mod tests {
     use super::*;
     use crate::clip::testing::{Desk, Ear};
-    use crate::clip::wait_for;
+    use crate::clip::{mount, wait_for};
     use crate::sock::Stop;
     use crate::util::{TempDir, base64};
     use std::sync::mpsc::{Receiver, channel};
@@ -1181,6 +1182,33 @@ mod tests {
         rig.desk.broken.store(false, Ordering::Release);
         assert_eq!(mac.copied(text("b", 0.2, "two")), 200);
         assert_eq!((rig.desk.offers(), rig.desk.text()), (2, "two".into()));
+    }
+
+    /// Files go with the folder that they are in, also when it is another that takes it away
+    #[test]
+    fn told_twice_of_files() {
+        if !mount::available() {
+            return eprintln!("no FUSE here: not tested");
+        }
+        let rig = rig();
+        let mac = rig.mac("Studio");
+        rig.share.start();
+        let files = |age: f64| json!({"id": "a", "age": age, "files": [{"name": "film.mov", "size": 50_000_000}]});
+        let (folder, broken) = (rig.dir.path().join("mount"), || !rig.share.shared.mount.hold().as_ref().is_some_and(|m| m.works()));
+        let here = || folder.join("a/film.mov").exists();
+        assert_eq!(mac.copied(files(1.0)), 200);
+        assert_eq!(mac.copied(files(0.9)), 200);
+        assert!(rig.desk.offers() == 1 && here());
+        mount::unmount(&folder);
+        wait_for("the end of the folder", broken);
+        assert!(!here());
+        assert_eq!(mac.copied(files(0.8)), 200);
+        assert!(rig.desk.offers() == 2 && here());
+        rig.share.stop();
+        rig.share.start();
+        assert!(!here());
+        assert_eq!(mac.copied(files(0.7)), 200);
+        assert!(rig.desk.offers() == 3 && here());
     }
 
     #[test]
