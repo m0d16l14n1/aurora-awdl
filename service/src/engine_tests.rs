@@ -676,9 +676,12 @@ fn a_device_with_an_odd_name_for_itself() {
 
 // ------------------------------------------------------------------------------------------------ sending
 
-/// Nothing listens there
-fn closed_port() -> u16 {
-    std::net::TcpListener::bind("[::1]:0").unwrap().local_addr().unwrap().port()
+/// Nothing listens there, and nobody else gets that port as long as the socket is there.
+fn closed_port() -> (socket2::Socket, u16) {
+    let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None).unwrap();
+    socket.bind(&"[::1]:0".parse::<std::net::SocketAddr>().unwrap().into()).unwrap();
+    let port = socket.local_addr().unwrap().as_socket_ipv6().unwrap().port();
+    (socket, port)
 }
 
 fn answers_with(air: &Air, yes: bool) -> std::thread::JoinHandle<()> {
@@ -760,7 +763,8 @@ fn a_phone_that_is_still_waking_up() {
     // It is in the list, but refuses connections until its receiver runs, on another port here
     let ((phone_air, port), air) = (receiver(), air());
     air.turn_on();
-    let id = air.send_to(closed_port());
+    let (_socket, closed) = closed_port();
+    let id = air.send_to(closed);
     std::thread::sleep(Duration::from_millis(100));
     air.peer_gone("abc");
     Listener::peer(&**air, &phone("abc", "::1", port));
@@ -773,7 +777,8 @@ fn a_phone_that_is_still_waking_up() {
 fn a_phone_that_keeps_refusing() {
     let air = air_with(|o| o.times.refused_for = Duration::from_millis(200));
     air.turn_on();
-    let t = air.ended(&air.send_to(closed_port()));
+    let (_socket, port) = closed_port();
+    let t = air.ended(&air.send_to(port));
     assert_eq!(t["state"], "failed");
     assert!(t["error"].as_str().unwrap().contains("Everyone for 10 Minutes"), "{t}");
 }
@@ -783,7 +788,8 @@ fn cancel_and_off_while_a_phone_refuses() {
     for off in [false, true] {
         let air = air_with(|o| (o.times.refused_for, o.times.refused_again) = (A_WHILE, A_WHILE));
         air.turn_on();
-        let id = air.send_to(closed_port());
+        let (_socket, port) = closed_port();
+        let id = air.send_to(port);
         std::thread::sleep(Duration::from_millis(100));
         let began = Instant::now();
         if off { air.set_enabled(false) } else { assert!(air.cancel(&id)) }
