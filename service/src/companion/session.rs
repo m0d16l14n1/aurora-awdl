@@ -359,11 +359,13 @@ pub(crate) mod tests {
         }
 
         /// As an iPhone does when its screen is locked
+        #[cfg(target_os = "linux")]
         pub(crate) fn lock(&self) {
             self.set(|s| s.away = true);
             self.hang_up();
         }
 
+        #[cfg(target_os = "linux")]
         pub(crate) fn unlock(&self) {
             self.set(|s| s.away = false);
         }

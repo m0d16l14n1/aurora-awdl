@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::archive::{disk_space, fits, open_dir, room_on, split_ending};
+#[cfg(unix)]
+use crate::archive::room_on;
+use crate::archive::{disk_space, fits, open_dir, split_ending};
 use crate::{Error, Result};
 
 /// What came of it
