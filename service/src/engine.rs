@@ -1556,7 +1556,7 @@ impl Host for Engine {
         t.peer = sender.into();
         t.peer_id = s.sender(&remote).1;
         t.files = shown["files"].as_array().into_iter().flatten().filter_map(|f| f["name"].as_str().map(String::from)).collect();
-        t.asked = offer.files.len();
+        t.asked = shown["count"].as_u64().map_or(0, |n| n as usize);
         (t.total, t.trusted, t.by_hand) = (offer.total, known || answer.trust, !auto);
         t.has_link = offer.files.iter().any(is_link);
         if !only_items {
@@ -1706,8 +1706,10 @@ fn shown_offer(o: &http::Offer, known: bool) -> Value {
     let mut types = HashSet::new();
     let some = o.files.iter().enumerate().filter_map(|(i, f)| {
         let kind = shown(&text(&f["FileType"]), "", 100);
-        // One of each type is always there: "300 photos" with a program among them are not 300 photos
-        let first = types.insert(kind.clone());
+        // One of each type is always there: "300 photos" with a program among them are not 300 photos. The type is
+        // the sender's word, so the ending counts too
+        let ending = f["FileName"].as_str().and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_lowercase());
+        let first = types.insert((kind.clone(), ending));
         (i < MAX_SHOWN || first).then(|| json!({"name": shown(&text(&f["FileName"]), "", 255), "type": kind, "is_dir": f["FileIsDirectory"] == true}))
     });
     let mut files: Vec<Value> = some.take(2 * MAX_SHOWN).collect();

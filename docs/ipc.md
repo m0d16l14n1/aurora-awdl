@@ -67,7 +67,7 @@ when nobody answered, `gone` when the sender gave up), `TransferChanged [transfe
   `starting`, `error`, `unavailable`), `detail` (why not, for the user), `receive_mode`, `until` (Unix time, 0: no limit), `name`.
 - **peer**: `id`, `name`, `model`, `kind` (`phone`, `tablet`, `laptop`, `desktop`, `computer` or `other`), `resolved` (it can be sent to),
   `takes_files`.
-- **offer**: `id`, `sender`, `model`, `kind`, `trusted`, `files` (`[{name, type}]`: of more than 100 only some, one of each type among them),
+- **offer**: `id`, `sender`, `model`, `kind`, `trusted`, `files` (`[{name, type}]`: of more than 100 only some, one of each type and ending among them),
   `count` (how many files there are), `total` (bytes), `icon` (a preview, JPEG or PNG in base64),
   `expires_in` (seconds).
 - **transfer**: `id`, `direction` (`in`, `out`), `peer`, `peer_id`, `files` (names), `count` (how many there are;

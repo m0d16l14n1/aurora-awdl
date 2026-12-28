@@ -474,12 +474,44 @@ fn a_request_with_very_many_files() {
     assert_eq!(asking.join().unwrap(), 200);
     assert_eq!((&air.last()["count"], &air.last()["total"]), (&2000.into(), &shown["total"]));
     assert!(air.grants.take("fe80::1").unwrap().max_bytes > 2000 * (3 << 20)); // there is room for all of them
-    // Something else among the photos is shown, wherever it is
-    files.push(file("tool.exe".into(), "public.data"));
-    let (shown, asking) = ask(plist::dict([("Files", Plist::Array(files))]));
-    assert_eq!(shown["files"].as_array().unwrap().last().unwrap()["name"], "tool.exe");
-    air.say(false);
-    assert_eq!(asking.join().unwrap(), 401);
+    // Something else among the photos is shown, wherever it is and whatever it is said to be
+    for kind in ["public.data", "public.heic"] {
+        files.push(file("tool.exe".into(), kind));
+        let (shown, asking) = ask(plist::dict([("Files", Plist::Array(files.clone()))]));
+        assert_eq!(shown["files"].as_array().unwrap().last().unwrap()["name"], "tool.exe");
+        air.say(false);
+        assert_eq!(asking.join().unwrap(), 401);
+        files.pop();
+    }
+    // The number of links is the true one too
+    let (shown, asking) = ask(plist::dict([("Items", Plist::Array(vec!["text".into(); 300]))]));
+    air.say(true);
+    assert_eq!((asking.join().unwrap(), &shown["count"], &air.last()["count"]), (200, &300.into(), &300.into()));
+}
+
+#[test]
+fn very_many_files_arrive() {
+    let ((other, port), air) = (receiver(), air());
+    air.turn_on();
+    let (from, long) = (TempDir::new(), "Отпуск у моря ".repeat(8));
+    let live = (0..300).flat_map(|i| ["HEIC", "MOV"].map(|end| format!("{long}{i}.{end}")));
+    let paths: Vec<PathBuf> = live.chain(["Anna.vcf".into(), "Text.txt".into()]).map(|name| from.path().join(name)).collect();
+    for path in &paths {
+        std::fs::write(path, path.to_str().unwrap()).unwrap();
+    }
+    Listener::peer(&**air, &phone("abc", "::1", port));
+    let id = air.send("abc", Bundle::from_paths(&paths).unwrap()).unwrap();
+    let shown = wait_for("the request", || other.offers().first().cloned());
+    assert_eq!((&shown["count"], shown["files"].as_array().unwrap().len()), (&602.into(), MAX_SHOWN + 2));
+    other.say(true);
+    assert_eq!(air.ended(&id)["state"], "done");
+    let got = other.ended(other.last()["id"].as_str().unwrap());
+    assert_eq!((&got["state"], &got["count"], got["files"].as_array().unwrap().len()), (&"done".into(), &602.into(), 602));
+    let mut here: Vec<String> = got["paths"].as_array().unwrap().iter().map(|p| std::fs::read_to_string(p.as_str().unwrap()).unwrap()).collect();
+    here.sort();
+    let mut sent: Vec<&str> = paths.iter().map(|p| p.to_str().unwrap()).collect();
+    sent.sort();
+    assert_eq!(here, sent);
 }
 
 #[test]
