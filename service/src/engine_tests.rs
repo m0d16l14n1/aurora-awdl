@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::*;
 use crate::link::{State as LinkState, System};
 use crate::mdns::Listener;
+use crate::serve::{Place, Places};
 use crate::tlv::Heard;
+use crate::upload::Granted;
 use crate::util::{TempDir, token_hex};
 
 const A_WHILE: Duration = Duration::from_secs(10);
@@ -513,15 +515,22 @@ fn requests() {
     assert!(!air.answer("o1", true, false));
 }
 
+/// A connection that requests can come over
+fn connection(air: &Air) -> Arc<Granted> {
+    let place = Place::take(&Arc::new(Places::new(8, 8)), "fe80::1").unwrap();
+    Arc::new(Granted::new(air.engine.clone(), Arc::new(place)))
+}
+
 #[test]
 fn a_request_with_very_many_files() {
     let air = air();
     air.turn_on();
     air.set_receive_mode("everyone", 0).unwrap();
     // The request as it comes from the network
+    let link = connection(&air);
     let ask = |all: Plist| {
-        let (engine, body) = (air.engine.clone(), all.to_binary());
-        let asking = std::thread::spawn(move || http::respond(&*engine, "/Ask", &body, "fe80::1", &mut || false).0);
+        let (engine, link, body) = (air.engine.clone(), link.clone(), all.to_binary());
+        let asking = std::thread::spawn(move || http::respond(&*engine, "/Ask", &body, &link, &mut || false).0);
         (wait_for("the request", || air.offers().first().cloned()), asking)
     };
     let file = |name: String, kind: &str| {
@@ -534,7 +543,7 @@ fn a_request_with_very_many_files() {
     air.say(true);
     assert_eq!(asking.join().unwrap(), 200);
     assert_eq!((&air.last()["count"], &air.last()["total"]), (&2000.into(), &shown["total"]));
-    assert!(air.grants.take("fe80::1").unwrap().max_bytes > 2000 * (3 << 20)); // there is room for all of them
+    assert!(air.grants.take("fe80::1", &[]).unwrap().max_bytes > 2000 * (3 << 20)); // there is room for all of them
     // Something else among the photos is shown, wherever it is and whatever it is said to be
     for kind in ["public.data", "public.heic"] {
         files.push(file("tool.exe".into(), kind));
@@ -550,7 +559,7 @@ fn a_request_with_very_many_files() {
     assert_eq!((asking.join().unwrap(), &shown["count"], &air.last()["count"]), (200, &300.into(), &300.into()));
     // So many that they would fill the memory while the question waits
     let all = plist::dict([("Files", Plist::Array(vec![plist::dict([("FileName", "a".into())]); http::MAX_FILES + 1]))]);
-    assert_eq!(http::respond(&**air, "/Ask", &all.to_binary(), "fe80::1", &mut || false).0, 400);
+    assert_eq!(http::respond(&**air, "/Ask", &all.to_binary(), &link, &mut || false).0, 400);
 }
 
 #[test]
@@ -586,8 +595,8 @@ fn a_request_with_very_long_words() {
     let long = || Plist::from("x".repeat(3 << 20));
     let file = plist::dict([("FileName", long()), ("FileType", long()), ("FileBomPath", long()), ("FileIcon", Plist::Data(vec![1; 3 << 20]))]);
     let body = plist::dict([("SenderComputerName", long()), ("SenderModelName", long()), ("SenderID", long()), ("Files", Plist::Array(vec![file]))]).to_binary();
-    let engine = air.engine.clone();
-    let asking = std::thread::spawn(move || http::respond(&*engine, "/Ask", &body, "fe80::1", &mut || false).0);
+    let (engine, link) = (air.engine.clone(), connection(&air));
+    let asking = std::thread::spawn(move || http::respond(&*engine, "/Ask", &body, &link, &mut || false).0);
     let shown = wait_for("the request", || air.offers().first().cloned());
     assert!(shown.to_string().len() < 5000, "{} bytes", shown.to_string().len()); // the bus closes the connection over a message that is too big
     air.say(false);

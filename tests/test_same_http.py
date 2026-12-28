@@ -429,6 +429,9 @@ class SameHttp(unittest.TestCase):
                 return out
             if last and last in e:
                 return out
+            if "ask" in e: # the service keeps no more of a file than this
+                files = [{k: v for k, v in f.items() if k in ("FileName", "FileType", "FileBomPath", "FileIsDirectory", "FileSize")} for f in e["ask"][4]]
+                e = {**e, "ask": [*e["ask"][:4], files, *e["ask"][5:]]}
             out.append({**e, "error": bool(e["error"])} if "ended" in e else e)
 
     def test_servers_1(self):
