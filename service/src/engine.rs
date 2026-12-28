@@ -13,6 +13,7 @@
 //! Three things happen without the lock, for they wait for threads that want it: AWDL coming up or going
 //! down (`life` keeps the two apart), a request waiting for its answer, and sending.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{Ipv6Addr, SocketAddrV6};
@@ -1367,7 +1368,17 @@ impl mdns::Listener for Engine {
                 p.host = new.host_name.clone();
                 self.tell_peers(s);
             }
-        } else if s.peers.len() < MAX_PEERS {
+        } else {
+            if s.peers.len() >= MAX_PEERS {
+                // Make room: the one that failed most, of these the one not heard from for longest
+                let worst = s.peers.values().filter(|p| !p.resolved).max_by_key(|p| (p.fails, Reverse(p.last_seen)));
+                let Some(worst) = worst.map(|p| p.id.clone()) else {
+                    log::debug!("{MAX_PEERS} devices are in the list already: no room for {id}");
+                    return;
+                };
+                log::debug!("The list of devices is full: {id} takes the place of {worst}");
+                s.peers.remove(&worst);
+            }
             s.peers.insert(id.clone(), Peer {
                 id, ipv6: new.ipv6, port: new.port, host: new.host_name.clone(), name: String::new(), model: String::new(),
                 takes_files: true, resolved: false, resolving: false, fails: 0, ask_at: now, quic_port, last_seen: now,

@@ -728,6 +728,24 @@ fn a_new_device_among_many_that_never_answer() {
     assert!(began.elapsed() < Duration::from_secs(2)); // the others take five seconds to fail
 }
 
+#[test]
+fn a_new_device_when_the_list_is_full() {
+    let air = air();
+    air.turn_on();
+    let (later, now) = (Instant::now() + Duration::from_secs(60), Instant::now());
+    for i in 0..MAX_PEERS {
+        let (id, fails) = (format!("p{i}"), if i == 7 { 3 } else { 1 });
+        air.engine.state.hold().peers.insert(id.clone(), Peer { id, fails, ask_at: later, last_seen: now, ..a_peer() });
+    }
+    Listener::peer(&**air, &phone("new", "::1", closed_port()));
+    let there = |id: &str| air.peers().iter().any(|p| p["id"] == id);
+    assert_eq!((air.peers().len(), there("new"), there("p7")), (MAX_PEERS, true, false));
+    // Those that have a name stay
+    air.engine.state.hold().peers.values_mut().for_each(|p| p.resolved = true);
+    Listener::peer(&**air, &phone("newer", "::1", closed_port()));
+    assert_eq!((air.peers().len(), there("new"), there("newer")), (MAX_PEERS, true, false));
+}
+
 // ------------------------------------------------------------------------------------------------ sending
 
 /// Nothing listens there
