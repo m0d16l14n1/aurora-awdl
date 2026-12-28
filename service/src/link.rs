@@ -8,6 +8,7 @@ use std::net::Ipv6Addr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::mdns::{self, Mdns, ServiceRecord};
 use crate::tlv::Heard;
 use crate::util::{Event, Lock, unhex};
 use crate::{Error, Result};
@@ -181,6 +182,14 @@ impl Link {
         Ok(found)
     }
 
+    /// The same for a program without the rights to it: if the service has it on already, it stays as it is
+    pub fn ready(&self) -> Result<Interface> {
+        match self.find().filter(|on| self.state().up && self.system.usable(on)) {
+            Some(on) => Ok(on),
+            None => self.up(&Event::default()),
+        }
+    }
+
     /// Turn it off, which ends AWDL in the driver and in the firmware
     pub fn down(&self) {
         if let Err(e) = self.system.set_up(false) {
@@ -305,6 +314,31 @@ impl Neighbors {
     pub fn again(&self) {
         self.known.hold().done.clear();
     }
+}
+
+impl mdns::Listener for Neighbors {
+    fn source(&self, ip: Ipv6Addr) {
+        self.know(ip);
+    }
+}
+
+/// Look for services of these types on this interface, for so long. What was found of the first one, with
+/// its devices entered as neighbours: the next thing is a connection to one of them.
+pub fn look(on: &Interface, types: &[&str], time: Duration) -> Result<Vec<ServiceRecord>> {
+    let neighbors = Arc::new(Neighbors::start(on));
+    let mdns = Mdns::start(mdns::Core::new(&on.name, types, Duration::ZERO), on.index, neighbors.clone())?;
+    let end = Instant::now() + time;
+    loop {
+        types.iter().for_each(|t| mdns.ask(t));
+        let left = end.saturating_duration_since(Instant::now());
+        std::thread::sleep(left.min(Duration::from_millis(800)));
+        if left <= Duration::from_millis(800) {
+            break;
+        }
+    }
+    let found = types.first().map(|t| mdns.services(t)).unwrap_or_default();
+    found.iter().filter_map(|s| s.ipv6).for_each(|ip| neighbors.know(ip));
+    Ok(found)
 }
 
 fn enter(on: &Interface, ip: Ipv6Addr, mac: Mac) {

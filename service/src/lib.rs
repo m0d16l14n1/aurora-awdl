@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! AWDL file sharing without a screen: what the service and the `aurora-awdl` command are made of.
 
+#[cfg(target_os = "linux")]
+pub mod airplay;
 pub mod archive;
 pub mod ble;
 pub mod bluetooth;
