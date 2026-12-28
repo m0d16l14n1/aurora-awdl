@@ -60,10 +60,13 @@ Core::Core(const QJsonObject &options)
     , m_trusted(new RowModel({"name", "kind", "line"}, this))
 {
     QJsonObject o = options;
-    // For trying it out, in the widget too: "demo", "session", or the path of a socket
-    if (const QString backend = qEnvironmentVariable("AURORA_AWDL_BACKEND"); !backend.isEmpty() && !o.contains("backend"_L1)) {
+    // For trying it out, in the widget too: "demo", "session", or the path of a socket. The tests press every
+    // button, so they never get the service of this computer
+    const bool testing = QCoreApplication::applicationName() == "qmltestrunner"_L1;
+    const QString backend = qEnvironmentVariable("AURORA_AWDL_BACKEND", testing ? u"demo"_s : QString());
+    if (!backend.isEmpty() && !o.contains("backend"_L1)) {
         o.insert("backend"_L1, backend);
-        o.insert("scene"_L1, qEnvironmentVariable("AURORA_AWDL_SCENE"));
+        o.insert("scene"_L1, qEnvironmentVariable("AURORA_AWDL_SCENE", testing ? u"offer"_s : QString()));
     }
     o.insert("portal"_L1, QGuiApplication::platformName() != "offscreen"_L1); // pictures and tests are on no desktop
     o.insert("clock12"_L1, QLocale().timeFormat(QLocale::ShortFormat).contains("AP"_L1, Qt::CaseInsensitive));
