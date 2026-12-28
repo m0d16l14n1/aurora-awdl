@@ -27,6 +27,21 @@ from tests.ui_probe import Ui
 
 ROOT = Path(__file__).resolve().parent.parent
 INSIDE = os.environ.get("AWDL_TEST_NS") == "1"
+
+
+def _program(variable: str, name: str, module: str) -> list:
+    """The one that is named, else what cargo built last, else the older one in Python."""
+    if path := os.environ.get(variable):
+        return [path]
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "service" / "target"))
+    built = [p for kind in ("debug", "release") if (p := target / kind / name).exists()]
+    if built:
+        return [str(max(built, key=lambda p: p.stat().st_mtime))]
+    return [sys.executable, "-W", "ignore", "-m", module]
+
+
+DAEMON = _program("AWDL_TEST_DAEMON", "aurora-awdld", "aurora_awdl.daemon")
+COMMAND = _program("AWDL_TEST_COMMAND", "aurora-awdl", "aurora_awdl.cli")
 SETUP = """
 mount -t sysfs sysfs /sys  # the interfaces of this namespace
 ip link set lo up
@@ -88,8 +103,7 @@ class ServiceTests(unittest.TestCase):
         (cls.state / "outgoing" / "left-over").write_text("from a run that was killed")
         cls.log = open(cls.dir / "daemon.log", "w+")
         cls.daemon = subprocess.Popen(
-            [sys.executable, "-W", "ignore", "-m", "aurora_awdl.daemon", "--session-bus", "--no-ble", "--no-polkit",
-             "--no-neighbors", "--quiet-start", "0", "--state-dir", str(cls.state), "--name", "Aurora Air", "-v"],
+            [*DAEMON, "--session-bus", "--no-ble", "--no-polkit", "--no-neighbors", "--quiet-start", "0", "--state-dir", str(cls.state), "--name", "Aurora Air", "-v"],
             stdout=cls.log, stderr=subprocess.STDOUT, cwd=ROOT)
         cls.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         cls.logind()
@@ -237,7 +251,7 @@ class ServiceTests(unittest.TestCase):
         del want["Trip/secret"]
         root = min(got, key=lambda p: len(p.parts)).parent
         self.assertEqual(tree(root), want)
-        self.wait(lambda: not list((self.state / "outgoing").iterdir()), "the outbox to be emptied")
+        self.wait(lambda: not list(self.state.glob("outgoing/*")), "the outbox to be emptied")
         fds = [os.readlink(f) for f in Path(f"/proc/{self.daemon.pid}/fd").iterdir() if f.is_symlink()]
         self.assertFalse([f for f in fds if "/src/" in f], "descriptors left open")
 
@@ -407,8 +421,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(saved(), "everyone")
 
     def command(self, *args, stdin=None, **kw):
-        return subprocess.Popen([sys.executable, "-W", "ignore", "-m", "aurora_awdl.cli", *map(str, args)], cwd=ROOT,
-                                stdin=subprocess.PIPE if stdin else subprocess.DEVNULL, stdout=subprocess.PIPE,
+        return subprocess.Popen([*COMMAND, *map(str, args)], cwd=ROOT, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, **kw)
 
     def said(self, *args, stdin=None):
@@ -499,9 +512,13 @@ class ServiceTests(unittest.TestCase):
 
     def test_8_the_interface_was_turned_off(self):
         """By hand, or by a program that tidies up networks: AWDL finds out and comes back."""
+        from gi.repository import Gio
+        name, states = "org.aurora.Awdl1", []  # it can be back before we ask
+        self.bus.signal_subscribe(name, name, "StateChanged", None, None, Gio.DBusSignalFlags.NONE,
+                                  lambda *a: states.append(a[5].unpack()[0]))
         subprocess.run(["ip", "link", "set", "awdl0", "down"], check=True)
-        self.wait(lambda: not self.call("GetState")["enabled"], "the service to notice", 15)
-        self.assertTrue(self.call("GetState")["wanted"])
+        self.wait(lambda: any(not s["enabled"] for s in states), "the service to notice", 15)
+        self.assertTrue(all(s["wanted"] for s in states))
         self.wait(lambda: self.call("GetState")["enabled"] and self.near(), "the peer again")
         end = self.ended(self.send_files([ROOT / "README.md"]))
         self.assertEqual((end["state"], end["peer_id"]), ("done", self.near()[0]["id"]))

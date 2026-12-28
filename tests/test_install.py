@@ -2,11 +2,12 @@
 """install.sh puts the program where it works, and takes all of it away again.
 
 It runs as the root of a user namespace of its own, in a root folder in memory, and sees no processes or
-services of this computer. AWDL_UI_BUILD names the finished
-build of ui/ (else that part is left out).
+services of this computer. AWDL_SERVICE_BUILD names the folder with the finished aurora-awdl and aurora-awdld,
+AWDL_UI_BUILD the finished build of ui/ (else that part is left out).
 """
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -14,7 +15,9 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+SERVICE = os.environ.get("AWDL_SERVICE_BUILD", "")
 BUILD = os.environ.get("AWDL_UI_BUILD", "")
+VERSION = re.search(r'^version = "(.+)"', (ROOT / "service/Cargo.toml").read_text(), re.M)[1]
 WRITTEN = """usr/bin usr/lib/systemd/system usr/lib/systemd/user usr/lib/qt6/qml/org/aurora/awdl usr/share/dbus-1/system.d
 usr/share/dbus-1/system-services usr/share/polkit-1/actions usr/share/applications usr/share/kio/servicemenus
 usr/share/nautilus-python/extensions usr/share/nemo/actions usr/share/Thunar/sendto usr/share/plasma/plasmoids
@@ -49,7 +52,8 @@ quiet bash ./install.sh --uninstall --purge  # an older one of this computer
 new > /tmp/before
 quiet bash ./install.sh --no-deps $OPTIONS
 echo INSTALLED; new | comm -13 /tmp/before -
-echo RUN; aurora-awdl --help > /dev/null && echo "command line"
+echo RUN; aurora-awdl --version; aurora-awdld --version
+aurora-awdl clipboard --help > /dev/null && echo "tools"
 echo '{"do":"hint"}' | timeout 20 /usr/lib/aurora-awdl/session 2>/dev/null | head -c 11; echo
 if [ -x /usr/bin/aurora-awdl-ui ]; then
   QT_QPA_PLATFORM=offscreen timeout 20 aurora-awdl-gtk --demo=main --shot=/tmp/a.png 2>&1
@@ -59,13 +63,15 @@ echo LEFT; new | comm -13 /tmp/before -
 """
 
 
+@unittest.skipUnless(SERVICE, "AWDL_SERVICE_BUILD is not set")
 @unittest.skipUnless(shutil.which("unshare") and shutil.which("bash"), "no unshare")
 class InstallTests(unittest.TestCase):
     def run_it(self, options="", **env):
         with tempfile.TemporaryDirectory() as t:
-            vars = {k: v for k, v in os.environ.items() if not k.startswith(("SUDO_", "AWDL_UI", "QML", "LD_"))}
+            vars = {k: v for k, v in os.environ.items() if not k.startswith(("SUDO_", "AWDL_", "QML", "LD_"))}
             res = subprocess.run(["unshare", "-rUmpf", "--mount-proc", "bash", "-ec", SANDBOX], capture_output=True, text=True, timeout=float(os.environ.get("AWDL_TEST_TIMEOUT", 100)),
-                                 env={**vars, "T": t, "SRC": str(ROOT), "OPTIONS": options, "WRITTEN": WRITTEN, "INSIDE": INSIDE, **env})
+                                 env={**vars, "T": t, "SRC": str(ROOT), "OPTIONS": options, "WRITTEN": WRITTEN, "INSIDE": INSIDE,
+                                      "AWDL_SERVICE_BUILD": SERVICE, **env})
         if "INSTALLED" not in res.stdout and "mount" in res.stderr:
             self.skipTest(f"no user namespace: {res.stderr.strip()[-200:]}")
         self.assertEqual(res.returncode, 0, res.stdout[-3000:] + res.stderr[-3000:])
@@ -77,7 +83,7 @@ class InstallTests(unittest.TestCase):
         files, ran, left = self.run_it("--no-window")
         self.assertTrue("/usr/bin/aurora-awdld" in files)
         self.assertFalse([f for f in files if "aurora-awdl-ui" in f or "/qml/" in f or "plasmoids" in f])
-        self.assertEqual(ran, ["command line", '{"t": "clip'])
+        self.assertEqual(ran, [f"aurora-awdl {VERSION}", f"aurora-awdld {VERSION}", "tools", '{"t": "clip'])
         self.assertEqual(left, [])
 
     @unittest.skipUnless(BUILD, "AWDL_UI_BUILD is not set")
@@ -86,8 +92,8 @@ class InstallTests(unittest.TestCase):
         for name in ("bin/aurora-awdl-ui", "bin/aurora-awdl-gtk", "lib/aurora-awdl/session"):
             self.assertTrue("/usr/" + name in files, name)
         self.assertTrue([f for f in files if f.endswith("/qml/org/aurora/awdl/qmldir")])
-        self.assertEqual(ran[:2], ["command line", '{"t": "clip'])
-        self.assertIn("saved", ran[2])
+        self.assertEqual(ran[2:4], ["tools", '{"t": "clip'])
+        self.assertIn("saved", ran[4])
         self.assertEqual(left, [])
 
 
