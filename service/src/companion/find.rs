@@ -236,8 +236,10 @@ fn ask_with(sock: &UdpSocket, to: SocketAddrV4, service: &str, time: Duration, w
     let mut packet = [0; 9000];
     loop {
         if start.elapsed() >= AGAIN * rounds {
-            sock.send_to(&question, to)?;
-            asked.clear();
+            match sock.send_to(&question, to) {
+                Err(e) if rounds == 0 => return Err(e.into()),
+                _ => asked.clear(), // the network may be gone by now: what was heard counts
+            }
             rounds += 1;
         }
         for (name, kind) in heard.missing() {
@@ -306,6 +308,24 @@ mod tests {
         assert_eq!(found, [Found { name: "Ann.s Mac".into(), host: "anns-mac.local.".into(), port: 49152, ip: Some([192, 0, 2, 7].into()) }]);
         // The last question may still be on its way when we are done
         assert_eq!(t.join().unwrap(), [TYPE_PTR, TYPE_PTR, TYPE_SRV, TYPE_A, TYPE_AAAA]);
+    }
+
+    /// The network goes away after the first answer
+    #[test]
+    fn what_was_found_stays() {
+        let (device, me) = (UdpSocket::bind("0.0.0.0:0").unwrap(), UdpSocket::bind("127.0.0.1:0").unwrap());
+        me.set_broadcast(true).unwrap();
+        device.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (to, off) = (SocketAddrV4::new(Ipv4Addr::new(127, 255, 255, 255), device.local_addr().unwrap().port()), me.try_clone().unwrap());
+        let t = thread::spawn(move || {
+            let from = device.recv_from(&mut [0; 1500]).unwrap().1;
+            off.set_broadcast(false).unwrap(); // nothing more goes out to that address
+            device.send_to(&announce("Mac", "mac.local.", Some([192, 0, 2, 1].into())), from).unwrap();
+        });
+        let found = ask_with(&me, to, COMPANION_SERVICE, Duration::from_millis(1200), &|_| false).unwrap();
+        assert_eq!(found.len(), 1);
+        t.join().unwrap();
+        assert!(ask_with(&me, to, COMPANION_SERVICE, Duration::from_millis(1200), &|_| false).is_err());
     }
 
     #[test]
