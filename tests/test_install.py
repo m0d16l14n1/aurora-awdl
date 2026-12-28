@@ -51,6 +51,11 @@ cd "$SRC"
 quiet bash ./install.sh --uninstall --purge  # an older one of this computer
 new > /tmp/before
 quiet bash ./install.sh --no-deps $OPTIONS
+if [ -n "$KEEP" ]; then  # a newer version, whose window cannot be built
+  mkdir /tmp/bin; printf '#!/bin/sh\nexit 1\n' > /tmp/bin/cmake; chmod 755 /tmp/bin/cmake
+  PATH=/tmp/bin:$PATH AWDL_UI_BUILD= quiet bash ./install.sh --no-deps
+  echo '{"do":"hint"}' | timeout 20 /usr/lib/aurora-awdl/session 2>/dev/null | head -c 10; echo " KEPT"
+fi
 echo INSTALLED; new | comm -13 /tmp/before -
 echo RUN; aurora-awdl --version; aurora-awdld --version
 echo '{"do":"hint"}' | timeout 20 aurora-awdl session 2>/dev/null | head -c 10; echo
@@ -69,12 +74,13 @@ class InstallTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             vars = {k: v for k, v in os.environ.items() if not k.startswith(("SUDO_", "AWDL_", "QML", "LD_"))}
             res = subprocess.run(["unshare", "-rUmpf", "--mount-proc", "bash", "-ec", SANDBOX], capture_output=True, text=True, timeout=float(os.environ.get("AWDL_TEST_TIMEOUT", 100)),
-                                 env={**vars, "T": t, "SRC": str(ROOT), "OPTIONS": options, "WRITTEN": WRITTEN, "INSIDE": INSIDE,
+                                 env={**vars, "T": t, "SRC": str(ROOT), "OPTIONS": options, "WRITTEN": WRITTEN, "INSIDE": INSIDE, "KEEP": "",
                                       "AWDL_SERVICE_BUILD": SERVICE, **env})
         if "INSTALLED" not in res.stdout and "mount" in res.stderr:
             self.skipTest(f"no user namespace: {res.stderr.strip()[-200:]}")
         self.assertEqual(res.returncode, 0, res.stdout[-3000:] + res.stderr[-3000:])
         out = res.stdout
+        self.before = out.split("INSTALLED\n")[0]
         parts = [out.split("INSTALLED\n")[1].split("RUN\n")[0], out.split("RUN\n")[1].split("LEFT\n")[0], out.split("LEFT\n")[1]]
         return [p.splitlines() for p in parts]
 
@@ -92,6 +98,15 @@ class InstallTests(unittest.TestCase):
             self.assertTrue("/usr/" + name in files, name)
         self.assertTrue([f for f in files if f.endswith("/qml/org/aurora/awdl/qmldir")])
         self.assertEqual(ran[2], '{"t":"clip')
+        self.assertIn("saved", ran[3])
+        self.assertEqual(left, [])
+
+    @unittest.skipUnless(BUILD, "AWDL_UI_BUILD is not set")
+    def test_a_window_that_is_kept(self):
+        """One from before 2.2 starts /usr/lib/aurora-awdl/session."""
+        files, ran, left = self.run_it(AWDL_UI_BUILD=BUILD, KEEP="yes")
+        self.assertTrue({"/usr/bin/aurora-awdl-ui", "/usr/lib/aurora-awdl/session", "/usr/lib/aurora-awdl/window-files.txt"} <= set(files), files)
+        self.assertIn('{"t":"clip KEPT', self.before)
         self.assertIn("saved", ran[3])
         self.assertEqual(left, [])
 

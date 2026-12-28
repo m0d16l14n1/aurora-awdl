@@ -206,7 +206,11 @@ say "Installing"
 KEPT=
 if [ "$WINDOW" = keep ]; then KEPT=$(cat "$LIB/window-files.txt"); else remove_window; fi
 rm -rf "$LIB"; install -d "$LIB"
-[ -z "$KEPT" ] || printf '%s\n' "$KEPT" > "$LIB/window-files.txt"
+if [ -n "$KEPT" ]; then
+  printf '%s\n' "$KEPT" > "$LIB/window-files.txt"
+  # A window from before 2.2 looks here for what shares the clipboard and shows the second display
+  printf '#!/bin/sh\nexec /usr/bin/aurora-awdl session "$@"\n' > "$LIB/session"; chmod 755 "$LIB/session"
+fi
 # The service and the command. In place of a running one, not into it
 for f in aurora-awdl aurora-awdld; do
   install -m755 "$SERVICE/$f" "/usr/bin/.$f.new" && mv -f "/usr/bin/.$f.new" "/usr/bin/$f"

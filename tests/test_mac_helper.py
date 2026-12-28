@@ -4,6 +4,7 @@ finds computers, its installer, and what it needs being there. Only a Mac can sh
 
 import ctypes
 import importlib.util
+import os
 from pathlib import Path
 import random
 import re
@@ -232,7 +233,7 @@ class InstallTests(unittest.TestCase):
                                         f'echo "$@" >> {tmp}/launchctl'}.items():
             (tools / name).write_text(f"#!/bin/sh\n{text}\n")
             (tools / name).chmod(0o755)
-        return subprocess.run(["bash", *(["-s", "--"] if curl else [str(self.SCRIPT)]), *args], capture_output=True,
+        return subprocess.run([os.environ.get("AWDL_TEST_BASH", "bash"), *(["-s", "--"] if curl else [str(self.SCRIPT)]), *args], capture_output=True,
                               text=True, timeout=30, input=self.SCRIPT.read_text() if curl else "", cwd=tmp,
                               env={"HOME": str(home), "PATH": f"{tools}:/usr/bin:/bin"}), home
 
@@ -274,6 +275,11 @@ class InstallTests(unittest.TestCase):
             self.assertIn("Nothing was changed", res.stderr)
             self.assertEqual(list(home.iterdir()), [])
             self.assertFalse((Path(tmp) / "launchctl").exists())
+
+    def test_for_the_bash_of_a_mac(self):
+        """3.2 does not expand {a,b} in an array after "local": all of it is one word there. With such a bash in
+        AWDL_TEST_BASH the other tests here find that too."""
+        self.assertNotRegex(self.SCRIPT.read_text(), r"(?m)^\s*(local|declare|readonly|export)\b.*=\(.*\{")
 
     def test_not_a_mac(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -34,8 +34,9 @@ main() {
   local raw=https://raw.githubusercontent.com/m0d16l14n1/aurora-awdl/main
   local lib="$HOME/.local/share/aurora-clip"
   local plist="$HOME/Library/LaunchAgents/$label.plist" log="$HOME/Library/Logs/aurora-clip.log"
-  local files=(mac/aurora_clip/{__init__,clipcopy,clippair,cliplink,mdns}.py mac/aurora-clip.py)
-  local action=install pair=yes a f src tmp py
+  local action=install pair=yes a f src tmp py files
+  # On a line of its own: the bash of macOS (3.2) makes one word of it after "local"
+  files=(mac/aurora_clip/{__init__,clipcopy,clippair,cliplink,mdns}.py mac/aurora-clip.py)
   for a in "$@"; do
     case "$a" in
       --uninstall) action=uninstall ;;
