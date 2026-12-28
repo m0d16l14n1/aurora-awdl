@@ -50,9 +50,9 @@ Arch Linux ARM / Omarchy, Debian or Fedora:
 curl -fsSL https://raw.githubusercontent.com/m0d16l14n1/aurora-awdl/main/install.sh | sudo bash
 ```
 
-It installs what is needed (Python 3 with PyGObject, Qt 6, iproute2, openssl, BlueZ, polkit, fuse3), the code
-into `/usr/lib/aurora-awdl` (including vendored `aioquic` when present), the `aurora-awdl`, `aurora-awdld` and
-`aurora-awdl-ui` commands, the service, D-Bus and polkit files, the app entry, the autostart entry, the widget for
+It installs what is needed (Qt 6, BlueZ, polkit, and for the shared clipboard and the second display Python 3 with
+PyGObject, iproute2, openssl and fuse3), the `aurora-awdl`, `aurora-awdld` and `aurora-awdl-ui` commands, the parts in
+Python (`/usr/lib/aurora-awdl`), the service, D-Bus and polkit files, the app entry, the autostart entry, the widget for
 KDE Plasma 6 (`/usr/share/plasma/plasmoids/org.aurora.awdl`), symbolic icons, and the udev rule
 that keeps NetworkManager off `awdl0`. It also tells the Wi-Fi driver to make `awdl0`
 (`options apple_centauri awdl_enable=1` in `/etc/modprobe.d/aurora-awdl.conf`), which takes a restart
@@ -60,13 +60,14 @@ the first time, and adds "Send with AWDL" to Dolphin, Nautilus (with `nautilus-p
 Thunar. It lets the user who ran `sudo` use the service without a
 polkit prompt, starts the service and puts the panel icon in the running session.
 
-The window is built on your computer, in about a minute and as your own user. That needs Qt 6.8, CMake and Rust 1.89
-or newer. Arch and Fedora have them. Debian 13 has an older Rust: install [rustup](https://rustup.rs) first. If the
-window can't be built, the service and the command line are installed all the same.
+The service, the command and the window are built on your computer, in a few minutes and as your own user. That needs
+Rust 1.89 or newer, and for the window Qt 6.8 and CMake. Arch and Fedora have them. Debian 13 has an older Rust: install
+[rustup](https://rustup.rs) first. If the service can't be built, nothing is changed; if only the window can't be, the
+rest is installed all the same.
 
 Remove it with `... | sudo bash -s -- --uninstall` (add `--purge` to drop the saved settings in
 `/var/lib/aurora-awdl`). From a checkout: `sudo ./install.sh [--uninstall] [--no-deps] [--no-window]`; with
-`AWDL_UI_BUILD=DIR` it takes a finished build of the window. NixOS: not with this script.
+`AWDL_SERVICE_BUILD=DIR` and `AWDL_UI_BUILD=DIR` it takes finished builds of the service and the window. NixOS: not with this script.
 
 ### When it does not work
 
@@ -80,21 +81,17 @@ in TCP and UDP 8770 and UDP 5353 on `awdl0`; the doctor has the commands for ufw
 
 ## Components
 
-- **BLE wake & Continuity (`aurora_awdl/ble.py`)**: Encodes and parses BLE proximity wake and
-  Continuity TLVs (`0x05`, `0x09`, `0x0A`, `0x0C`, `0x10`) and broadcasts wake advertisements via
-  BlueZ `btmgmt` (supporting both everyone and contact-hash wakes).
-- **AWDL interface management (`aurora_awdl/awdl.py`)**: Brings `awdl0` up (retrying `-EBUSY`
-  during Wi-Fi scans), assigns its RFC 4291 EUI-64 IPv6 link-local address (`fe80::/64`), runs
-  `NeighborLearner` (`AF_PACKET`) for non-EUI-64 link-local peers, and handles driver debugfs state.
-- **Link-local mDNS (`aurora_awdl/mdns.py`)**: Zero-dependency RFC 6762/6763 DNS-SD advertiser and
-  browser supporting `_airdrop._tcp`, `_asquic._udp`, `_airplay._tcp`, `_raop._tcp`,
-  `_companion-link._tcp`, `_aurora-handoff._tcp`, and `_aurora-display._tcp` with A + AAAA records.
-- **HTTPS & HTTP/3 transfer protocol (`aurora_awdl/http_proto.py`, `aurora_awdl/quic.py`,
-  `aurora_awdl/archive.py`)**: Streaming IPv6 link-local TLS and QUIC/HTTP3 servers/clients for
-  `/Discover`, `/Ask`, and `/Upload` with O(1)-RAM DVZip/gzip/CPIO streaming and concurrent
-  per-upload tracking.
-- **Trust store (`aurora_awdl/trust.py`)**: Persistent Known Devices matching (`SenderID` /
-  certificate fingerprint), auto-accept flags, and contact-hash storage.
+- **The service and the command (`service/`)**: one Rust crate, `aurora-awdld` and `aurora-awdl`:
+  - `engine.rs`: AWDL on and off, the devices nearby, requests, transfers both ways and several at once.
+  - `http.rs`, `quic.rs`, `h3.rs`, `tls.rs`: the same transfer over HTTPS and over HTTP/3.
+  - `archive.rs`, `upload.rs`: DVZip, gzip and CPIO as a stream, without a copy of the files in memory.
+  - `mdns.rs`, `dns.rs`: announces this computer on `awdl0` and finds the others (RFC 6762/6763).
+  - `ble.rs`, `bluetooth.rs`, `bluez.rs`: wakes devices nearby over Bluetooth, and hears when they do.
+  - `link.rs`: the interface: on and off, its address, the neighbours, what the driver says.
+  - `trust.rs`: the known devices. `outbox.rs`, `user.rs`, `mover.rs`: files between the service, which is root, and
+    a user: opened by them for sending, and moved into their Downloads with their rights.
+- **For what is still in Python**: `aurora_awdl/ble.py` (Bluetooth), `awdl.py` (the interface), `mdns.py` (link-local
+  DNS-SD) and `http_proto.py` (HTTPS).
 - **Handoff & Continuity (`aurora_awdl/continuity.py`)**: BLE Continuity scanner, `.webloc` and
   `/Ask` `Items` URL/text handoff helpers, and TLS clipboard/handoff service.
 - **Shared clipboard (`aurora_awdl/clipboard.py`, `aurora_awdl/appleclip.py`, `aurora_awdl/wlclip.py`,
@@ -133,10 +130,6 @@ aurora-awdl discover
 aurora-awdl send --to "Anna" photo.jpg notes.md some-folder
 aurora-awdl send --to "Anna" --text https://example.com
 
-# Without the service, as root (for tests; see --help for the options)
-sudo aurora-awdl receive --dir ~/Downloads/AWDL
-sudo aurora-awdl send --direct --transport auto photo.jpg notes.md
-
 # Handoff & BLE Continuity monitor
 aurora-awdl handoff scan --timeout 15
 aurora-awdl handoff push-url https://example.com
@@ -173,14 +166,6 @@ You need a Mac with an N1 Wi-Fi/Bluetooth chip running a kernel with the `awdl0`
   accept incoming transfers, so iPhone/iPad must be on **Everyone for 10 Minutes** to receive from
   Linux; BLE contact hashes (entered in **Contact Emails / Phones**) still help wake nearby Apple
   devices.
-
-Command-line quick test (run as root when not using `aurora-awdld`):
-
-```bash
-sudo python3 -m aurora_awdl.cli -v receive --auto-accept --dir /tmp/awdl-in
-sudo python3 -m aurora_awdl.cli -v send --to-model iPhone -t 8 photo.jpg
-sudo python3 -m aurora_awdl.cli -v send --to-model Mac -t 8 notes.md
-```
 
 If a Mac shows this machine but its send never starts or keeps saying Waiting while an iPhone gets
 through, quit and reopen Finder on the Mac and try again.
@@ -221,7 +206,7 @@ The icon is two rings that overlap. It shows who may send (grey and not filled, 
 for a request.
 
 The service behind it (`aurora-awdld`) runs as root on the system bus (`org.aurora.Awdl1`, polkit
-action `org.aurora.awdl.use`), receives files via user-owned `mover.py` into `~/Downloads`, and
+action `org.aurora.awdl.use`), receives files into `~/Downloads` of the user, with a process that runs as them, and
 persists state in `/var/lib/aurora-awdl/{state,trusted}.json`. AWDL stays on until it is
 turned off: after a start that failed, or when `awdl0` is lost, it starts again by itself. While
 files are on their way the computer does not fall asleep on its own.
@@ -287,10 +272,10 @@ like a password: whoever has them can read the clipboard of your devices.
 ## Packaging
 
 - `packaging/80-centauri-awdl.rules`: Keeps `awdl0` unmanaged by NetworkManager.
-- `packaging/aurora-awdl.service`: Systemd user unit for the command-line receiver.
 - `packaging/{systemd,dbus,polkit,desktop,icons}/`: App entry, service, and Breeze-compatible
   symbolic icons.
 - `packaging/plasma/org.aurora.awdl/`: The widget for KDE Plasma 6. It shows the parts of `ui/qml`.
+- `service/`: The service and the command. `cargo build --release --locked --bins` in that folder.
 - `ui/CMakeLists.txt`: The window. `cmake -S ui -B build -G Ninja && ninja -C build`, then
   `cmake --install build --prefix /usr`.
 
@@ -298,6 +283,7 @@ like a password: whoever has them can read the clipboard of your devices.
 
 ```bash
 python3 -m unittest discover -s tests -v
+(cd service && cargo test)
 (cd ui/core && cargo test)
 ```
 

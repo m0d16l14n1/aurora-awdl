@@ -6,21 +6,22 @@
 #   curl -fsSL https://raw.githubusercontent.com/m0d16l14n1/aurora-awdl/main/install.sh | sudo bash -s -- --uninstall
 #
 # From a checkout: sudo ./install.sh [--uninstall [--purge]] [--no-deps] [--no-window]
-# The window is built here (about a minute; needs Qt 6.8 and Rust 1.89). AWDL_UI_BUILD=DIR takes a
-# finished build instead.
+# The service and the window are built here (a few minutes; needs Rust 1.89, the window also Qt 6.8).
+# Finished builds are taken instead from AWDL_SERVICE_BUILD=DIR (with aurora-awdl and aurora-awdld in it)
+# and AWDL_UI_BUILD=DIR. TMPDIR=DIR is where to build, /var/tmp if not set.
 # Works on Arch Linux ARM / Omarchy (pacman), Debian (apt) and Fedora (dnf). NixOS: not this way.
 set -euo pipefail
 
 REPO=https://github.com/m0d16l14n1/aurora-awdl
 LIB=/usr/lib/aurora-awdl
-ACTION=install PURGE=no DEPS=yes WINDOW=yes
+ACTION=install PURGE=no DEPS=yes WINDOW=yes NEED_RUST=
 for a in "$@"; do
   case "$a" in
     --uninstall) ACTION=uninstall ;;
     --purge) PURGE=yes ;;
     --no-deps) DEPS=no ;;
     --no-window) WINDOW=no ;;
-    -h|--help) sed -n '3,11p' "$0" 2>/dev/null || true; exit 0 ;;
+    -h|--help) sed -n '3,12p' "$0" 2>/dev/null || true; exit 0 ;;
     *) echo "unknown option: $a" >&2; exit 2 ;;
   esac
 done
@@ -39,6 +40,10 @@ as_user() {  # systemctl --user and friends for the desktop user, if there is on
   sudo -u "$USER_NAME" XDG_RUNTIME_DIR="/run/user/$USER_UID" \
     DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$USER_UID/bus" "$@" 2>/dev/null || true
 }
+# Rust as the desktop user has it: rustup puts it into their home, where root's PATH does not look
+USER_HOME=$([ -n "$USER_NAME" ] && getent passwd "$USER_NAME" | cut -d: -f6 || true)
+BUILD_PATH=$PATH${USER_HOME:+:$USER_HOME/.cargo/bin}
+have_cargo() { PATH=$BUILD_PATH command -v cargo >/dev/null; }
 have_systemd() { [ -d /run/systemd/system ]; }
 
 FILES=(
@@ -46,7 +51,7 @@ FILES=(
   /usr/bin/aurora-awdl-gtk /usr/bin/aurora-awdl-applet-ctl  # of the versions before 2.0
   /usr/lib/systemd/system/aurora-awdld.service
   /etc/systemd/system/aurora-awdld.service.d/10-installer.conf
-  /usr/lib/systemd/user/aurora-awdl.service
+  /usr/lib/systemd/user/aurora-awdl.service  # of the versions before 2.1
   /usr/share/dbus-1/system.d/org.aurora.Awdl1.conf
   /usr/share/dbus-1/system-services/org.aurora.Awdl1.service
   /usr/share/polkit-1/actions/org.aurora.awdl.policy
@@ -107,69 +112,86 @@ fi
 # ---------------------------------------------------------------- dependencies
 if [ "$DEPS" = yes ]; then
   say "Installing dependencies"
-  ui=() build=()
+  ui=() build=()  # Rust, and the C compiler its TLS library and its linker need
+  [ -n "${AWDL_SERVICE_BUILD:-}" ] || NEED_RUST=yes
+  [ "$WINDOW" = no ] || [ -n "${AWDL_UI_BUILD:-}" ] || NEED_RUST=yes
   if command -v pacman >/dev/null; then
+    [ -z "$NEED_RUST" ] || build=(gcc)
+    [ -z "$NEED_RUST" ] || have_cargo || build+=(rust)
     if [ "$WINDOW" = yes ]; then
       ui=(qt6-base qt6-declarative qt6-svg qt6-wayland layer-shell-qt)
-      [ -n "${AWDL_UI_BUILD:-}" ] || build=(cmake ninja gcc)
-      [ -n "${AWDL_UI_BUILD:-}" ] || command -v cargo >/dev/null || build+=(rust)
+      [ -n "${AWDL_UI_BUILD:-}" ] || build+=(cmake ninja)
     fi
     pacman -S --needed --noconfirm python python-gobject iproute2 openssl bluez-utils polkit fuse3 "${ui[@]}" "${build[@]}" \
       || warn "pacman could not install everything"
   elif command -v apt-get >/dev/null; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq || true
-    apt-get install -y --no-install-recommends python3 python3-gi iproute2 openssl bluez polkitd fuse3 \
+    [ -z "$NEED_RUST" ] || build=(gcc libc6-dev)
+    [ -z "$NEED_RUST" ] || have_cargo || build+=(cargo)
+    apt-get install -y --no-install-recommends python3 python3-gi iproute2 openssl bluez polkitd fuse3 "${build[@]}" \
       || warn "apt-get could not install everything"
     if [ "$WINDOW" = yes ]; then
       ui=(libqt6svg6 qt6-svg-plugins qt6-wayland qml6-module-{qtqml,qtquick,qtquick-window,qtquick-templates,qtquick-shapes,qtquick-dialogs})
+      build=()
       [ -n "${AWDL_UI_BUILD:-}" ] || build=(cmake ninja-build g++ qt6-base-dev qt6-declarative-dev qt6-svg-dev)
-      [ -n "${AWDL_UI_BUILD:-}" ] || command -v cargo >/dev/null || build+=(cargo)
       apt-get install -y --no-install-recommends "${ui[@]}" "${build[@]}" || warn "apt-get could not install what the window needs"
       # The popup at the panel, on desktops that can have it
       apt-get install -y --no-install-recommends qml6-module-org-kde-layershell 2>/dev/null || true
     fi
   elif command -v dnf >/dev/null; then
+    [ -z "$NEED_RUST" ] || build=(gcc)
+    [ -z "$NEED_RUST" ] || have_cargo || build+=(cargo)
     if [ "$WINDOW" = yes ]; then
       ui=(qt6-qtbase qt6-qtdeclarative qt6-qtsvg qt6-qtwayland layer-shell-qt)
-      [ -n "${AWDL_UI_BUILD:-}" ] || build=(cmake ninja-build gcc-c++ qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg-devel)
-      [ -n "${AWDL_UI_BUILD:-}" ] || command -v cargo >/dev/null || build+=(cargo)
+      [ -n "${AWDL_UI_BUILD:-}" ] || build+=(cmake ninja-build gcc-c++ qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg-devel)
     fi
     dnf install -y python3 python3-gobject iproute openssl bluez polkit fuse3 "${ui[@]}" "${build[@]}" \
       || warn "dnf could not install everything"
   else
-    warn "unknown package manager: install Python 3 with PyGObject, iproute2, openssl, BlueZ, fuse3; for the window Qt 6.8 (base, declarative, svg), cmake, ninja, a C++ compiler and Rust 1.89"
-  fi
-  # HTTP/3 for faster transfers. On its own: where there is no such package, the rest must still go in
-  if ! python3 -c 'import aioquic' 2>/dev/null; then
-    { command -v pacman >/dev/null && pacman -S --needed --noconfirm python-aioquic; } \
-      || { command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y python3-aioquic; } \
-      || { command -v dnf >/dev/null && dnf install -y python3-aioquic; } \
-      || warn "no HTTP/3 (aioquic): files go over HTTPS"
+    warn "unknown package manager: install Rust 1.89, a C compiler, BlueZ, Python 3 with PyGObject, iproute2, openssl, fuse3; for the window Qt 6.8 (base, declarative, svg), cmake, ninja and a C++ compiler"
   fi
 fi
-python3 -c 'from gi.repository import Gio' 2>/dev/null || warn "PyGObject not found: the service will not start"
+python3 -c 'from gi.repository import Gio' 2>/dev/null || warn "PyGObject not found: no shared clipboard and no second display"
 
 # ---------------------------------------------------------------- the source
+DOWN="" WORK=""; trap 'rm -rf ${DOWN:+"$DOWN"} ${WORK:+"$WORK"}' EXIT
 SRC=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)
-if [ -z "$SRC" ] || [ ! -f "$SRC/aurora_awdl/daemon.py" ]; then
+if [ -z "$SRC" ] || [ ! -f "$SRC/service/Cargo.toml" ]; then
   say "Downloading $REPO"
-  TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
-  curl -fsSL "$REPO/archive/refs/heads/main.tar.gz" | tar -xz -C "$TMP"
-  SRC=$(echo "$TMP"/aurora-awdl-*)
+  DOWN=$(mktemp -d)
+  curl -fsSL "$REPO/archive/refs/heads/main.tar.gz" | tar -xz -C "$DOWN"
+  SRC=$(echo "$DOWN"/aurora-awdl-*)
 fi
 P=$SRC/packaging
 
-# ------------------------------------------------- the window, before anything is replaced
-BUILD=${AWDL_UI_BUILD:-}
+# --------------------------------------- the service and the window, before anything is replaced
+SERVICE=${AWDL_SERVICE_BUILD:-} BUILD=${AWDL_UI_BUILD:-}
+if [ -z "$SERVICE" ] || { [ "$WINDOW" = yes ] && [ -z "$BUILD" ]; }; then
+  # As the user, not as root; not in /tmp, which is often memory
+  WORK=$(mktemp -d "${TMPDIR:-/var/tmp}/aurora-awdl-build-XXXXXX")
+  mkdir "$WORK/src" "$WORK/src/packaging"
+  # Not what was built in a checkout: that can be gigabytes
+  tar -C "$SRC" --exclude=target --exclude=build --exclude='build-*' -cf - service ui | tar -C "$WORK/src" -xf -
+  cp -r "$P/icons" "$WORK/src/packaging/"
+  as_builder=(env PATH="$BUILD_PATH")
+  if [ -n "$USER_NAME" ]; then chown -R "$USER_NAME" "$WORK"; as_builder=(sudo -u "$USER_NAME" -H env PATH="$BUILD_PATH"); fi
+fi
+if [ -z "$SERVICE" ]; then
+  say "Building the service (a few minutes)"
+  if ! (cd "$WORK/src/service" && "${as_builder[@]}" CARGO_TARGET_DIR="$WORK/service" cargo build --release --locked --bins) \
+      > "$WORK/log" 2>&1; then
+    grep -E '^error|requires rustc|not found' -A3 "$WORK/log" | tail -20 >&2 || true
+    echo "The service could not be built, so nothing was changed. It needs Rust 1.89 or newer (cargo --version); where the distribution's is older, https://rustup.rs has it." >&2
+    exit 1
+  fi
+  SERVICE=$WORK/service/release
+fi
+for f in aurora-awdl aurora-awdld; do
+  "$SERVICE/$f" --version >/dev/null 2>&1 || { echo "$SERVICE/$f does not run here; nothing was changed" >&2; exit 1; }
+done
 if [ "$WINDOW" = yes ] && [ -z "$BUILD" ]; then
   say "Building the window (about a minute)"
-  # As the user, not as root; not in /tmp, which is often memory
-  WORK=$(mktemp -d "${TMPDIR:-/var/tmp}/aurora-awdl-build-XXXXXX"); trap 'rm -rf "$WORK" ${TMP:+"$TMP"}' EXIT
-  mkdir "$WORK/src" "$WORK/src/packaging"
-  cp -r "$SRC/ui" "$WORK/src/"; cp -r "$P/icons" "$WORK/src/packaging/"
-  as_builder=()
-  if [ -n "$USER_NAME" ]; then chown -R "$USER_NAME" "$WORK"; as_builder=(sudo -u "$USER_NAME" -H); fi
   gen=(); command -v ninja >/dev/null && gen=(-G Ninja)
   if (cd "$WORK" && "${as_builder[@]}" cmake -S src/ui -B build "${gen[@]}" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
       && "${as_builder[@]}" cmake --build build --parallel "$(nproc)") > "$WORK/log" 2>&1; then
@@ -187,24 +209,18 @@ if [ "$WINDOW" = keep ]; then KEPT=$(cat "$LIB/window-files.txt"); else remove_w
 rm -rf "$LIB"; install -d "$LIB"
 [ -z "$KEPT" ] || printf '%s\n' "$KEPT" > "$LIB/window-files.txt"
 cp -r "$SRC/aurora_awdl" "$LIB/"
-PY_TAG=$(python3 -c 'import sys; print(f"site-cp{sys.version_info.major}{sys.version_info.minor}")' 2>/dev/null || echo "")
-VENDOR_SRC=""
-for cand in "$SRC/vendor" "$SRC/../out/pyvendor-quic/$PY_TAG"; do
-  if [ -n "$PY_TAG" ] && [ -d "$cand/aioquic" ]; then
-    VENDOR_SRC="$cand"
-    break
-  fi
-done
-if [ -n "$VENDOR_SRC" ]; then
-  say "Installing vendored HTTP/3 (QUIC) runtime from $VENDOR_SRC"
-  cp -r "$VENDOR_SRC" "$LIB/vendor"
-fi
 find "$LIB" -name '__pycache__' -prune -exec rm -rf {} + ; find "$LIB" -name '._*' -delete
 chmod -R a+rX "$LIB"
-for pair in /usr/bin/aurora-awdl:cli /usr/bin/aurora-awdld:daemon "$LIB/session:session"; do
-  printf '#!/bin/sh\nexec env PYTHONPATH=%s:%s/vendor${PYTHONPATH:+:$PYTHONPATH} python3 -m aurora_awdl.%s "$@"\n' \
-    "$LIB" "$LIB" "${pair#*:}" > "${pair%%:*}"
-  chmod 755 "${pair%%:*}"
+# The service and the command. In place of a running one, not into it
+for f in aurora-awdl aurora-awdld; do
+  install -m755 "$SERVICE/$f" "/usr/bin/.$f.new" && mv -f "/usr/bin/.$f.new" "/usr/bin/$f"
+done
+# Still in Python: the shared clipboard and the second display of the window (session), and the command's
+# airplay, clipboard, display and handoff (tools)
+for pair in session:session tools:cli; do
+  printf '#!/bin/sh\nexec env PYTHONPATH=%s${PYTHONPATH:+:$PYTHONPATH} python3 -m aurora_awdl.%s "$@"\n' \
+    "$LIB" "${pair#*:}" > "$LIB/${pair%%:*}"
+  chmod 755 "$LIB/${pair%%:*}"
 done
 [ "$WINDOW" = keep ] || rm -f /usr/bin/aurora-awdl-gtk /usr/bin/aurora-awdl-applet-ctl
 if [ -n "$BUILD" ]; then
@@ -213,7 +229,6 @@ if [ -n "$BUILD" ]; then
 fi
 
 install -Dm644 "$P/systemd/aurora-awdld.service" /usr/lib/systemd/system/aurora-awdld.service
-install -Dm644 "$P/aurora-awdl.service" /usr/lib/systemd/user/aurora-awdl.service
 install -Dm644 "$P/dbus/org.aurora.Awdl1.conf" /usr/share/dbus-1/system.d/org.aurora.Awdl1.conf
 install -Dm644 "$P/dbus/org.aurora.Awdl1.service" /usr/share/dbus-1/system-services/org.aurora.Awdl1.service
 install -Dm644 "$P/polkit/org.aurora.awdl.policy" /usr/share/polkit-1/actions/org.aurora.awdl.policy
@@ -250,9 +265,12 @@ install -d /etc/systemd/system/aurora-awdld.service.d
 
 refresh_caches
 
-# The command-line receiver (user unit, also under its old name) holds awdl0 and port 8770 too
+# The command-line receiver of the versions before 2.1 (user unit, also under its old name) holds awdl0
+# and port 8770 too
 as_user systemctl --user disable --now aurora-airdrop.service
 as_user systemctl --user disable --now aurora-awdl.service
+rm -f /usr/lib/systemd/user/aurora-awdl.service
+as_user systemctl --user daemon-reload
 pkill -INT -f 'aurora[-_](airdrop|awdl)(\.cli)? .*receive' 2>/dev/null || true
 
 if have_systemd; then
