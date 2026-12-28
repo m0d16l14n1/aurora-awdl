@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# Installs AWDL for the user who runs it, without administrator rights, or updates it:
+# Installs AWDL for the user who runs it, or updates it. Windows asks for an administrator once, for the service
+# (service.ps1); without one, or with -NoService, only the program itself is installed:
 #   powershell -ExecutionPolicy Bypass -File install.ps1      (install.cmd does the same)
 # It goes to %LOCALAPPDATA%\Programs\AWDL, into the Start menu, and starts with Windows. Settings > Apps removes
 # it again, or -Remove. Neither touches files that were received.
@@ -7,6 +8,7 @@ param(
     [switch]$Remove,
     [switch]$NoAutostart, # do not start with Windows; the program's own settings can change that later
     [switch]$ShowIcon,    # beside the clock at once, not behind the arrow
+    [switch]$NoService,   # leave the service as it is
     [switch]$Quiet
 )
 $ErrorActionPreference = 'Stop'
@@ -38,7 +40,30 @@ function Again([scriptblock]$what) {
 }
 function Clear-Folder($folder) { if (Test-Path -LiteralPath $folder) { Again { Remove-Item -LiteralPath $folder -Recurse -Force } } }
 
+# The service is for all users of this computer, and a new one is only needed when its program is another one
+function Set-Service-Program([string]$words) {
+    $script = Join-Path $(if ($words) { $place } else { $from }) 'service.ps1'
+    $programs = Join-Path $env:ProgramFiles 'AWDL' # aurora-awdld.exe, the service, and aurora-awdl.exe, the command
+    if ($NoService -or -not (Test-Path -LiteralPath $script)) { return }
+    if ($words) { if (-not (Test-Path -LiteralPath $programs)) { return } }
+    else {
+        if (-not (Test-Path -LiteralPath (Join-Path $from 'aurora-awdld.exe'))) { return }
+        $other = 'aurora-awdld.exe', 'aurora-awdl.exe' | Where-Object {
+            $there = Join-Path $programs $_
+            -not (Test-Path -LiteralPath $there) -or (Get-FileHash -LiteralPath (Join-Path $from $_)).Hash -ne (Get-FileHash -LiteralPath $there).Hash
+        }
+        if (-not $other -and (Get-Service AuroraAwdl -ErrorAction SilentlyContinue)) { return }
+    }
+    $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    $how = if ($admin) { @{} } else { @{ Verb = 'RunAs' } }
+    try {
+        $p = Start-Process powershell.exe "-NoProfile -ExecutionPolicy Bypass -File `"$script`" $words" -PassThru -Wait -WindowStyle Hidden @how
+        if ($p.ExitCode -ne 0) { Say "The service could not be changed (code $($p.ExitCode))." }
+    } catch { Say "The service was not changed: $($_.Exception.Message)" }
+}
+
 if ($Remove) {
+    Set-Service-Program '-Remove'
     Stop-Program
     Remove-ItemProperty $run 'AWDL' -ErrorAction SilentlyContinue
     Remove-ItemProperty $approved 'AWDL' -ErrorAction SilentlyContinue
@@ -56,7 +81,7 @@ if ($from -ne $place) {
     $new = "$place.new"; $old = "$place.old"
     Clear-Folder $new
     New-Item -ItemType Directory -Force $new | Out-Null
-    Get-ChildItem -LiteralPath $from | Where-Object { $_.Name -notin 'out', 'try.ps1', 'try-install.ps1', 'install.cmd' } | Copy-Item -Destination $new -Recurse
+    Get-ChildItem -LiteralPath $from | Where-Object { $_.Name -notin 'out', 'try.ps1', 'try-install.ps1', 'try-service.ps1', 'install.cmd' } | Copy-Item -Destination $new -Recurse
     Stop-Program
     Clear-Folder $old
     if (Test-Path -LiteralPath $place) { Again { Rename-Item -LiteralPath $place $old } }
@@ -66,6 +91,8 @@ if ($from -ne $place) {
     }
     try { Clear-Folder $old } catch { Say "$old could not be removed: $_" }
 }
+
+Set-Service-Program ''
 
 $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
 $shortcut.TargetPath = $exe
@@ -89,8 +116,9 @@ foreach ($value in @{
 
 Start-Process $exe '--background' -WorkingDirectory $env:USERPROFILE
 if ($ShowIcon) {
-    # Windows writes down each icon it has seen, and there whether it is shown
+    # Windows writes down each icon it has seen, and there whether it is shown. The first start of new files takes
+    # up to half a minute: Defender looks at them
     $seen = { @(Get-ChildItem $icons -ErrorAction SilentlyContinue | Where-Object { $_.GetValue('ExecutablePath') -eq $exe }) }
-    if (Wait-For { & $seen } 10) { & $seen | ForEach-Object { Set-ItemProperty $_.PSPath 'IsPromoted' 1 -Type DWord } } else { Say 'Windows has not noticed the icon yet.' }
+    if (Wait-For { & $seen } 45) { & $seen | ForEach-Object { Set-ItemProperty $_.PSPath 'IsPromoted' 1 -Type DWord } } else { Say 'Windows has not noticed the icon yet.' }
 }
 Say $(if ($update) { 'AWDL is up to date and running.' } else { 'AWDL is installed and running: its icon is by the clock, maybe behind the arrow. Drag it out once.' })

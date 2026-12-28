@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """AWDL.exe with everything it needs, in one folder: for a build made on Linux.
 
-    bundle.py BUILD_DIR QT_DIR OUT_DIR [--tools LLVM_MINGW/bin] [--dlls FOLDER] [--scanner qmlimportscanner]
+    bundle.py BUILD_DIR QT_DIR OUT_DIR [--tools LLVM_MINGW/bin] [--dlls FOLDER] [--service FOLDER]
 
 On Windows itself `windeployqt --qmldir ui/qml AWDL.exe` does the same.
 """
@@ -86,6 +86,7 @@ def main() -> None:
     for name in ("build", "qt", "out"):
         ap.add_argument(name, type=Path)
     ap.add_argument("--tools", type=Path, required=True, help="the bin folder of llvm-mingw")
+    ap.add_argument("--service", type=Path, help="the folder with aurora-awdld.exe and aurora-awdl.exe, built from service/")
     ap.add_argument("--scanner", default="/usr/lib/qt6/qmlimportscanner")
     ap.add_argument("--dlls", type=Path, action="append", default=[], help="more folders with DLLs")
     a = ap.parse_args()
@@ -94,6 +95,9 @@ def main() -> None:
     shutil.rmtree(a.out, ignore_errors=True)
     a.out.mkdir(parents=True)
     shutil.copy2(a.build / "AWDL.exe", a.out)
+    if a.service:
+        for name in ("aurora-awdld.exe", "aurora-awdl.exe"):
+            shutil.copy2(a.service / name, a.out)
 
     qt = next(p for p in (a.qt / "share" / "qt6", a.qt / "lib" / "qt6", a.qt) if (p / "plugins").is_dir())
     for plugin in PLUGINS:
@@ -135,7 +139,7 @@ def main() -> None:
     if shutil.which("icupkg"):
         for f in a.out.glob("libicudt*.dll"):
             shrink_icu(f, a.tools)
-    for name in ("install.cmd", "install.ps1", "try.ps1", "try-install.ps1"):
+    for name in ("install.cmd", "install.ps1", "service.ps1", "try.ps1", "try-install.ps1", "try-service.ps1"):
         shutil.copy2(Path(__file__).with_name(name), a.out)
     if lost := sorted(n for n in system if n.lower().startswith("lib")):
         raise SystemExit(f"Windows does not have {', '.join(lost)}: name the folder with --dlls")

@@ -20,13 +20,13 @@ function Setup($name, [string]$words) {
     $p = Start-Process powershell.exe "-NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $here 'install.ps1')`" $words" -PassThru -WindowStyle Hidden `
         -RedirectStandardOutput (Join-Path $out "$name.txt") -RedirectStandardError (Join-Path $out "$name.err")
     $null = $p.Handle
-    if (-not $p.WaitForExit(60000)) { Bad "${name}: hangs"; $p.Kill(); return }
+    if (-not $p.WaitForExit(100000)) { Bad "${name}: hangs"; $p.Kill(); return }
     Check ("{0}: code {1}, {2:N1} s" -f $name, $p.ExitCode, $time.Elapsed.TotalSeconds) ($p.ExitCode -eq 0)
     $said = Get-Content (Join-Path $out "$name.err") -Raw -ErrorAction SilentlyContinue
     if ($said) { Say "  $said" }
 }
 function Complete($name) {
-    $wanted = @(Get-ChildItem $here -Recurse -File | Where-Object { $_.FullName -notlike "$out\*" -and $_.Name -notin 'install.cmd', 'try.ps1', 'try-install.ps1' })
+    $wanted = @(Get-ChildItem $here -Recurse -File | Where-Object { $_.FullName -notlike "$out\*" -and $_.Name -notin 'install.cmd', 'try.ps1', 'try-install.ps1', 'try-service.ps1' })
     $there = @(Get-ChildItem $place -Recurse -File -ErrorAction SilentlyContinue)
     Check "${name}: $($there.Count) of $($wanted.Count) files" ($there.Count -eq $wanted.Count -and
         ($there | Measure-Object Length -Sum).Sum -eq ($wanted | Measure-Object Length -Sum).Sum)
@@ -65,7 +65,7 @@ if (Test-Path $installed) {
 }
 
 # 1. Install, and what is there then
-Setup 'install' '-ShowIcon'
+Setup 'install' '-ShowIcon -NoService'
 Complete 'install'
 $version = (Get-Item $installed -ErrorAction SilentlyContinue).VersionInfo
 Say "  AWDL.exe: $($version.FileDescription) $($version.ProductVersion), $($version.CompanyName)"
@@ -78,10 +78,12 @@ Say ("  the first start: {0:N1} s of processor time so far" -f (@(Ours) | Select
 # 2. Without a service: it says so, and costs nothing while it waits for one
 $p = @(Ours) | Select-Object -First 1
 if ($p) {
-    Start-Sleep 2; Icon-Picture 'icon' $p
+    # New files: Defender looks at each of them when the program starts for the first time
+    if (Wait-For { $at = [Desk]::Icon($p.Id); $at.Right -gt $at.Left } 60) { Say ("  the icon is there {0:N1} s after the start" -f ((Get-Date) - $p.StartTime).TotalSeconds) }
+    Start-Sleep 1; Icon-Picture 'icon' $p
     $known = Get-ChildItem $icons -ErrorAction SilentlyContinue | Where-Object { $_.GetValue('ExecutablePath') -eq $installed }
     Check 'the icon is beside the clock, not behind the arrow' ($known -and $known.GetValue('IsPromoted') -eq 1)
-    [Desk]::ClickIcon($p.Id) | Out-Null; Start-Sleep 2; Picture 'installed-popup' $p
+    [Desk]::ClickIcon($p.Id) | Out-Null; Wait-For { [Desk]::Window($p.Id).Right -ne 0 } 15 | Out-Null; Start-Sleep 1; Picture 'installed-popup' $p
     [Desk]::ClickIcon($p.Id) | Out-Null; Start-Sleep 1
     $p.Refresh(); $before = $p.TotalProcessorTime.TotalMilliseconds; Start-Sleep 20; $p.Refresh()
     $used = $p.TotalProcessorTime.TotalMilliseconds - $before
@@ -90,7 +92,7 @@ if ($p) {
 }
 
 # 3. From the Start menu, while it runs: the window of the one that runs
-Start-Process $link; Start-Sleep 3
+Start-Process $link; if ($p) { Wait-For { [Desk]::Window($p.Id).Right -ne 0 } 20 | Out-Null }; Start-Sleep 2
 Check 'the Start menu entry starts no second one' (@(Ours).Count -eq 1)
 if ($p) { Picture 'installed-window' $p }
 
@@ -104,7 +106,7 @@ Check 'the line for the start with Windows works, without a window' ($p -and [De
 
 # 5. An update while it runs. The user has switched the start with Windows off: it stays off
 Remove-ItemProperty $run 'AWDL' -ErrorAction SilentlyContinue
-Setup 'update' ''
+Setup 'update' '-NoService'
 Check 'update: the start with Windows stays off' (-not (Get-ItemProperty $run 'AWDL' -ErrorAction SilentlyContinue))
 Check 'update: runs, once' (@(Ours).Count -eq 1)
 
@@ -118,5 +120,5 @@ if ($words) {
 }
 
 # 7. And again, to stay
-Setup 'install-again' '-ShowIcon'
+Setup 'install-again' '-ShowIcon -NoService'
 Complete 'install-again'
