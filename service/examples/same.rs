@@ -12,7 +12,7 @@ use awdl::archive::{self, Bundle, Extractor, Frames};
 use awdl::ble::{self, AirPlayTarget, Frame, Handoff, NearbyInfo, Wake};
 #[cfg(target_os = "linux")]
 use awdl::bluez;
-use awdl::companion::{crypto, identity::Identity, opack::{self, Value as Opack}, session::Session};
+use awdl::companion::{crypto, identity::Identity, opack::{self, Value as Opack}, pasteboard::Pasteboard, session::Session};
 use awdl::dns::{self, Service};
 use awdl::h3;
 use awdl::link::{self, mac_text};
@@ -216,6 +216,13 @@ fn call(v: &Value) -> Result<Value> {
         "identity" => {
             let me = Identity::load(Path::new(s("path")))?;
             json!([hex(&me.seed), hex(&me.public), me.ids_id, me.device_id()])
+        }
+        "pasteboard" => {
+            let p = Pasteboard::read(&unhex(s("data")).unwrap())?;
+            let kinds = |item: &Vec<awdl::companion::pasteboard::Kind>| item.iter().map(|k| {
+                json!([k.uti, k.offset, k.size, k.preferred, k.file, hex(&k.uuid), p.part(item, &k.uti).map(hex)])
+            }).collect::<Vec<_>>();
+            json!([p.items.iter().map(kinds).collect::<Vec<_>>(), p.elsewhere, p.generation().map(|g| hex(&g))])
         }
         "companion" => {
             let me = Identity { seed: vec![0x11; 32], public: vec![0xab; 32], ids_id: "IDS-TEST".into() };

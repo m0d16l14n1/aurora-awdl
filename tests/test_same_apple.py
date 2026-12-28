@@ -3,6 +3,7 @@
 
 import base64
 import json
+import plistlib
 import random
 import shutil
 import struct
@@ -11,7 +12,9 @@ import unittest
 import uuid
 from pathlib import Path
 
-from aurora_awdl.companion import crypto, identity, protocol
+from aurora_awdl import appleclip
+from aurora_awdl.companion import crypto, identity, pasteboard, protocol
+from tests.companion._support import bulk_descriptor, pasteboard_archive
 from tests.companion.test_session import FakePeer
 from tests.test_same import ALPHABET, PROBE, ROUNDS, SEED, Probe
 
@@ -141,6 +144,73 @@ class SameApple(unittest.TestCase):
         (folder / "rapport_identity.json").write_text("[]")
         with self.assertRaises(ValueError):
             self.probe("identity", path=str(folder))
+
+    def copy(self):
+        """Things in some types, their contents, and whether these are elsewhere"""
+        r, extra, items = self.rnd, b"", []
+        for _ in range(r.randrange(4)):
+            item = {}
+            for uti in r.sample(("public.utf8-plain-text", "public.html", "public.png", "public.file-url", "com.example.Ж"), r.randrange(1, 5)):
+                data = r.randbytes(r.choice((0, 3, 200)))
+                item[uti] = {"offset": len(extra) + r.choice((0, 0, 0, 9000)), "size": len(data), "preferred": r.random() < 0.3,
+                             "uuid": {"NS.uuidbytes": r.randbytes(16)}, **({"data_file": "x"} if r.random() < 0.2 else {})}
+                extra += data
+            items.append(item)
+        return items, extra, r.random() < 0.3
+
+    def archive(self, items, extra, elsewhere, uid="1"):
+        raw = pasteboard_archive(items, bulk_descriptor(uid) if elsewhere else extra, 50000 if elsewhere else None)
+        if self.rnd.random() < 0.5:
+            return raw
+        # As NSArray and NSDictionary objects
+        doc = plistlib.loads(raw)
+        objs = doc["$objects"]
+        for o in list(objs):
+            if isinstance(o, dict) and isinstance(o.get("UASharedPasteboardInfoItemsKey"), list):
+                objs += [{"$classname": "NSArray"}, {"$class": plistlib.UID(len(objs)), "NS.objects": o["UASharedPasteboardInfoItemsKey"]}]
+                o["UASharedPasteboardInfoItemsKey"] = plistlib.UID(len(objs) - 1)
+            elif isinstance(o, dict) and "UASharedPasteboardItemInfoTypesKey" in o:
+                types = o["UASharedPasteboardItemInfoTypesKey"]
+                objs += [{"$classname": "NSDictionary"}, *types]
+                n = len(objs)
+                objs.append({"$class": plistlib.UID(n - 1 - len(types)), "NS.keys": [plistlib.UID(n - len(types) + i) for i in range(len(types))],
+                             "NS.objects": list(types.values())})
+                o["UASharedPasteboardItemInfoTypesKey"] = plistlib.UID(n)
+        return plistlib.dumps(doc, fmt=plistlib.FMT_BINARY)
+
+    def test_what_is_on_a_clipboard(self):
+        seen = {}
+        for _ in range(150 * ROUNDS):
+            copy = self.copy()
+            raw = self.archive(*copy)
+            pb = pasteboard.parse_pasteboard_archive(raw)
+            got, elsewhere, generation = self.probe("pasteboard", data=raw.hex())
+            want = [[[uti, k["offset"], k["size"], bool(k["preferred"]), k.get("data_file") is not None, k["uuid"]["NS.uuidbytes"].hex(),
+                      None if (d := appleclip._inline(pb, item, uti)) is None else d.hex()]
+                     for uti, k in item["types"].items()] for item in pb["items"]]
+            self.assertEqual((got, elsewhere), (want, pb["bulk"]))
+            # The same copy has the same mark, also when it is written differently; another one has another
+            self.assertEqual(self.probe("pasteboard", data=self.archive(*copy, uid="2").hex())[2], generation)
+            mark = appleclip.generation(pb)
+            self.assertEqual(generation is None, mark == "")
+            self.assertEqual(seen.setdefault(mark, generation), generation)
+        self.assertEqual(len(set(seen.values())), len(seen))
+        self.assertEqual(self.probe("pasteboard", data=pasteboard_archive(null_root=True).hex()), [[], False, None])
+
+    def test_a_clipboard_that_is_damaged(self):
+        for _ in range(200 * ROUNDS):
+            raw = bytearray(self.archive(*self.copy()))
+            for _ in range(self.rnd.randrange(1, 4)):
+                raw[self.rnd.randrange(8, len(raw))] = self.rnd.randrange(256)
+            try:
+                self.probe("pasteboard", data=raw.hex())
+            except ValueError:
+                pass
+        # An object that points at itself, and a place beyond the end
+        loop = {"$objects": [plistlib.UID(0)], "$top": {"root": plistlib.UID(0)}}
+        self.assertEqual(self.probe("pasteboard", data=plistlib.dumps(loop, fmt=plistlib.FMT_BINARY).hex()), [[], False, None])
+        far = pasteboard_archive([{"a": {"offset": 2**63, "size": 2**63}, "b": {"offset": 2**64 - 1, "size": 2}}], b"abc", 3)
+        self.assertEqual([k[6] for k in self.probe("pasteboard", data=far.hex())[0][0]], [None, None])
 
     def peer(self, **how):
         p = FakePeer(**how)

@@ -7,4 +7,5 @@
 pub mod crypto;
 pub mod identity;
 pub mod opack;
+pub mod pasteboard;
 pub mod session;
