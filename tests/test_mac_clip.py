@@ -635,7 +635,8 @@ class FileTests(Pair):
         with self.assertRaises(OSError):
             small.read_bytes()
         self.hub.stop()
-        wait_for(lambda: not self.share.devices()[0]["online"], "the end", 12)
+        # It looks every 4 s whether the connection still stands, and 8 s later the Mac counts as gone
+        wait_for(lambda: not self.share.devices()[0]["online"], "the end", 15)
         t0 = time.monotonic()
         with self.assertRaises(OSError):
             big.read_bytes()

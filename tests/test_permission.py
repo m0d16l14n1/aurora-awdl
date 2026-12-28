@@ -62,7 +62,7 @@ class PermissionTests(unittest.TestCase):
 
     def start(self):
         # An interface that no computer has: nothing here goes near the radio
-        self.daemon = subprocess.Popen([*DAEMON, "--session-bus", "--no-ble", "--no-neighbors", "-i", "none0", "--state-dir", self.state.name,
+        self.daemon = subprocess.Popen([DAEMON, "--session-bus", "--no-ble", "--no-neighbors", "-i", "none0", "--state-dir", self.state.name,
                                         "--name", "Air"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda one=self.daemon: (one.terminate(), one.wait(10)))
         self.wait(self.owned, "the service")
@@ -94,11 +94,11 @@ class PermissionTests(unittest.TestCase):
         time.sleep(0.3)  # for all that it wants to know
         self.assertEqual(self.asked.count(1), 1)  # one password question, and the panel's widget, which begins with every session, has none
         self.assertIn(0, self.asked)
-        res = subprocess.run([*COMMAND, "discover"], capture_output=True, text=True, timeout=30)
+        res = subprocess.run([COMMAND, "discover"], capture_output=True, text=True, timeout=30)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("ot allowed", res.stderr)
         for command, says in (("status", "Not allowed to use AWDL"), ("doctor", "This session may not use the service")):
-            self.assertIn(says, subprocess.run([*COMMAND, command, "-i", "lo"], capture_output=True, text=True, timeout=30).stdout)
+            self.assertIn(says, subprocess.run([COMMAND, command, "-i", "lo"], capture_output=True, text=True, timeout=30).stdout)
         # Still no: the button asks, and nothing changes
         self.asked.clear()
         ui.do("allow")
