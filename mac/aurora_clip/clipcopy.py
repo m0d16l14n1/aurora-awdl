@@ -3,8 +3,6 @@
 
 A copy is told of, not sent: short text comes along, everything else is a type with its size or a file
 with its name, and is asked for when it is needed.
-
-The helper for macOS uses this file too: standard library only, and nothing newer than Python 3.9.
 """
 
 from __future__ import annotations
@@ -16,7 +14,6 @@ from pathlib import Path
 import secrets
 import shutil
 import stat
-import threading
 import time
 from typing import Callable, Dict, Iterable, Iterator, List, Optional
 
@@ -76,20 +73,6 @@ class Copy:
         if mime in self.data:
             return self.data[mime]
         return self.lazy[mime]()
-
-
-class Once:
-    """Content that is fetched the first time it is asked for, and kept."""
-
-    def __init__(self, get: Callable[[], bytes]) -> None:
-        self._get, self._lock = get, threading.Lock()
-        self._raw: Optional[bytes] = None
-
-    def __call__(self) -> bytes:
-        with self._lock:
-            if self._raw is None:
-                self._raw = self._get()
-            return self._raw
 
 
 def split_path(path: str) -> Optional[List[str]]:

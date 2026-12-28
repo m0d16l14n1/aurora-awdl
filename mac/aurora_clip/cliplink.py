@@ -2,10 +2,8 @@
 """Shared clipboard: the side of a device that calls the paired computers (the helper for macOS).
 
 It keeps one question pending at each of them, tells them what is copied here, and sends them the files
-that somebody pastes there. The other end, and what is said, is in clipshare. What this device's own
-clipboard looks like is behind a Board, so the rest runs, and is tested, on any system.
-
-Standard library only, and nothing newer than Python 3.9: it runs with the Python that Apple ships.
+that somebody pastes there. The other end, and what is said, is in service/src/clip/share.rs. What this
+device's own clipboard looks like is behind a Board, so the rest runs, and is tested, on any system.
 """
 
 from __future__ import annotations
@@ -43,7 +41,7 @@ from .clipcopy import (
     split_path,
 )
 from .clippair import CLIP_PORT, CLIP_SERVICE, Address, Devices, Identity, call, client_context, request
-from .mdns import MDNS_IPV6_GROUP, MDNS_PORT, build_ptr_query, extract_service_records, parse_mdns_packet
+from .mdns import GROUP, PORT, query, services
 
 LOG = logging.getLogger(__name__)
 
@@ -78,7 +76,7 @@ class Found:
 def discover(ident: str = "", seconds: float = 2.0) -> List[Found]:
     """Ask the local network. With ident (the start of a fingerprint), only until that one has answered."""
     skip = ("lo", "utun", "gif", "stf", "awdl", "llw", "anpi", "docker", "veth", "br-")
-    query = build_ptr_query(CLIP_SERVICE, unicast_response=True)
+    question = query(CLIP_SERVICE)
     found: Dict[str, Found] = {}
     with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as s:
         s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, 255)
@@ -89,7 +87,7 @@ def discover(ident: str = "", seconds: float = 2.0) -> List[Found]:
                     continue
                 try:
                     s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, struct.pack("@I", index))
-                    s.sendto(query, (MDNS_IPV6_GROUP, MDNS_PORT, 0, index))
+                    s.sendto(question, (GROUP, PORT, 0, index))
                 except OSError:  # it is down, or has no IPv6
                     continue
 
@@ -106,9 +104,7 @@ def discover(ident: str = "", seconds: float = 2.0) -> List[Found]:
                 continue
             except OSError:
                 break
-            parsed = parse_mdns_packet(data)
-            for r in extract_service_records(parsed, service_type=CLIP_SERVICE) if parsed else []:
-                who = r.instance.lower()
+            for r in services(data, CLIP_SERVICE):
                 addrs: List[Address] = [(r.ipv4, r.port)] if r.ipv4 else []
                 if str(src[0]).startswith("fe80"):
                     try:
@@ -116,6 +112,7 @@ def discover(ident: str = "", seconds: float = 2.0) -> List[Found]:
                     except OSError:
                         pass
                 if addrs:
+                    who = r.name.lower()
                     found[who] = Found(who, r.txt.get("name", ""), r.txt.get("pair") == "1", addrs)
     return list(found.values())
 

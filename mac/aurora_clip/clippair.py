@@ -10,13 +10,12 @@ it sees the other's, then both show six digits made from both certificates and b
 the middle, who has to pass on certificates of their own, gets the same digits on both screens in one
 of a million tries, and each try is one that both users look at.
 
-The helper for macOS uses this file too: standard library only, and nothing newer than Python 3.9.
+This is the side that joins. The other one is service/src/clip/pair.rs.
 """
 
 from __future__ import annotations
 
 import hashlib
-import hmac
 import http.client
 import json
 import logging
@@ -157,16 +156,6 @@ def _pin(ctx: ssl.SSLContext, pems: Sequence[str]) -> None:
             ctx.verify_flags = ssl.VerifyFlags(int(ctx.verify_flags) | flag)
         except (ValueError, ssl.SSLError):
             LOG.debug("this TLS library does not know flag %#x", flag)
-
-
-def server_context(me: Identity, pems: Sequence[str]) -> ssl.SSLContext:
-    """A caller may come without a certificate, which is good for pairing only. One with a certificate
-    that is not among ours does not get through the handshake."""
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(str(me.cert_path), str(me.key_path))
-    _pin(ctx, pems)
-    ctx.verify_mode = ssl.CERT_OPTIONAL
-    return ctx
 
 
 def client_context(me: Optional[Identity], pem: str = "") -> ssl.SSLContext:
@@ -335,110 +324,3 @@ class Joiner:
         store.add(fingerprint(self._cert), self.peer_name, self.peer_kind, cert=self._cert,
                   addr=[str(self.addrs[0][0]), int(self.addrs[0][1])] if len(self.addrs[0]) < 3 else None)  # type: ignore[call-overload]
         return True
-
-
-class PairHost:
-    """The side that is asked. It answers only while its user has the pairing window open, one device at a
-    time. on_request(name, kind, code) shows the digits; the user's answer comes back through answer()."""
-
-    MAX_TRIES = 10  # per opening of the window
-
-    def __init__(self, me: Identity, name: Callable[[], str], store: Devices,
-                 on_request: Callable[[str, str, str], None], on_paired: Callable[[dict], None],
-                 on_end: Callable[[str], None]) -> None:
-        self.me, self.name, self.store = me, name, store
-        self.on_request, self.on_paired, self.on_end = on_request, on_paired, on_end
-        self._lock = threading.Lock()
-        self._until = 0.0
-        self._tries = 0
-        self._now: Optional[dict] = None
-
-    @property
-    def open(self) -> bool:
-        return time.monotonic() < self._until
-
-    def set_open(self, seconds: float) -> None:
-        with self._lock:
-            self._until = time.monotonic() + seconds if seconds > 0 else 0.0
-            self._tries = 0
-            if seconds <= 0 and self._now is not None:
-                self._now["mine"] = False
-                self._now["done"].set()
-
-    def answer(self, same: bool) -> bool:
-        """The user has compared the digits."""
-        with self._lock:
-            now = self._now
-            if now is None or not now.get("code") or now["mine"] is not None:
-                return False
-            now["mine"] = bool(same)
-            now["done"].set()
-            return True
-
-    def _session(self, msg: dict) -> dict:
-        now = self._now
-        if now is None or not hmac.compare_digest(str(msg.get("session") or "").encode(), now["session"].encode()):
-            raise ClipError("that pairing is over")
-        return now
-
-    def handle(self, step: str, msg: dict, remote: str) -> dict:
-        """One of the joining device's three requests."""
-        if step == "1":
-            return self._first(msg, remote)
-        if step == "2":
-            with self._lock:
-                now = self._session(msg)
-                nonce = str(msg.get("nonce") or "")
-                if now.get("code") or len(nonce) != 32 or not hmac.compare_digest(commitment(nonce), now["commit"]):
-                    self._now = None
-                    raise ClipError("that pairing is over")
-                now["code"] = code_for(now["cert"], self.me.pem, nonce, now["nonce"])
-            self.on_request(now["name"], now["kind"], now["code"])
-            return {}
-        if step == "3":
-            return self._third(msg)
-        raise ClipError("unknown step")
-
-    def _first(self, msg: dict, remote: str) -> dict:
-        cert = check_cert(msg.get("cert"))
-        commit = str(msg.get("commit") or "")
-        port = msg.get("port")
-        if len(commit) != 64 or fingerprint(cert) == self.me.fp:
-            raise ClipError("bad request")
-        with self._lock:
-            if not self.open:
-                raise ClipError("open “Pair a Mac” on the other device first")
-            if self._now is not None and time.monotonic() < self._now["until"]:
-                raise ClipError("the other device is busy pairing")
-            self._tries += 1
-            if self._tries > self.MAX_TRIES:
-                self._until = 0.0
-                raise ClipError("too many attempts: open the pairing window again")
-            self._now = {"session": secrets.token_hex(16), "nonce": secrets.token_hex(16), "cert": cert,
-                         "commit": commit, "name": clean_name(msg.get("name")),
-                         "kind": str(msg.get("kind") or "linux")[:16], "code": "", "mine": None,
-                         "port": port if isinstance(port, int) and 0 < port < 65536 else 0, "remote": remote,
-                         "until": time.monotonic() + PAIR_ANSWER_TIMEOUT, "done": threading.Event()}
-            now = self._now
-        return {"session": now["session"], "nonce": now["nonce"], "cert": self.me.pem, "name": self.name(),
-                "kind": "linux"}
-
-    def _third(self, msg: dict) -> dict:
-        with self._lock:
-            now = self._session(msg)
-            if not now["code"]:
-                raise ClipError("that pairing is over")
-        theirs = msg.get("ok") is True
-        if theirs:
-            now["done"].wait(max(0.0, now["until"] - time.monotonic()))
-        with self._lock:
-            if self._now is not now:
-                raise ClipError("that pairing is over")
-            self._now = None
-            ok = theirs and now["mine"] is True
-        if ok:
-            dev = self.store.add(fingerprint(now["cert"]), now["name"], now["kind"], cert=now["cert"])
-            self.on_paired(dev)
-        else:
-            self.on_end("The other device said no" if not theirs else "Not paired")
-        return {"ok": ok}

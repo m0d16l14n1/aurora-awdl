@@ -1,11 +1,20 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""The clipboard shared with a paired device: both ends in one process, over real connections."""
+"""The shared clipboard with the helper of a Mac, over real connections: the helper as it is installed on Macs,
+and service/examples/clip.rs for the desktop. The clipboards themselves are made up.
 
+    cargo build --example clip    (in service/)
+"""
+
+import base64
 import hashlib
+import itertools
+import json
 import os
 from pathlib import Path
+import queue
 import random
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -14,53 +23,134 @@ import threading
 import time
 import unittest
 from unittest import mock
+from urllib.parse import unquote, urlsplit
 
-from aurora_awdl import clipfs, cliplink, clipshare
-from aurora_awdl.clipcopy import HTML, PNG, TEXT, ClipError, Copy, list_inside, open_inside, split_path
-from aurora_awdl.clipdata import URI_LIST, files_content, paths_of
-from aurora_awdl.cliplink import Board, ClipHub
-from aurora_awdl.clippair import Devices, Identity, Joiner, call, client_context, code_for, request
-from aurora_awdl.clipshare import KDE_CUT, ClipShare
-from aurora_awdl.wlclip import SECRET_MIME, TEXT_MIMES, Selection, text_content
-from tests.test_robust import wait_for
+from tests.tools import ROOT, built, wait_for
 
-ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "mac"))
+from aurora_clip import cliplink  # noqa: E402
+from aurora_clip.clipcopy import HTML, PNG, TEXT, ClipError, Copy, list_inside, open_inside, split_path  # noqa: E402
+from aurora_clip.cliplink import Board, ClipHub  # noqa: E402
+from aurora_clip.clippair import Devices, Identity, Joiner, call, client_context, code_for, request  # noqa: E402
+
+CLIP = built("examples/clip")
 BLOB = random.Random(2).randbytes(3_000_000)
+URI_LIST, KDE_CUT, SECRET_MIME = "text/uri-list", "application/x-kde-cutselection", "x-kde-passwordManagerHint"
+FUSE = shutil.which("fusermount3") is not None and os.access("/dev/fuse", os.R_OK | os.W_OK)
+
+
+def text_content(text):
+    return {m: text.encode() for m in ("text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING")}
+
+
+def files_content(paths):
+    return {URI_LIST: "".join(p.as_uri() + "\r\n" for p in paths).encode()}
+
+
+def paths_of(uri_list):
+    return [Path(unquote(urlsplit(line).path)) for line in uri_list.decode().splitlines()]
 
 
 class Desk:
-    """A desktop's clipboard, without the desktop."""
+    """The clipboard, and the user in front of it: they are in the other process."""
 
     def __init__(self):
-        self.content, self.serial, self.own, self.share = {}, 0, False, None
+        self.share = None
 
-    def selection(self):
-        return Selection(self.serial, tuple(self.content), self.serial)
+    def __contains__(self, mime):
+        return mime in self.share.call("types")
 
-    def offer(self, content, on_gone=None):
-        self.content, self.serial, self.own = dict(content), self.serial + 1, True
-        return "t"
+    def __getitem__(self, mime):
+        raw = self.share.call("read", mime=mime)
+        if raw is None:
+            raise KeyError(mime)
+        return base64.b64decode(raw)
 
-    def read(self, sel, mime, limit=1 << 30, timeout=0):
-        raw = self.content.get(mime) if sel.serial == self.serial else None
-        raw = raw() if callable(raw) else raw
-        return raw if raw is not None and len(raw) <= limit else None
-
-    def read_text(self, sel, limit=1 << 30):
-        raw = self.read(sel, sel.pick(*TEXT_MIMES), limit)
-        return None if raw is None else raw.decode()
-
-    def is_secret(self, sel):
-        return SECRET_MIME in sel.mimes
-
-    def copy(self, content):
-        """The user copies something."""
-        self.content, self.serial, self.own = dict(content), self.serial + 1, False
-        self.share.local_change(self.selection())
+    def copy(self, content, **how):
+        content = {m: base64.b64encode(raw).decode() for m, raw in content.items()}
+        self.share.call("copy", content=content, **how)
 
     @property
     def text(self):
-        return self.read_text(self.selection()) if self.selection().pick(*TEXT_MIMES) else None
+        return self["text/plain;charset=utf-8"].decode() if "text/plain;charset=utf-8" in self else None
+
+
+class Share:
+    """The desktop's side"""
+
+    def __init__(self, test, port, lan=False):
+        self.test, self.folder, self.ids, self.waiting = test, test.dir / "linux", itertools.count(), {}
+        args = {"folder": str(self.folder), "mount": str(test.dir / "mount"), "port": port, "lan": lan}
+        self.p = subprocess.Popen([CLIP, json.dumps(args)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.lock = threading.Lock()
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
+
+    def read(self):
+        lists = {"copied": self.test.copies, "pair": self.test.asked, "pair_end": self.test.ended}
+        for line in self.p.stdout:
+            msg = json.loads(line)
+            if "event" in msg:
+                what, *args = msg["event"]
+                if what == "notice":
+                    self.test.notices.extend(args)
+                else:
+                    lists[what].append(tuple(args) if what != "pair" else (args[0], "mac", args[1]))
+            else:
+                self.waiting.pop(msg["id"]).put(msg)
+
+    def call(self, op, **args):
+        n, q = next(self.ids), queue.Queue()
+        self.waiting[n] = q
+        with self.lock:
+            if self.p.stdin.closed:
+                raise OSError("it has ended")
+            self.p.stdin.write(json.dumps({"id": n, "op": op, **args}) + "\n")
+            self.p.stdin.flush()
+        answer = q.get(timeout=30)
+        if "error" in answer:
+            raise OSError(answer["error"])
+        return answer["ok"]
+
+    def end(self):
+        self.p.stdin.close()
+        code = self.p.wait(10)
+        self.reader.join(5)
+        self.p.stdout.close()
+        assert code == 0, code
+
+    def start(self):
+        self.call("start")
+
+    def stop(self):
+        self.call("stop")
+
+    def open_pairing(self, seconds=60):
+        self.call("open", time=seconds)
+
+    def close_pairing(self):
+        self.call("close")
+
+    def answer(self, same):
+        self.call("answer", same=same)
+
+    def devices(self):
+        return self.call("devices")
+
+    def remove(self, ident):
+        return self.call("remove", device=ident)
+
+    @property
+    def running(self):
+        return self.call("state")["running"]
+
+    @property
+    def port(self):
+        return self.call("state")["port"]
+
+    @property
+    def me(self):
+        return Identity(self.folder)
 
 
 class Pasteboard(Board):
@@ -85,32 +175,36 @@ class Pasteboard(Board):
         return self.data.get(TEXT, b"").decode()
 
 
+@unittest.skipUnless(CLIP, "the example is not built")
 class Pair(unittest.TestCase):
     """A desktop that shares, and a Mac. They find each other by address: no network is needed."""
+
+    LAN = False
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
-        self.desk, self.board = Desk(), Pasteboard()
+        self.clips, got = [], cliplink.Link._got  # what the Mac has heard of
+
+        def note(link, msg):
+            self.clips.extend([msg["clip"]["id"]] if msg.get("clip") else [])
+            got(link, msg)
+        for name, value in (("RETRY", (0.0, 0.05, 0.1)), ("POLL", 0.02)):
+            self.patch(cliplink, name, value)
+        self.patch(cliplink.Link, "_got", note)
+        self.desk, self.board, self.hub = Desk(), Pasteboard(), None
         self.copies, self.notices, self.asked, self.ended = [], [], [], []
         self.share = self.make_share()
-        self.found = []
-        for a in ("RETRY", "POLL"):
-            old = getattr(cliplink, a)
-            self.addCleanup(setattr, cliplink, a, old)
-        cliplink.RETRY, cliplink.POLL = (0.0, 0.05, 0.1), 0.02
-        self.hub = None
+
+    def patch(self, what, name, value):
+        p = mock.patch.object(what, name, value)
+        p.start()
+        self.addCleanup(p.stop)
 
     def make_share(self, port=0):
-        s = ClipShare(self.dir / "linux", self.desk, self.dir / "mount", name=lambda: "desk", port=port,
-                      where=lambda: None)
-        s.on_copy = lambda *a: self.copies.append(a)
-        s.on_notice = self.notices.append
-        s.on_pair = lambda *a: self.asked.append(a)
-        s.on_pair_end = lambda *a: self.ended.append(a)
-        self.desk.share = s
-        self.addCleanup(s.stop)
+        s = self.desk.share = Share(self, port, self.LAN)
+        self.addCleanup(s.end)
         s.start()
         return s
 
@@ -151,36 +245,35 @@ class Pair(unittest.TestCase):
     def link(self):
         return next(iter(self.hub.links.values()))
 
+    def unpair(self, name):
+        """As `aurora-awdl clipboard unpair` does it"""
+        other = Devices(self.dir / "linux" / "devices.json")
+        other.remove(next(d["id"] for d in other.all() if d["name"] == name))
+
 
 class PairingTests(Pair):
     def test_pair(self):
         self.assertFalse(self.share.running, "nobody may call, so nobody can")
-        self.assertEqual(self.share.txt(), {"v": "1"})
         self.share.open_pairing()
-        self.assertEqual(self.share.txt(), {"v": "1", "pair": "1", "name": "desk"})
         self.assertTrue(self.join())
-        self.assertEqual(self.asked[0][:2], ("Studio", "mac"))
         self.assertRegex(self.asked[0][2], r"^\d{6}$")
-        self.assertEqual(([d["name"] for d in self.share.devices()], self.ended[0][1]), (["Studio"], ""))
+        wait_for(lambda: self.ended, "the end")
+        self.assertEqual((self.asked[0][0], self.ended), ("Studio", [("Studio", "")]))
+        self.assertEqual([(d["name"], d["kind"]) for d in self.share.devices()], [("Studio", "mac")])
         self.assertEqual([d["name"] for d in Devices(self.dir / "mac" / "devices.json").all()], ["desk"])
-        self.assertFalse(self.share.pairing.open)
-        self.assertEqual((self.dir / "linux" / "key.pem").stat().st_mode & 0o777, 0o600)
-        self.assertEqual((self.dir / "linux" / "devices.json").stat().st_mode & 0o777, 0o600)
+        for name in ("key.pem", "devices.json"):
+            self.assertEqual((self.dir / "linux" / name).stat().st_mode & 0o777, 0o600)
 
     def test_no_means_no(self):
         for here, there in ((True, False), (False, True)):
             self.share.open_pairing()
             self.assertFalse(self.join(here, there))
-            self.assertEqual((self.share.devices(), self.ended[-1][0]), ([], None))
+            self.assertEqual(self.share.devices(), [])
             self.assertEqual(Devices(self.dir / "mac" / "devices.json").all(), [])
 
     def test_only_while_it_is_open(self):
         self.share.open_pairing()
         me, addr = Identity(self.dir / "mac"), [self.addr]
-        self.share.pairing.set_open(0)  # the server is still there
-        with self.assertRaisesRegex(ClipError, "first"):
-            Joiner(me, "x", "mac", addr).start()
-        self.share.pairing.set_open(60)
         Joiner(me, "x", "mac", addr).start()
         with self.assertRaisesRegex(ClipError, "busy"):
             Joiner(me, "y", "mac", addr).start()
@@ -188,6 +281,12 @@ class PairingTests(Pair):
         self.assertFalse(self.share.running)
         with self.assertRaises(OSError):
             Joiner(me, "x", "mac", addr).start()
+        self.share.open_pairing()
+        self.assertTrue(self.join())
+        self.share.stop()
+        self.share.start()  # there is a device now, so it can be called
+        with self.assertRaises((ClipError, OSError)):
+            Joiner(me, "x", "mac", [self.addr]).start()
 
     def test_somebody_in_the_middle(self):
         """The digits depend on both certificates and both numbers, and the first number is promised."""
@@ -217,6 +316,36 @@ class PairingTests(Pair):
         with self.assertRaises(ssl.SSLError):
             call([self.addr], client_context(Identity(self.dir / "mac"), Identity(self.dir / "other").pem), "GET", "/wait")
 
+    def test_the_window_ends(self):
+        self.share.open_pairing(1.0)
+        wait_for(lambda: self.ended, "the user to be told")
+        wait_for(lambda: not self.share.running, "the end")
+
+    def test_a_stranger_does_not_close_it(self):
+        self.share.open_pairing()
+        me = Identity(self.dir / "x")
+        for _ in range(30):
+            try:
+                call([self.addr], client_context(None), "POST", "/pair/1", {"name": "n", "cert": me.pem, "commit": "0" * 64})
+            except (ClipError, OSError):
+                pass
+        self.assertEqual(self.ended, [])
+        self.assertTrue(self.share.running)
+
+    def test_what_the_version_before_has_written(self):
+        """Its certificate, made by openssl, and its list, in Python's JSON"""
+        self.share.stop()
+        shutil.rmtree(self.dir / "linux", ignore_errors=True)
+        me, mac = Identity(self.dir / "linux"), Identity(self.dir / "mac")
+        fp = me.fp
+        Devices(self.dir / "linux" / "devices.json").add(mac.fp, "Studio", "mac", mac.pem)
+        Devices(self.dir / "mac" / "devices.json").add(me.fp, "desk", "linux", me.pem)
+        self.share.start()
+        self.run_hub()
+        self.assertEqual(self.share.me.fp, fp)
+        self.board.copy({TEXT: b"as before"})
+        wait_for(lambda: self.desk.text == "as before", "the paste")
+
 
 class CopyTests(Pair):
     def setUp(self):
@@ -231,7 +360,7 @@ class CopyTests(Pair):
         self.assertEqual(self.board.data, {TEXT: "from Linux ü".encode(), HTML: b"<b>x</b>"})
         self.board.copy({TEXT: b"from the Mac", HTML: b"<i>y</i>"})
         wait_for(lambda: self.copies, "the paste on Linux")
-        self.assertEqual((self.desk.text, self.desk.content[HTML], self.copies), ("from the Mac", b"<i>y</i>",
+        self.assertEqual((self.desk.text, self.desk[HTML], self.copies), ("from the Mac", b"<i>y</i>",
                                                                                   [("Studio", "text")]))
         time.sleep(0.3)
         self.assertEqual((self.board.puts, len(self.copies)), (1, 1), "neither comes back")
@@ -270,7 +399,7 @@ class CopyTests(Pair):
         made = []
         self.board.copy(lazy={PNG: lambda: (made.append(1), BLOB[::-1])[1]})
         wait_for(lambda: self.copies, "the news of it")
-        self.assertEqual(self.desk.content[PNG](), BLOB[::-1])
+        self.assertEqual(self.desk[PNG], BLOB[::-1])
         self.assertEqual((made, self.copies[0][1]), ([1], "picture"))
         self.board.copy({TEXT: text.encode() * 2})
         wait_for(lambda: len(self.copies) == 2, "the text")
@@ -324,7 +453,7 @@ class CopyTests(Pair):
         self.link.kick()
         self.desk.copy(text_content("still there"))
         wait_for(lambda: self.board.text == "still there", "the paste")
-        self.share._server.hang_up()
+        self.link.kick()
         self.board.copy({TEXT: b"and back"})
         wait_for(lambda: self.desk.text == "and back", "the paste")
 
@@ -336,13 +465,10 @@ class CopyTests(Pair):
 
     def test_removed_between_two_questions(self):
         """The device hears about it with the next one: after that nobody listens any more."""
-        self.addCleanup(setattr, clipshare, "CHECK", clipshare.CHECK)
-        clipshare.CHECK = 0.05
         self.desk.copy(text_content("a new question"))
         wait_for(lambda: self.board.puts, "the paste")
         self.hub.stop()
         dev, ident = self.hub.known.all()[0], self.share.devices()[0]["id"]
-        wait_for(lambda: not self.share._peers[ident].waiting, "the last question to end")
         ask = lambda n: call([self.addr], client_context(self.hub.me, dev["cert"]), "GET", f"/wait?after={n}")
         seq = ask(-1)["seq"]
         removing = threading.Thread(target=self.share.remove, args=(ident,))
@@ -360,10 +486,83 @@ class CopyTests(Pair):
         wait_for(lambda: not self.share.devices() and not self.share.running, "the end")
 
     def test_another_program_changes_the_list(self):
-        Devices(self.dir / "linux" / "devices.json").remove(self.share.devices()[0]["id"])
+        self.unpair("Studio")
         self.assertEqual(self.share.devices(), [])
-        with self.assertRaises((OSError, ClipError)):
-            call([self.addr], client_context(self.hub.me, self.share.me.pem), "GET", "/wait?after=-1")
+        wait_for(lambda: not self.share.running, "the end", 12)
+        wait_for(lambda: self.notices, "the Mac to know")
+
+    def test_removed_by_another_program_while_one_stays(self):
+        self.share.open_pairing()
+        self.assertTrue(self.join(folder="mac2", name="Two"))
+        self.unpair("Studio")
+        self.desk.copy(text_content("copied after it was removed"))
+        wait_for(lambda: self.notices, "the Mac to know")
+        self.assertEqual(self.board.puts, 0)
+        self.assertTrue(self.share.running)
+
+    def test_a_forgotten_device_is_told_so(self):
+        self.share.open_pairing()
+        self.assertTrue(self.join(folder="mac2", name="Two"))
+        dev = self.hub.known.all()[0]
+        self.hub.stop()
+        self.unpair("Studio")
+        with self.assertRaises(ClipError) as caught:
+            for _ in range(2):  # a question may have been pending
+                call([self.addr], client_context(self.hub.me, dev["cert"]), "GET", "/wait?after=-1")
+        self.assertEqual(caught.exception.status, 401)
+
+    def test_the_same_text_again_from_here(self):
+        """Later than any program would do it by itself: the user has copied it once more."""
+        self.desk.copy(text_content("A"))
+        wait_for(lambda: self.board.text == "A", "A")
+        time.sleep(2.1)
+        self.board.data = {TEXT: b"hunter2"}  # from a password manager: it is not told
+        self.board.copy()
+        time.sleep(0.2)
+        self.desk.copy(text_content("A"))
+        wait_for(lambda: self.board.text == "A", "it again")
+
+    def test_an_older_copy_stays_behind(self):
+        """Something from a device of another kind is on the clipboard, and is newer than the Mac's."""
+        ctx = client_context(self.hub.me, self.share.me.pem)
+        self.desk.copy(text_content("from an iPhone"), other=True)
+        call([self.addr], ctx, "POST", "/clip", {"id": "x", "age": 30, "types": {TEXT: 5}, "data": {TEXT: "b2xkZXI="}})
+        self.assertEqual((self.desk.text, self.copies), ("from an iPhone", []))
+
+    def test_strangers_do_not_keep_it_out(self):
+        """Connections that never say anything sensible, or only slowly"""
+        plain = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        plain.check_hostname, plain.verify_mode = False, ssl.CERT_NONE
+        socks = []
+        self.addCleanup(lambda: [s.close() for s in socks])
+        for i in range(90):
+            s = socket.socket()
+            socks.append(s)
+            try:
+                s.bind(("127.0.0.%d" % (2 + i // 20), 0))
+                s.settimeout(2)
+                s.connect(self.addr)
+                if i % 20 == 0:
+                    socks[-1] = s = plain.wrap_socket(s)
+                s.sendall(b"G" if i % 20 == 0 else b"\x16")
+            except OSError:
+                pass
+        self.link.kick()
+        self.desk.copy(text_content("still there"))
+        wait_for(lambda: self.board.text == "still there", "the paste")
+
+    def test_nonsense(self):
+        ctx = client_context(self.hub.me, self.share.me.pem)
+        for method, path, body, status in (
+                ("GET", "/wait?after=x", b"", 400), ("GET", "/wait?after=99999999999999999999", b"", 400), ("POST", "/clip", b"[]", 400),
+                ("POST", "/clip", b"{", 400), ("POST", "/clip", b"\xff", 400), ("POST", "/clip", b'{"id": "a/b"}', 400),
+                ("POST", "/clip", b'{"id": "..", "age": 0}', 400), ("PUT", "/want/x", b"x", 404), ("GET", "/", b"", 404),
+                ("BREW", "/clip", b"", 404), ("POST", "/clip", b"[" * 100000, 400)):
+            with request([self.addr], ctx, method, path, body) as r:
+                self.assertEqual(r.status, status, (method, path, body[:20]))
+        with request([self.addr], ctx, "POST", "/clip", None, {"Content-Length": "99999999"}) as r:
+            self.assertEqual(r.status, 400)
+        self.assertEqual(self.copies, [])
 
 
 class FileTests(Pair):
@@ -397,8 +596,7 @@ class FileTests(Pair):
         self.assertEqual(self.board.data, {})
 
     def test_too_much_for_the_mac(self):
-        self.addCleanup(setattr, cliplink, "MAX_FILES", cliplink.MAX_FILES)
-        cliplink.MAX_FILES = 1 << 20
+        self.patch(cliplink, "MAX_FILES", 1 << 20)
         self.desk.copy(files_content([self.src / "big.bin"]))
         wait_for(lambda: self.notices, "the notice")
         self.assertIn("Copied on desk: that is too much for the clipboard (over 1 MB)", self.notices[0])
@@ -409,13 +607,13 @@ class FileTests(Pair):
         time.sleep(0.3)
         self.assertEqual(self.board.puts, 0)
 
-    @unittest.skipUnless(clipfs.available(), "needs fusermount3")
+    @unittest.skipUnless(FUSE, "needs fusermount3")
     def test_from_the_mac(self):
         self.board.copy(files=[self.src / "folder", self.src / "big.bin"])
         wait_for(lambda: self.copies, "the news")
         self.assertEqual(self.copies, [("Studio", "2 files")])
-        self.assertIn(SECRET_MIME, self.desk.content, "a clipboard manager does not load it")
-        folder, big = paths_of(self.desk.content[URI_LIST])
+        self.assertIn(SECRET_MIME, self.desk, "a clipboard manager does not load it")
+        folder, big = paths_of(self.desk[URI_LIST])
         self.assertEqual((big.stat().st_size, big.stat().st_mtime), (len(BLOB) * 3, 1_600_000_000))
         self.assertEqual(big.read_bytes(), BLOB * 3)
         shutil.copytree(folder, self.dir / "pasted")
@@ -423,30 +621,27 @@ class FileTests(Pair):
         with open(big, "rb") as fh:  # not from the start, and not to the end
             fh.seek(5_000_000)
             self.assertEqual(fh.read(1000), (BLOB * 3)[5_000_000:5_001_000])
-        wait_for(lambda: not self.share._peers[self.link.hub.me.fp].wants, "nothing left to be sent")
         # What came from there is not told as copied here when a file manager copies it on
         self.desk.copy(files_content([big]))
         time.sleep(0.2)
         self.assertEqual(self.board.puts, 0)
 
-    @unittest.skipUnless(clipfs.available(), "needs fusermount3")
+    @unittest.skipUnless(FUSE, "needs fusermount3")
     def test_the_mac_goes_away(self):
-        self.addCleanup(setattr, clipshare, "PATIENCE", clipshare.PATIENCE)
-        clipshare.PATIENCE = 0.5
         self.board.copy(files=[self.src / "big.bin", self.src / "folder" / "a.txt"])
         wait_for(lambda: self.copies, "the news")
-        big, small = paths_of(self.desk.content[URI_LIST])
+        big, small = paths_of(self.desk[URI_LIST])
         (self.src / "folder" / "a.txt").unlink()
         with self.assertRaises(OSError):
             small.read_bytes()
         self.hub.stop()
-        wait_for(lambda: not self.hub.links or not self.link.online, "the end")
+        wait_for(lambda: not self.share.devices()[0]["online"], "the end", 12)
         t0 = time.monotonic()
         with self.assertRaises(OSError):
             big.read_bytes()
         self.assertLess(time.monotonic() - t0, 2)
 
-    @unittest.skipUnless(clipfs.available(), "needs fusermount3")
+    @unittest.skipUnless(FUSE, "needs fusermount3")
     def test_a_ticket_gets_lost(self):
         """The Mac cannot connect at the moment when it is to hand over a file."""
         real, failed = cliplink.request, []
@@ -459,7 +654,7 @@ class FileTests(Pair):
         with mock.patch.object(cliplink, "request", flaky):
             self.board.copy(files=[self.src / "big.bin"])
             wait_for(lambda: self.copies, "the news")
-            self.assertEqual(paths_of(self.desk.content[URI_LIST])[0].read_bytes(), BLOB * 3)
+            self.assertEqual(paths_of(self.desk[URI_LIST])[0].read_bytes(), BLOB * 3)
         self.assertEqual(len(failed), 1)
 
     def test_nothing_else_can_be_read(self):
@@ -470,23 +665,82 @@ class FileTests(Pair):
         self.assertIsNone(split_path("a//b"))
         self.assertNotIn("link", [f["path"] for f in list_inside(self.src / "folder")])
         self.desk.copy(files_content([self.src / "folder"]))
-        ctx, news = client_context(self.hub.me, self.share.me.pem), self.share._news
-        for path, status in ((f"/clip/{news.id}/file?n=0&path=a.txt", 200), (f"/clip/{news.id}/file?n=0&path=../big.bin", 404),
-                             (f"/clip/{news.id}/file?n=1", 404), (f"/clip/{news.id}/file?n=0&path=link", 404),
-                             (f"/clip/{news.id}/type?type=text/plain", 404), ("/clip/x/file?n=0", 404),
-                             (f"/clip/{news.id}/file?n=x", 400), ("/etc", 404)):
+        ctx = client_context(self.hub.me, self.share.me.pem)
+        clip = wait_for(lambda: self.clips, "the news on the Mac")[-1]
+        for path, status in ((f"/clip/{clip}/file?n=0&path=a.txt", 200), (f"/clip/{clip}/file?n=0&path=../big.bin", 404),
+                             (f"/clip/{clip}/file?n=1", 404), (f"/clip/{clip}/file?n=0&path=link", 404),
+                             (f"/clip/{clip}/type?type=text/plain", 404), ("/clip/x/file?n=0", 404),
+                             (f"/clip/{clip}/file?n=x", 400), ("/etc", 404)):
             with request([self.addr], ctx, "GET", path) as r:
                 self.assertEqual(r.status, status, path)
 
-    @unittest.skipUnless(clipfs.available(), "needs fusermount3")
+    @unittest.skipUnless(FUSE, "needs fusermount3")
     def test_names_from_a_bad_mac(self):
         ctx = client_context(self.hub.me, self.share.me.pem)
         call([self.addr], ctx, "POST", "/clip", {"id": "x", "age": 0, "files": [
             {"name": n, "size": 1} for n in ("../up", "a/b", "..", "", "same.txt", "same.txt")]})
-        self.assertEqual([p.name for p in paths_of(self.desk.content[URI_LIST])], ["same.txt", "same 2.txt"])
+        self.assertEqual([p.name for p in paths_of(self.desk[URI_LIST])], ["same.txt", "same 2.txt"])
         for bad in ({}, {"id": "x", "age": "?"}, {"id": "x", "data": {TEXT: "abc"}}):
             with self.assertRaises((ClipError, OSError)):
                 call([self.addr], ctx, "POST", "/clip", bad)
+
+    @unittest.skipUnless(FUSE, "needs fusermount3")
+    def test_a_stop_during_a_paste(self):
+        """The mount goes first, and nobody has to wait for a Mac that does not answer."""
+        with mock.patch.object(cliplink.Link, "_serve", lambda *a: None):
+            self.board.copy(files=[self.src / "big.bin"])
+            wait_for(lambda: self.copies, "the news")
+            big, = paths_of(self.desk[URI_LIST])
+            ended = []
+
+            def paste():
+                try:
+                    ended.append(big.read_bytes())
+                except OSError as exc:
+                    ended.append(exc)
+            t = threading.Thread(target=paste)
+            t.start()
+            time.sleep(0.3)
+            t0 = time.monotonic()
+            self.share.stop()
+            t.join(5)
+            self.assertLess(time.monotonic() - t0, 2)
+            self.assertIsInstance(ended[0], OSError)
+            self.assertFalse(os.path.ismount(self.dir / "mount"))
+
+    @unittest.skipUnless(FUSE, "needs fusermount3")
+    def test_the_program_ends_during_a_paste(self):
+        self.board.copy(files=[self.src / "big.bin"])
+        wait_for(lambda: self.copies, "the news")
+        fd = os.open(paths_of(self.desk[URI_LIST])[0], os.O_RDONLY)
+        self.share.p.stdin.close()
+        self.assertEqual(self.share.p.wait(10), 0)
+        self.assertFalse(os.path.ismount(self.dir / "mount"))
+        with self.assertRaises(OSError):
+            os.read(fd, 1)
+        try:
+            os.close(fd)
+        except OSError:  # it says so once more
+            pass
+
+    def test_names_that_are_no_text(self):
+        folder = self.dir / "latin"
+        folder.mkdir()
+        for name in (b"caf\xe9.txt", b"good.txt"):
+            with open(os.path.join(os.fsencode(folder), name), "wb") as fh:
+                fh.write(name)
+        self.desk.copy(files_content([folder]))
+        wait_for(lambda: self.board.puts, "the files")
+        got = {p.name: p.read_bytes() for p in self.board.files[0].iterdir()}
+        self.assertEqual(got.pop("good.txt"), b"good.txt")
+        self.assertEqual(list(got.values()), [b"caf\xe9.txt"])
+
+    def test_gnome_moves_files(self):
+        uri = (self.src / "big.bin").as_uri().encode()
+        self.desk.copy({URI_LIST: uri + b"\r\n", "x-special/gnome-copied-files": b"cut\n" + uri})
+        self.desk.copy({PNG: b"next"})
+        wait_for(lambda: self.board.puts, "what was copied after it")
+        self.assertEqual((self.board.puts, self.board.data), (1, {PNG: b"next"}))
 
 
 NETWORK = """
@@ -495,15 +749,15 @@ ip link add lan0 type veth peer name lan1
 for i in lan0 lan1; do echo 0 > /proc/sys/net/ipv6/conf/$i/accept_dad; ip link set $i up; done
 ip addr add 10.9.0.1/24 dev lan0
 ip route add default via 10.9.0.2 dev lan0
-exec "$0" -m unittest tests.test_clipshare.InNetwork
+exec "$0" -m unittest tests.test_mac_clip.InNetwork
 """
 
 
 class NetworkTests(unittest.TestCase):
     def test_in_a_network_of_its_own(self):
-        probe = subprocess.run(["unshare", "-rn", "true"], capture_output=True) if shutil.which("unshare") else None
-        if probe is None or probe.returncode or not shutil.which("ip"):
-            self.skipTest("needs unshare and ip")
+        if not CLIP or not shutil.which("ip") or \
+                subprocess.run(["unshare", "-rn", "true"], capture_output=True).returncode:
+            self.skipTest("needs the example, unshare and ip")
         res = subprocess.run(["unshare", "-rn", "sh", "-ec", NETWORK, sys.executable], cwd=ROOT, capture_output=True,
                              text=True, timeout=60, env={**os.environ, "AURORA_TEST_NETWORK": "1"})
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -511,44 +765,29 @@ class NetworkTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("AURORA_TEST_NETWORK"), "run by NetworkTests")
 class InNetwork(Pair):
-    def make_share(self, port=0):
-        self.where = clipshare.lan
-        s = ClipShare(self.dir / "linux", self.desk, self.dir / "mount", name=lambda: "desk", port=port,
-                      where=lambda: self.where())
-        s.on_pair, s.on_pair_end, s.on_copy = (lambda *a: self.asked.append(a)), (lambda *a: self.ended.append(a)), \
-            (lambda *a: self.copies.append(a))
-        self.desk.share = s
-        self.addCleanup(s.stop)
-        s.start()
-        return s
+    LAN = True
 
     def test_found(self):
-        name, v4, v6 = clipshare.lan()
-        self.assertEqual((name, v4, v6[:4]), ("lan0", "10.9.0.1", "fe80"))
         self.assertEqual(cliplink.discover(seconds=0.3), [])
         self.share.open_pairing()
         found = wait_for(lambda: cliplink.discover(seconds=0.5), "the desktop")
         self.assertEqual([(f.name, f.pairing, f.ident) for f in found], [("desk", True, self.share.me.fp[:16])])
         self.assertEqual(found[0].addrs[0], ("10.9.0.1", self.share.port))
         self.assertEqual((found[0].addrs[1][0][:4], found[0].addrs[1][2][:3]), ("fe80", "lan"))
-        # by each of its addresses
         for addr in found[0].addrs:
             with request([addr], client_context(None), "GET", "/wait") as r:
                 self.assertEqual(r.status, 401)
-        me = Identity(self.dir / "mac")
-        j = Joiner(me, "Studio", "mac", found[0].addrs)
+        j = Joiner(Identity(self.dir / "mac"), "Studio", "mac", found[0].addrs)
         j.start()
         self.share.answer(True)
         self.assertTrue(j.confirm(True, Devices(self.dir / "mac" / "devices.json")))
-        wait_for(lambda: self.share.txt() == {"v": "1"}, "the name to be gone")
-        # it moves: another port, as after a restart with the usual one taken
+        wait_for(lambda: [f.name for f in cliplink.discover(seconds=0.5)] == [""], "the name to be gone")
         self.share.stop()
-        self.share._want_port = 0
-        self.hub = ClipHub(self.dir / "mac", self.board, self.dir / "cache")
-        t = threading.Thread(target=self.hub.run, daemon=True)
-        t.start()
+        self.assertEqual(cliplink.discover(seconds=0.5), [])
+        self.share = self.make_share()  # it moves: another port
+        self.hub = cliplink.ClipHub(self.dir / "mac", self.board, self.dir / "cache")
+        threading.Thread(target=self.hub.run, daemon=True).start()
         self.addCleanup(self.hub.stop)
-        self.share.start()
         wait_for(lambda: self.hub.links and self.link.online, "it to be found again", 15)
         self.board.copy({TEXT: b"over the network"})
         wait_for(lambda: self.desk.text == "over the network", "the paste")
