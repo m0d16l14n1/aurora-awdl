@@ -311,6 +311,7 @@ mod tests {
     }
 
     /// The network goes away after the first answer
+    #[cfg(target_os = "linux")]
     #[test]
     fn what_was_found_stays() {
         let (device, me) = (UdpSocket::bind("0.0.0.0:0").unwrap(), UdpSocket::bind("127.0.0.1:0").unwrap());

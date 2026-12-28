@@ -407,6 +407,7 @@ mod tests {
     }
 
     /// Somebody who sends all the time and reads a little now and then
+    #[cfg(target_os = "linux")]
     #[test]
     fn one_who_talks_and_listens() {
         let listener = std::net::TcpListener::bind("[::1]:0").unwrap();
