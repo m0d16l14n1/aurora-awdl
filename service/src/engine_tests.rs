@@ -746,6 +746,22 @@ fn a_new_device_when_the_list_is_full() {
     assert_eq!((air.peers().len(), there("new"), there("newer")), (MAX_PEERS, true, false));
 }
 
+#[test]
+fn a_device_that_gives_its_name_later() {
+    let ((other, port), air) = (receiver(), air());
+    other.engine.state.hold().name.clear();
+    air.turn_on();
+    Listener::peer(&**air, &phone("abc", "::1", port));
+    round(&air);
+    wait_until("an answer", || air.peers()[0]["resolved"] == true);
+    assert_eq!(air.peers()[0]["name"], "iphone");
+    other.set_name("Anna").unwrap();
+    air.engine.state.hold().peers.get_mut("abc").unwrap().ask_at -= NAMELESS_AGAIN;
+    round(&air);
+    wait_until("its name", || air.peers()[0]["name"] == "Anna");
+    assert!(!air.engine.state.hold().peers["abc"].to_ask(Instant::now() + 2 * NAMELESS_AGAIN)); // and that is enough
+}
+
 // ------------------------------------------------------------------------------------------------ sending
 
 /// Nothing listens there

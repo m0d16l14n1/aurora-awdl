@@ -49,6 +49,8 @@ const PEER_TTL: Duration = Duration::from_secs(40);
 const MAX_PEERS: usize = 200;
 /// Devices asked for their names at the same time
 const MAX_RESOLVING: usize = 8;
+/// Until a device that answered, but not with a name, is asked again. An iPhone says it only to those it receives from.
+const NAMELESS_AGAIN: Duration = Duration::from_secs(15);
 /// Requests that may wait for an answer at the same time, in all and from one device. The rest are declined, so
 /// that nobody can bury the desktop in questions.
 const MAX_OFFERS: usize = 8;
@@ -253,6 +255,11 @@ struct Peer {
 }
 
 impl Peer {
+    /// Is it time to ask for its name?
+    fn to_ask(&self, now: Instant) -> bool {
+        (!self.resolved || self.name.is_empty()) && !self.resolving && now >= self.ask_at
+    }
+
     fn shown_name(&self) -> String {
         if self.name.is_empty() {
             return shown(self.host.split('.').next().unwrap_or_default(), "Apple device", MAX_NAME_CHARS);
@@ -1072,6 +1079,7 @@ impl Engine {
                 peer.model = word("ReceiverModelName", &peer.model);
                 peer.takes_files = info.get("IsAirDropable") != Some(&Plist::Bool(false));
                 (peer.resolved, peer.fails) = (true, 0);
+                peer.ask_at = Instant::now() + NAMELESS_AGAIN;
                 self.tell_peers(&s);
             }
             Err(e) => {
@@ -1194,8 +1202,8 @@ impl Engine {
             }
         }
         let room = (MAX_RESOLVING + 1).saturating_sub(Arc::strong_count(&self.asking));
-        let mut waiting: Vec<&mut Peer> = s.peers.values_mut().filter(|p| !p.resolved && !p.resolving && now >= p.ask_at).collect();
-        waiting.sort_by_key(|p| (p.fails, p.ask_at)); // those that never answer are not in the way of a new one
+        let mut waiting: Vec<&mut Peer> = s.peers.values_mut().filter(|p| p.to_ask(now)).collect();
+        waiting.sort_by_key(|p| (p.resolved, p.fails, p.ask_at)); // those that never answer are not in the way of a new one
         for p in waiting.into_iter().take(room) {
             let (id, one) = (p.id.clone(), self.asking.clone());
             let ask = move |me: &Engine| {
