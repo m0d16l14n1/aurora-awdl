@@ -225,7 +225,18 @@ function endPointer(e){
   }
 }
 pad.addEventListener('pointerup', endPointer);
-pad.addEventListener('pointercancel', endPointer);
+pad.addEventListener('pointercancel', e=>{
+  // The system took the finger for a gesture of its own: that is no click
+  if (e.pointerId === primaryId) {
+    tpMoved = true;
+    if (pending) {
+      clearTimeout(pendingTimer);
+      pending = null;
+      dragDown = false;
+    }
+  }
+  endPointer(e);
+});
 pad.addEventListener('wheel', e=>{
   e.preventDefault();
   enqueue({type:'wheel', deltaY:e.deltaY});

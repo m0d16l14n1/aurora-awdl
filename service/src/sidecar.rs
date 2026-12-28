@@ -389,7 +389,10 @@ impl Show {
         }
         self.hand.hold().heard = Some(Instant::now());
         match (&*r.method, &*r.path) {
-            ("GET", "/") => r.answer(200, &[("Content-Type", "text/html; charset=utf-8")], PAGE),
+            ("GET", "/") => {
+                self.let_go(); // a new page knows nothing of what the one before it held down
+                r.answer(200, &[("Content-Type", "text/html; charset=utf-8")], PAGE)
+            }
             ("GET", "/info") => r.answer(200, &[("Content-Type", "application/json")], self.info().to_string().as_bytes()),
             ("GET", "/stream.mjpg") => self.stream(r),
             ("POST", "/input") => self.take(r),
@@ -456,7 +459,7 @@ impl Show {
         let mut hand = self.hand.hold();
         for right in [false, true] {
             if std::mem::take(&mut hand.down[usize::from(right)]) && let Some(pointer) = self.pointer() {
-                log::info!("The other device has gone and held a button down: let go");
+                log::info!("Nobody holds the button down any more: let go");
                 pointer.apply(Input::Button { right, down: false });
             }
         }
@@ -720,6 +723,17 @@ mod tests {
         post(br#"[{"type": "up", "x": 1, "y": 1}, {"type": "btn", "button": 2, "state": 0}, {"type": "wheel", "deltaY": 1}]"#);
         assert_eq!([next(), next()], [point(Touch::Move), Input::Wheel(1)], "nothing is let go twice");
         assert!(test.inputs.try_recv().is_err());
+    }
+
+    /// The page is loaded again in the middle of a drag: the new one has its pictures, and knows of no button.
+    #[test]
+    fn a_new_page_holds_nothing() {
+        let test = display(|_| {});
+        let _pictures = [test.stream(None), test.stream(None)];
+        assert_eq!(test.ask("POST", "/input", &test.cookie, br#"{"type": "btn", "state": 1}"#).0, 204);
+        assert_eq!(test.ask("GET", "/", &test.cookie, b"").0, 200);
+        let got: Vec<Input> = test.inputs.try_iter().collect();
+        assert_eq!(got, [true, false].map(|down| Input::Button { right: false, down }));
     }
 
     #[test]
