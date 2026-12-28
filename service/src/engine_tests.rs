@@ -21,6 +21,8 @@ struct Radio {
     looks: Option<LinkState>,
     /// It fails to turn on so many times
     refuse: u32,
+    /// The next look at it panics
+    broken: bool,
     services: Vec<u8>,
     turned_off: usize,
 }
@@ -33,7 +35,8 @@ impl System for Fake {
         r.there.then(|| Interface { name: "lo".into(), index: r.index, mac: [2, 0, 0, 0, 0, 1], ipv6: Ipv6Addr::LOCALHOST })
     }
     fn state(&self) -> LinkState {
-        let r = self.0.hold();
+        let mut r = self.0.hold();
+        assert!(!std::mem::take(&mut r.broken), "this is part of a test");
         r.looks.unwrap_or(LinkState { index: r.index, up: true, carrier: true })
     }
     fn why_not(&self) -> (String, String) {
@@ -108,7 +111,7 @@ fn air_with(change: impl FnOnce(&mut Options)) -> Air {
         },
     };
     change(&mut options);
-    let radio = Arc::new(Mutex::new(Radio { there: true, index: 1, up: false, looks: None, refuse: 0, services: vec![], turned_off: 0 }));
+    let radio = Arc::new(Mutex::new(Radio { there: true, index: 1, up: false, looks: None, refuse: 0, broken: false, services: vec![], turned_off: 0 }));
     let told = Told::default();
     let to = told.clone();
     let tell: Tell = Box::new(move |signal, args| to.hold().push((signal, args)));
@@ -389,6 +392,17 @@ fn everyone_for_ten_minutes() {
     assert_eq!(air.state()["receive_mode"], "contacts");
     air.turn_on();
     assert_eq!((air.state()["receive_mode"].clone(), air.state()["remaining"].clone()), ("contacts".into(), (-1).into()));
+}
+
+#[test]
+fn a_time_limit_ends_after_a_bad_turn_too() {
+    let air = air_with(|o| o.times.link_check = Duration::ZERO);
+    air.turn_on();
+    air.set_receive_mode("everyone", 600).unwrap();
+    air.radio.hold().broken = true;
+    wait_until("the bad turn", || !air.radio.hold().broken);
+    air.engine.state.hold().window.as_mut().unwrap().until = Some(since_boot());
+    wait_until("the end", || air.state()["receive_mode"] == "off");
 }
 
 #[test]

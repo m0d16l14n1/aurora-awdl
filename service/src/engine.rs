@@ -17,6 +17,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{Ipv6Addr, SocketAddrV6};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver as Answers, RecvTimeoutError, Sender as AnswerTo};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
@@ -748,7 +749,10 @@ impl Engine {
         let _ = self.spawn("awdl-loop", move |me| {
             let mut rounds = Rounds::default();
             while !stop.wait(ROUND) {
-                me.round(&mut rounds, &stop);
+                // One bad turn must not leave AWDL without its loop: a time limit would never end
+                if catch_unwind(AssertUnwindSafe(|| me.round(&mut rounds, &stop))).is_err() {
+                    log::error!("A turn of the loop failed. The next one comes all the same");
+                }
             }
         });
         self.tell_state(s);

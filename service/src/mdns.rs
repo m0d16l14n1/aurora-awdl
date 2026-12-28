@@ -515,7 +515,7 @@ impl Mdns {
         self.announce();
         let inner = self.inner.clone();
         if count > 1 && !inner.core.hold().ours.is_empty() {
-            std::thread::spawn(move || {
+            let more = std::thread::Builder::new().name("awdl-burst".into()).spawn(move || {
                 for _ in 1..count {
                     if inner.pause(interval) {
                         return;
@@ -524,6 +524,9 @@ impl Mdns {
                     inner.send(packets);
                 }
             });
+            if let Err(e) = more {
+                log::warn!("mDNS: said once, not {count} times: {e}");
+            }
         }
     }
 
