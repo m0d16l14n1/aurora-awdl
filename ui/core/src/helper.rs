@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! The session helper, a program that shares the clipboard and shows the second display
-//! (aurora_awdl/session.py). A line of JSON each way; it ends when its input is closed.
+//! The session helper, a program that shares the clipboard and shows the second display (`aurora-awdl session`).
+//! A line of JSON each way; it ends when its input is closed.
 
 use crate::app::Msg;
 use crate::run::{To, thread};
@@ -58,10 +58,12 @@ impl Drop for Helper {
 fn run(words: &[String], input: &Mutex<Option<ChildStdin>>, to: &To) -> std::io::Result<()> {
     let mut child = Command::new(&words[0]).args(&words[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
     *input.lock().unwrap() = child.stdin.take();
-    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
-        if let Ok(event) = serde_json::from_str::<Value>(&line?) {
+    for line in BufReader::new(child.stdout.take().unwrap()).split(b'\n') {
+        let Ok(line) = line else { break };
+        if let Ok(event) = serde_json::from_slice::<Value>(&line) {
             to.send(Msg::Helper(event));
         }
     }
+    input.lock().unwrap().take(); // it may be there still, and is to end
     child.wait().map(|_| ())
 }

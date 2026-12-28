@@ -20,6 +20,7 @@
 #include <QSGRendererInterface>
 #include <QStandardPaths>
 #include <QTimer>
+#include <csignal>
 #include <cstdio>
 
 #ifdef Q_OS_WIN
@@ -57,12 +58,16 @@ bool plasmaWidget()
     return panel.open(QIODevice::ReadOnly) && panel.readAll().contains("org.aurora.awdl");
 }
 
-// Shares the clipboard and the display; only where it is installed
+// The command shares the clipboard and the display: the one that is installed beside us
 QJsonArray helperCommand()
 {
+#ifdef Q_OS_LINUX
     const QString own = qEnvironmentVariable("AURORA_AWDL_SESSION");
-    const QString path = own.isEmpty() ? u"/usr/lib/aurora-awdl/session"_s : own;
-    return QFile::exists(path) ? QJsonArray{path} : QJsonArray();
+    const QString path = own.isEmpty() ? QCoreApplication::applicationDirPath() + "/aurora-awdl"_L1 : own;
+    if (QFile::exists(path))
+        return {path, u"session"_s};
+#endif
+    return {};
 }
 
 QString serverName()
@@ -141,6 +146,10 @@ int main(int argc, char **argv)
     // The graphics driver starts a dozen threads, and each would take a heap of its own in 2 MB pages
     mallopt(M_ARENA_MAX, 1);
 #endif
+#ifndef Q_OS_WIN
+    // The helper can end while something is written to it: no reason for the window to go, too
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     QStringList words;
     for (int i = 1; i < argc; i++)
         words.append(QString::fromLocal8Bit(argv[i]));
@@ -190,7 +199,8 @@ int main(int argc, char **argv)
     if (demo.isNull() && !words.contains("--alone"_L1)) {
         if (handOver(args))
             return 0;
-        if (words.contains("--quit"_L1))
+        // Nothing to end; and "--failed ID FILES…" (docs/ui.md) is only for one that saw that transfer
+        if (words.contains("--quit"_L1) || words.value(0) == "--failed"_L1)
             return 0;
         server.setSocketOptions(QLocalServer::UserAccessOption);
         if (!server.listen(serverName())) {

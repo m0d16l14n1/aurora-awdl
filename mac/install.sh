@@ -34,8 +34,9 @@ main() {
   local raw=https://raw.githubusercontent.com/m0d16l14n1/aurora-awdl/main
   local lib="$HOME/.local/share/aurora-clip"
   local plist="$HOME/Library/LaunchAgents/$label.plist" log="$HOME/Library/Logs/aurora-clip.log"
-  local files=(aurora_awdl/clipcopy.py aurora_awdl/clippair.py aurora_awdl/cliplink.py aurora_awdl/mdns.py mac/aurora-clip.py)
-  local action=install pair=yes a f src tmp py
+  local action=install pair=yes a f src tmp py files
+  # On a line of its own: the bash of macOS (3.2) makes one word of it after "local"
+  files=(mac/aurora_clip/{__init__,clipcopy,clippair,cliplink,mdns}.py mac/aurora-clip.py)
   for a in "$@"; do
     case "$a" in
       --uninstall) action=uninstall ;;
@@ -71,8 +72,7 @@ main() {
   src=$(cd "$(dirname "${BASH_SOURCE[0]:-/nowhere/x}")/.." 2>/dev/null && pwd || true)
   tmp=$(mktemp -d)
   trap "rm -rf '$tmp'" EXIT
-  mkdir -p "$tmp/aurora_awdl" "$tmp/mac"
-  : > "$tmp/aurora_awdl/__init__.py"
+  mkdir -p "$tmp/mac/aurora_clip"
   for f in "${files[@]}"; do
     if [ -n "$src" ] && [ -f "$src/mac/aurora-clip.py" ]; then cp "$src/$f" "$tmp/$f"
     else fetch "$raw/$f" "$tmp/$f"; fi

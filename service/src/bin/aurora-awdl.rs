@@ -81,6 +81,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Wanted>, Str
                 return Ok(None);
             }
             "--" => words.extend(args.by_ref()),
+            "-v" | "--verbose" => return Err(format!("{name} is gone: the service writes the log, and aurora-awdld has the option")),
+            "--direct" => return Err("--direct is gone: everything goes through the service now".into()),
+            "receive" if words.is_empty() => return Err("receive is gone: the service receives while AWDL is on (“aurora-awdl on”), from whom the AWDL window says".into()),
             _ if name.starts_with('-') && name.len() > 1 => return Err(format!("There is no option {name}")),
             _ => words.push(arg.clone()),
         }
@@ -126,6 +129,7 @@ fn connect(link: &Link) -> Result<Client, Stop> {
             let why = if link.present() { "The AWDL service (aurora-awdld) is not running".into() } else { link.why_not().0 };
             Stop::Problem(format!("{why}. “aurora-awdl doctor” says what to do"))
         }
+        Stop::NotAllowed(why) => Stop::NotAllowed(format!("{why}. {}", system::RIGHTS_HINT)),
         stop => stop,
     })
 }
@@ -134,11 +138,11 @@ fn run(wanted: Wanted) -> Result<u8, Stop> {
     let link = Link::new(&wanted.interface);
     match wanted.command {
         Command::Doctor => {
-            let found = doctor::examine(&link, connect(&link).ok());
+            let found = doctor::examine(&link, connect(&link));
             share::say(doctor::report(&found));
             Ok(found.iter().any(|f| f.state == doctor::State::Bad).into())
         }
-        Command::Status => Ok(share::status(&link, connect(&link).ok())),
+        Command::Status => Ok(share::status(&link, connect(&link))),
         Command::Switch(on) => {
             share::say(share::switch(&mut connect(&link)?, on)?);
             Ok(0)
@@ -158,7 +162,7 @@ fn run(wanted: Wanted) -> Result<u8, Stop> {
                 }
                 _ => text,
             };
-            share::send(&mut connect(&link)?, paths, text, &to, time)
+            share::send(&mut connect(&link)?, paths, text, "", &to, time)
         }
     }
 }
@@ -179,7 +183,7 @@ fn main() -> ExitCode {
     match run(wanted) {
         Ok(code) => code.into(),
         Err(Stop::Interrupted) => 130.into(),
-        Err(Stop::Problem(why)) => {
+        Err(Stop::Problem(why) | Stop::NotAllowed(why)) => {
             eprintln!("aurora-awdl: {why}");
             ExitCode::FAILURE
         }
@@ -211,6 +215,10 @@ mod tests {
         for line in ["", "-i", "fly", "send", "send a --text b", "on now", "discover -t soon", "discover -t -1", "discover -t inf", "status --to Anna",
                      "send a --fast", "--fast=1 send a"] {
             assert!(said(line).is_err(), "{line}");
+        }
+        // Of the version before this one
+        for line in ["receive", "receive --dir x", "-v status", "--verbose on", "send --direct a"] {
+            assert!(said(line).unwrap_err().contains(" is gone: "), "{line}");
         }
     }
 }

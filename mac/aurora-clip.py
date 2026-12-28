@@ -8,7 +8,7 @@
   aurora-clip.py run              share; mac/install.sh has launchd do this at every login
 
 It needs nothing but the Python 3 of Apple's Command Line Tools, and talks to nobody but the paired
-computers. How it works: aurora_awdl/cliplink.py.
+computers. How it works: aurora_clip/cliplink.py.
 """
 
 from __future__ import annotations
@@ -25,11 +25,11 @@ import sys
 import threading
 from typing import Dict, List, Optional
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
-from aurora_awdl.clipcopy import HTML, PNG, RTF, TEXT, ClipError, Copy  # noqa: E402
-from aurora_awdl.clippair import CLIP_PORT, Devices, Identity, Joiner, call, client_context  # noqa: E402
-from aurora_awdl.cliplink import Board, ClipHub, Found, discover  # noqa: E402
+from aurora_clip.clipcopy import HTML, PNG, RTF, TEXT, ClipError, Copy  # noqa: E402
+from aurora_clip.clippair import CLIP_PORT, Devices, Identity, Joiner, call, client_context  # noqa: E402
+from aurora_clip.cliplink import Board, ClipHub, Found, discover  # noqa: E402
 
 LOG = logging.getLogger("aurora-clip")
 FOLDER = Path.home() / "Library/Application Support/aurora-clip"

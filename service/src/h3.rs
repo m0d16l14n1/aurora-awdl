@@ -5,12 +5,16 @@
 
 use std::sync::OnceLock;
 
-use crate::upload::Headers;
+use crate::upload::{Headers, MAX_FIELDS};
 use crate::{Error, Result};
 
 pub const DATA: u64 = 0;
 pub const HEADERS: u64 = 1;
 pub const SETTINGS: u64 = 4;
+
+/// The longest HEADERS frame: fifty times what a real one has (see `MAX_FIELDS`). A stranger may have us keep one
+/// for each of its requests.
+pub const MAX_HEAD: u64 = 16 << 10;
 
 /// The streams each side opens beside the requests: control (its settings come first on it), and the two of
 /// QPACK, which stay empty without a dynamic table.
@@ -177,6 +181,9 @@ pub fn decode(data: &[u8]) -> Result<Headers> {
     f.int(base, 7)?;
     let mut out = Headers::default();
     while !f.0.is_empty() {
+        if out.0.len() == MAX_FIELDS {
+            return Err(bad("too many"));
+        }
         let first = f.byte()?;
         let (name, value) = match first {
             0xc0.. => {
@@ -270,6 +277,33 @@ mod tests {
         assert!(huffman(&coded[..11]).is_err() && huffman(&[0xff; 4]).is_err());
         for bad in [&[][..], &[0], &[1, 0], &[0, 0, 0x80], &[0, 0, 0x10], &[0, 0, 0xff, 0x7f], &[0, 0, 0x51, 5, b'a'], &[0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]] {
             assert!(decode(bad).is_err(), "{bad:x?}");
+        }
+    }
+
+    /// What we keep of a head is not much more than what came
+    #[test]
+    fn short_for_them_long_for_us() {
+        let longest = (0..fixed().len()).max_by_key(|i| fixed()[*i].1.len()).unwrap();
+        let same = |n: usize| {
+            let mut head = vec![0, 0];
+            (0..n).for_each(|_| put_int(&mut head, 0xc0, 6, longest));
+            head
+        };
+        assert_eq!(decode(&same(MAX_FIELDS)).unwrap().0.len(), MAX_FIELDS);
+        assert!(decode(&same(MAX_FIELDS + 1)).is_err());
+        let one = |flags, with: u8| {
+            let (mut head, len) = (vec![0, 0, 0x50], MAX_HEAD as usize / 5 * 5 - 10);
+            put_int(&mut head, flags, 7, len);
+            head.resize(head.len() + len, with);
+            assert_eq!(decode(&head).unwrap().0.len(), 1);
+            head
+        };
+        // The shortest code, 5 bits, and what takes two bytes in our strings
+        for head in [same(MAX_HEAD as usize - 2), same(MAX_FIELDS), one(0x80, 0), one(0, 0xff)] {
+            let kept = decode(&head).map_or(0, |h| {
+                h.0.capacity() * size_of::<(String, String)>() + h.0.iter().map(|(n, v)| n.capacity() + v.capacity()).sum::<usize>()
+            });
+            assert!(kept <= 48 << 10, "{kept} bytes");
         }
     }
 }

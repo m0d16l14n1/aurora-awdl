@@ -60,6 +60,28 @@ pub fn unbase64(text: &str) -> Option<Vec<u8>> {
     (bits != 6 && chars.all(|c| c == b'=')).then_some(out)
 }
 
+/// The start of what this says, for the log: another device may have sent it, and megabytes of it
+pub fn brief(what: std::fmt::Arguments, bytes: usize) -> String {
+    struct Brief(String, usize);
+    impl std::fmt::Write for Brief {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            let room = self.1 - self.0.len();
+            if text.len() <= room {
+                self.0.push_str(text);
+                return Ok(());
+            }
+            self.0.push_str(&text[..text.floor_char_boundary(room)]);
+            self.1 = self.0.len();
+            Err(std::fmt::Error) // the rest is not even made
+        }
+    }
+    let mut brief = Brief(String::new(), bytes);
+    if std::fmt::write(&mut brief, what).is_err() {
+        brief.0.push('…');
+    }
+    brief.0
+}
+
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
@@ -121,16 +143,34 @@ pub fn boot_id() -> &'static str {
     })
 }
 
-/// For tests: a folder that is gone with this
-#[cfg(test)]
+/// The name in the settings of the desktop, else the one on the network
+#[cfg(target_os = "linux")]
+pub fn computer_name() -> String {
+    let pretty = std::fs::read_to_string("/etc/machine-info").ok().and_then(|text| {
+        let set = text.lines().find_map(|l| l.strip_prefix("PRETTY_HOSTNAME="))?.trim().trim_matches(['"', '\'']).to_string();
+        (!set.is_empty()).then_some(set)
+    });
+    let host = || std::fs::read_to_string("/proc/sys/kernel/hostname").map(|h| h.trim().to_string()).unwrap_or_default();
+    pretty.unwrap_or_else(host)
+}
+
+/// A folder that is gone with this, and that no other user can look into
 pub struct TempDir(std::path::PathBuf);
 
-#[cfg(test)]
 impl TempDir {
+    pub fn make() -> std::io::Result<TempDir> {
+        let path = std::env::temp_dir().join(format!("aurora-awdl-{}", token_hex(8)));
+        #[allow(unused_mut)]
+        let mut how = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut how, 0o700);
+        how.create(&path)?;
+        Ok(TempDir(path))
+    }
+
+    #[cfg(test)]
     pub fn new() -> TempDir {
-        let path = std::env::temp_dir().join(format!("awdl-test-{}", token_hex(8)));
-        std::fs::create_dir(&path).unwrap();
-        TempDir(path)
+        Self::make().unwrap()
     }
 
     pub fn path(&self) -> &std::path::Path {
@@ -138,7 +178,6 @@ impl TempDir {
     }
 }
 
-#[cfg(test)]
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -233,5 +272,19 @@ mod clock {
         // SAFETY: the pointer leads to a u64
         unsafe { QueryUnbiasedInterruptTime(&mut t) };
         Duration::from_nanos(t.saturating_mul(100))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_start_of_it() {
+        assert_eq!(brief(format_args!("{:?}", ["a", "b"]), 10), r#"["a", "b"]"#);
+        assert_eq!(brief(format_args!("{:?}", ["a", "b"]), 9), r#"["a", "b"…"#);
+        assert_eq!(brief(format_args!("яяя"), 3), "я…");
+        let long = serde_json::json!({"FileName": "x".repeat(1 << 24)});
+        assert_eq!(brief(format_args!("{long}"), 20), r#"{"FileName":"xxxxxxx…"#);
     }
 }

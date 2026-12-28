@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Apple's property lists. The binary form both ways; of the XML one what a bookmark (.webloc) needs.
+//! Apple's property lists, the binary form and the XML one, both ways.
 //!
 //! What we read here comes from strangers. A binary list may name the same object any number of times, so
 //! a few hundred bytes can stand for billions of values: every list has a budget, and one that goes over
@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value};
 
-use crate::util::unbase64;
+use crate::util::{base64, unbase64};
 use crate::{Error, Result};
 
 /// Values one list may hold. A request for ten thousand files has 120,000.
@@ -532,17 +532,65 @@ fn unescape(raw: &str) -> Option<String> {
     Some(out)
 }
 
+impl Plist {
+    /// As XML, with the keys in order. An error for what has no form there, or none that we need.
+    pub fn to_xml(&self) -> Result<Vec<u8>> {
+        let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+                                    \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n");
+        self.xml(&mut out, 0)?;
+        out += "</plist>\n";
+        Ok(out.into_bytes())
+    }
+
+    fn xml(&self, out: &mut String, depth: usize) -> Result<()> {
+        let tabs = "\t".repeat(depth);
+        let line = match self {
+            Plist::Bool(yes) => format!("<{yes}/>"),
+            Plist::Int(n) => format!("<integer>{n}</integer>"),
+            Plist::Real(n) => format!("<real>{n:?}</real>"),
+            Plist::Text(t) => format!("<string>{}</string>", escape(t)?),
+            Plist::Data(d) => {
+                let mut lines = String::from("<data>\n");
+                // As wide as others make them: 76 with the indent, but not less than 16
+                for piece in d.chunks(76usize.saturating_sub(8 * depth).max(16) / 4 * 3) {
+                    lines += &format!("{tabs}{}\n", base64(piece));
+                }
+                lines + &tabs + "</data>"
+            }
+            Plist::Array(items) if items.is_empty() => "<array/>".into(),
+            Plist::Dict(entries) if entries.is_empty() => "<dict/>".into(),
+            Plist::Array(items) => {
+                *out += &format!("{tabs}<array>\n");
+                items.iter().try_for_each(|item| item.xml(out, depth + 1))?;
+                "</array>".into()
+            }
+            Plist::Dict(entries) => {
+                *out += &format!("{tabs}<dict>\n");
+                let mut entries: Vec<_> = entries.iter().collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                for (key, value) in entries {
+                    *out += &format!("{tabs}\t<key>{}</key>\n", escape(key)?);
+                    value.xml(out, depth + 1)?;
+                }
+                "</dict>".into()
+            }
+            Plist::Null | Plist::Date(_) | Plist::Uid(_) => return Err(bad("a value we do not write")),
+        };
+        *out += &format!("{tabs}{line}\n");
+        Ok(())
+    }
+}
+
+fn escape(text: &str) -> Result<String> {
+    if text.chars().any(|c| c < ' ' && !"\t\n\r".contains(c)) {
+        return Err(Error::bad("a text with control characters cannot be written"));
+    }
+    Ok(text.replace("\r\n", "\n").replace('\r', "\n").replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"))
+}
+
 /// A bookmark file (.webloc) for an address
 pub fn webloc(url: &str) -> Result<Vec<u8>> {
-    if url.chars().any(|c| c < ' ' && !"\t\n\r".contains(c)) {
-        return Err(Error::bad("an address cannot hold control characters"));
-    }
-    let text = url.replace("\r\n", "\n").replace('\r', "\n").replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-    Ok(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
-         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>URL</key>\n\t<string>{text}</string>\n\
-         </dict>\n</plist>\n"
-    ).into_bytes())
+    dict([("URL", url.into())]).to_xml()
 }
 
 /// The address in a bookmark file
@@ -564,7 +612,8 @@ mod tests {
         ]);
         let Plist::Dict(mut want) = all.clone() else { unreachable!() };
         want.sort_by(|a, b| a.0.cmp(&b.0));
-        assert_eq!(Plist::read(&all.to_binary()).unwrap(), Plist::Dict(want));
+        assert_eq!(Plist::read(&all.to_binary()).unwrap(), Plist::Dict(want.clone()));
+        assert_eq!(Plist::read(&all.to_xml().unwrap()).unwrap(), Plist::Dict(want));
     }
 
     /// Lists of the same list, thirty deep: two to the thirtieth values in 300 bytes
@@ -586,6 +635,15 @@ mod tests {
         // One that holds itself
         data[9] = 0;
         assert!(Plist::read(&data).is_err());
+    }
+
+    #[test]
+    fn as_xml() {
+        let all = dict([("b", Plist::Real(0.0)), ("a", Plist::Array(vec![Plist::Data(vec![0; 50]), "<&>\r".into(), true.into()])), ("c", dict([]))]);
+        let (_, body) = std::str::from_utf8(&all.to_xml().unwrap()).unwrap().split_once("<plist version=\"1.0\">\n").map(|(a, b)| (a.len(), b.to_string())).unwrap();
+        assert_eq!(body, format!("<dict>\n\t<key>a</key>\n\t<array>\n\t\t<data>\n\t\t{}\n\t\t{}\n\t\t</data>\n\t\t<string>&lt;&amp;&gt;\n</string>\n\t\t<true/>\n\
+                                  \t</array>\n\t<key>b</key>\n\t<real>0.0</real>\n\t<key>c</key>\n\t<dict/>\n</dict>\n</plist>\n", "A".repeat(60), "AAAAAAA="));
+        assert!(Plist::Null.to_xml().is_err());
     }
 
     #[test]

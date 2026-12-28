@@ -24,7 +24,7 @@ impl Awdl {
         let name = format!(r"\\.\pipe\awdl-test-{}", crate::util::token_hex(8));
         let pipe = Pipe::open(&name).unwrap();
         let options = Options { name: "PC".into(), model: "PC".into(), port: 0, quic: false, quic_port: 0, quiet_start: Duration::ZERO, bluetooth: None,
-                                neighbors: false, staging: PathBuf::new(), certificate: None, known: None, deliver: None, times: Default::default() };
+                                neighbors: false, staging: PathBuf::new(), certificate: None, known: None, deliver: None, room: None, times: Default::default() };
         let service = Arc::new(Service::new(Link::new("no-such-one"), options, &dir.path().join("state"), pipe.tell()).unwrap());
         pipe.serve(service.clone()).unwrap();
         service.begin();

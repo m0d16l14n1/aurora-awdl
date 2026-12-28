@@ -64,7 +64,9 @@ const SIGNALS: &[(&str, &[(&str, &str)])] = &[
     ("PeersChanged", &[("peers", "aa{sv}")]),
     ("OfferAdded", &[("offer", "a{sv}")]),
     ("OfferClosed", &[("offer", "s"), ("outcome", "s")]),
+    ("RequestRefused", &[("sender", "s"), ("kind", "s")]),
     ("TransferChanged", &[("transfer", "a{sv}")]),
+    ("TransfersCleared", &[]),
     ("TrustedChanged", &[("devices", "aa{sv}")]),
     ("HandoffReceived", &[("item", "a{sv}")]),
     ("CopyNearby", &[]),
@@ -236,24 +238,25 @@ impl Desk {
 
     /// The calls of one program, until it leaves the bus
     fn serve(self: Arc<Self>, sender: &str, calls: Receiver<Message>) {
-        let mut known = None;
+        let mut allowed = None;
         let mut looking = Vec::new(); // for as long as it is there
         for msg in calls {
-            if known.is_none() {
-                known = match self.may(sender) {
-                    Ok(answer) => Some(answer),
+            let head = msg.header();
+            if allowed.is_none() {
+                // Only a yes is kept: a session may become the active one, or somebody types the password
+                match self.may(sender, head.primary().flags().contains(Flags::ALLOW_INTERACTIVE_AUTH)) {
+                    Ok(uid) => allowed = uid,
                     Err(e) => {
                         log::warn!("May {sender} use AWDL? {e}");
                         self.answer(&msg, Err(io_error(e)));
-                        continue; // that was no answer: the next call asks again
+                        continue;
                     }
-                };
+                }
             }
-            let Some((uid, true)) = known else {
+            let Some(uid) = allowed else {
                 self.fail(&msg, &format!("{NAME}.Error.NotAuthorized"), "Not allowed to use AWDL from this session");
                 continue;
             };
-            let head = msg.header();
             let method = head.member().map_or("", |m| m.as_str());
             let args = arguments(&msg);
             match method {
@@ -277,22 +280,23 @@ impl Desk {
         }
     }
 
-    /// Who is it, and may that user use AWDL?
-    fn may(&self, sender: &str) -> zbus::Result<(u32, bool)> {
+    /// The user it belongs to, if that one may use AWDL. `ask`: polkit may want a password for it.
+    fn may(&self, sender: &str, ask: bool) -> zbus::Result<Option<u32>> {
         let reply = block_on(self.conn.call_method(Some(DBUS), "/org/freedesktop/DBus", Some(DBUS), "GetConnectionUnixUser", &(sender,)))?;
         let uid: u32 = reply.body().deserialize()?;
-        if uid == 0 || self.allowed.contains(&uid) || !self.polkit {
-            return Ok((uid, uid == 0 || self.allowed.contains(&uid)));
+        let own = uid == 0 || self.allowed.contains(&uid);
+        if own || !self.polkit {
+            return Ok(own.then_some(uid));
         }
         const MAY_ASK_THE_USER: u32 = 1;
         let subject = ("system-bus-name", BTreeMap::from([("name", Variant::from(sender))]));
-        let ask = (subject, ACTION, BTreeMap::<&str, &str>::new(), MAY_ASK_THE_USER, "");
+        let ask = (subject, ACTION, BTreeMap::<&str, &str>::new(), if ask { MAY_ASK_THE_USER } else { 0 }, "");
         let to = "org.freedesktop.PolicyKit1";
         let reply = block_on(self.conn.call_method(
             Some(to), "/org/freedesktop/PolicyKit1/Authority", Some("org.freedesktop.PolicyKit1.Authority"), "CheckAuthorization", &ask,
         ))?;
         let (yes, _, _): (bool, bool, HashMap<String, String>) = reply.body().deserialize()?;
-        Ok((uid, yes))
+        Ok(yes.then_some(uid))
     }
 
     /// The files come as open descriptors: a few in the call itself, or any number over a channel

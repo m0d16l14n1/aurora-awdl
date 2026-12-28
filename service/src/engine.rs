@@ -13,9 +13,11 @@
 //! Three things happen without the lock, for they wait for threads that want it: AWDL coming up or going
 //! down (`life` keeps the two apart), a request waiting for its answer, and sending.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{Ipv6Addr, SocketAddrV6};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver as Answers, RecvTimeoutError, Sender as AnswerTo};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
@@ -32,12 +34,14 @@ use crate::dns::{self, ASQUIC_SERVICE, SHARE_FLAGS, SHARE_SERVICE, Txt};
 use crate::http::{self, Client, Host, Https};
 use crate::link::{Interface, Link, Mac, Neighbors, Services, SessionWatch, link_local};
 use crate::mdns::{self, Mdns, SharePeer};
+use crate::mover::Moved;
 use crate::names::{MAX_NAME_CHARS, clean_display_name, dns_label, shown, shown_name};
 use crate::plist::{self, Plist};
 use crate::quic::{self, H3};
 use crate::sock::Stop;
 use crate::tlv;
 use crate::trust::{Trust, TrustStore, TrustedDevice, own_sender_id};
+use crate::unheard::{Cure, Unheard};
 use crate::upload::{Cancel, PART_PREFIX, Receiver, Started, UploadGrants, peer_key};
 use crate::util::{Event, Lock, base64, boot_id, sha256, sha256_hex, since_boot, slept, unix_time};
 use crate::{Error, Result};
@@ -48,12 +52,21 @@ const PEER_TTL: Duration = Duration::from_secs(40);
 const MAX_PEERS: usize = 200;
 /// Devices asked for their names at the same time
 const MAX_RESOLVING: usize = 8;
+/// Until a device that answered, but not with a name, is asked again. An iPhone says it only to those it receives from.
+const NAMELESS_AGAIN: Duration = Duration::from_secs(15);
 /// Requests that may wait for an answer at the same time, in all and from one device. The rest are declined, so
 /// that nobody can bury the desktop in questions.
 const MAX_OFFERS: usize = 8;
 const MAX_OFFERS_PER_PEER: usize = 2;
+/// Files of a request that are shown by name, and as many again that are the first of their type
+const MAX_SHOWN: usize = 100;
 /// Transfers that are over and still in the list
 const KEEP_FINISHED: usize = 50;
+/// The user hears about so many senders that may not send, in this time: strangers must not fill the screen
+const MAX_REFUSALS: usize = 3;
+const REFUSALS_IN: Duration = Duration::from_secs(600);
+/// A device that has not told us its name after so many tries does not answer
+const SILENT_AFTER: u32 = 2;
 /// A bookmark has a few hundred bytes. Anything big with that ending is something else.
 const MAX_WEBLOC: u64 = 64 << 10;
 /// How long stopping waits for files that are on their way to Downloads. The rest gets there the next time.
@@ -68,8 +81,10 @@ const ROUND: Duration = Duration::from_millis(500);
 
 /// Takes a signal and its arguments
 pub type Tell = Box<dyn Fn(&'static str, Vec<Value>) + Send + Sync>;
-/// Moves the files of a transfer to where their owner wants them; returns where they are then
-pub type Deliver = Arc<dyn Fn(&str, &[PathBuf]) -> Result<Vec<PathBuf>> + Send + Sync>;
+/// Moves the files of a transfer to where their owner wants them
+pub type Deliver = Arc<dyn Fn(&str, &[PathBuf]) -> Moved + Send + Sync>;
+/// How many bytes there is room for where `Deliver` moves them; None if it takes none
+pub type Room = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
 pub struct Options {
     /// The name others see
@@ -94,6 +109,7 @@ pub struct Options {
     pub known: Option<PathBuf>,
     /// Else the files stay in `staging`
     pub deliver: Option<Deliver>,
+    pub room: Option<Room>,
     pub times: Times,
 }
 
@@ -111,6 +127,8 @@ pub struct Times {
     pub retry: Vec<Duration>,
     /// Between two looks at the interface
     pub link_check: Duration,
+    /// How long we wait for the files after the connection that the yes was given on has ended
+    pub unused: Duration,
 }
 
 impl Default for Times {
@@ -118,6 +136,7 @@ impl Default for Times {
         Times {
             ask: Duration::from_secs(110), refused_for: Duration::from_secs(12), refused_again: Duration::from_millis(1200),
             retry: [10, 30, 60, 120, 300].map(Duration::from_secs).into(), link_check: Duration::from_secs(2),
+            unused: Duration::from_secs(30),
         }
     }
 }
@@ -250,6 +269,11 @@ struct Peer {
 }
 
 impl Peer {
+    /// Is it time to ask for its name?
+    fn to_ask(&self, now: Instant) -> bool {
+        (!self.resolved || self.name.is_empty()) && !self.resolving && now >= self.ask_at
+    }
+
     fn shown_name(&self) -> String {
         if self.name.is_empty() {
             return shown(self.host.split('.').next().unwrap_or_default(), "Apple device", MAX_NAME_CHARS);
@@ -257,10 +281,14 @@ impl Peer {
         self.name.clone()
     }
 
+    fn silent(&self) -> bool {
+        !self.resolved && self.fails >= SILENT_AFTER
+    }
+
     fn json(&self) -> Value {
         json!({
             "id": self.id, "name": self.shown_name(), "model": self.model, "kind": device_kind(&self.model, &self.name),
-            "resolved": self.resolved, "takes_files": self.takes_files, "quic": self.quic_port != 0,
+            "resolved": self.resolved, "silent": self.silent(), "takes_files": self.takes_files, "quic": self.quic_port != 0,
         })
     }
 }
@@ -294,6 +322,8 @@ struct Transfer {
     /// In the list of devices; empty if it was not in there. Two may have the same name.
     peer_id: String,
     files: Vec<String>,
+    /// How many the request said there are: not all of them are in `files`
+    asked: usize,
     stage: Stage,
     done: u64,
     total: u64,
@@ -305,8 +335,8 @@ struct Transfer {
     /// Ends the connection it goes over
     stop: Option<Cancel>,
     cancelled: Arc<Event>,
-    /// Accepted then, and the sender has not begun to send
-    accepted: Option<Instant>,
+    /// Accepted, and the sender has not begun to send
+    accepted: bool,
     /// The user said yes to this very request: a known device is let in without
     by_hand: bool,
     /// The request had a link among its files
@@ -316,14 +346,18 @@ struct Transfer {
 impl Transfer {
     fn new(id: String, stage: Stage) -> Transfer {
         Transfer {
-            id, incoming: true, peer: String::new(), peer_id: String::new(), files: Vec::new(), stage, done: 0, total: 0,
+            id, incoming: true, peer: String::new(), peer_id: String::new(), files: Vec::new(), asked: 0, stage, done: 0, total: 0,
             error: String::new(), paths: Vec::new(), remote: String::new(), h3: false, trusted: false, stop: None,
-            cancelled: Arc::default(), accepted: None, by_hand: false, has_link: false,
+            cancelled: Arc::default(), accepted: false, by_hand: false, has_link: false,
         }
     }
 
     fn over(&self) -> bool {
         matches!(self.stage, Stage::Done | Stage::Declined | Stage::Failed | Stage::Cancelled)
+    }
+
+    fn add_paths(&mut self, more: &[PathBuf]) {
+        self.paths.extend(more.iter().map(|p| p.to_string_lossy().into_owned()));
     }
 
     fn now(&mut self, stage: Stage, error: impl Into<String>) {
@@ -333,8 +367,8 @@ impl Transfer {
     fn json(&self) -> Value {
         json!({
             "id": self.id, "direction": if self.incoming { "in" } else { "out" }, "peer": self.peer, "peer_id": self.peer_id,
-            "files": self.files, "state": self.stage.as_str(), "done": self.done, "total": self.total, "error": self.error,
-            "paths": self.paths, "transport": if self.h3 { "h3" } else { "https" }, "trusted": self.trusted,
+            "files": self.files, "count": self.files.len().max(self.asked), "state": self.stage.as_str(), "done": self.done,
+            "total": self.total, "error": self.error, "paths": self.paths, "transport": if self.h3 { "h3" } else { "https" }, "trusted": self.trusted,
         })
     }
 }
@@ -359,6 +393,7 @@ struct Window {
     until: Option<Duration>,
     tlvs: Vec<u8>,
     watch: SessionWatch,
+    unheard: Unheard,
 }
 
 #[derive(Default)]
@@ -389,13 +424,32 @@ struct State {
     saving: usize,
     copies: IndexMap<(u16, u8), Instant>,
     woken: Option<Instant>,
+    /// The last one that was given out
     ids: u64,
+    /// When the user heard about one that may not send, and its address
+    refusals: Vec<(Instant, String)>,
 }
 
 impl State {
+    /// Never one of an earlier run: programs still know those, and would take one transfer for the other.
     fn new_id(&mut self, kind: char) -> String {
+        if self.ids == 0 {
+            self.ids = (unix_time() * 1000.0) as u64;
+        }
         self.ids += 1;
         format!("{kind}{}", self.ids)
+    }
+
+    /// Is this one worth a word to the user?
+    fn is_news(&mut self, remote: &str) -> bool {
+        let now = Instant::now();
+        self.refusals.retain(|(at, _)| now.saturating_duration_since(*at) < REFUSALS_IN);
+        let again = self.refusals.iter().any(|(at, who)| who == remote && now.saturating_duration_since(*at) < Duration::from_secs(10));
+        let news = !again && self.refusals.len() < MAX_REFUSALS;
+        if news {
+            self.refusals.push((now, remote.into()));
+        }
+        news
     }
 
     /// What we call the one at this address: name and ID
@@ -430,6 +484,8 @@ pub struct Engine {
     bluetooth: Mutex<Option<Bluetooth>>,
     /// Held while AWDL comes up or goes down; taken before `state`, never after
     life: Mutex<()>,
+    /// Each thread that asks a device for its name has one, also when the device has left the list meanwhile
+    asking: Arc<()>,
     state: Mutex<State>,
     saved: Condvar,
 }
@@ -452,10 +508,11 @@ impl Engine {
         let id = |what: &str| format!("aurora-awdl{what}\0{}\0{}", boot_id(), dns_label(&name));
         let (instance, quic_instance) = (sha256_hex(id("").as_bytes())[..12].into(), uuid(id("-quic").as_bytes()));
         let known = TrustStore::new(options.known.clone());
-        let adapter = options.bluetooth;
+        let (adapter, grants) = (options.bluetooth, UploadGrants::new(options.times.unused));
         let engine = Arc::new_cyclic(|me| Engine {
-            me: me.clone(), tell, link, options, instance, quic_instance, sender_id: own_sender_id(), known, grants: UploadGrants::default(),
-            bluetooth: Mutex::default(), life: Mutex::default(), state: Mutex::new(State { name, ..State::default() }), saved: Condvar::new(),
+            me: me.clone(), tell, link, options, instance, quic_instance, sender_id: own_sender_id(), known, grants,
+            bluetooth: Mutex::default(), life: Mutex::default(), asking: Arc::default(),
+            state: Mutex::new(State { name, ..State::default() }), saved: Condvar::new(),
         });
         if let Some(adapter) = adapter {
             *engine.bluetooth.hold() = Some(Bluetooth::start(adapter, Arc::new(Ears(engine.me.clone())))?);
@@ -589,6 +646,10 @@ impl Engine {
         if !on {
             drop(s);
             self.turn_off();
+            let mut s = self.state.hold();
+            if s.wanted && s.on.is_none() && s.status == Status::Off {
+                self.begin(&mut s); // somebody turned it on again while it still ran
+            }
         } else if s.on.is_none() && s.status != Status::Starting {
             self.begin(&mut s);
         }
@@ -597,12 +658,13 @@ impl Engine {
     fn turn_off(&self) {
         let mut s = self.state.hold();
         s.cancel.set(); // a start under way ends at its next step, and cleans up
+        let cancel = s.cancel.clone();
         if s.status == Status::Off && s.on.is_none() {
             return;
         }
         (s.status, s.detail) = (Status::Off, String::new());
         drop(s);
-        self.stop_running(None); // before we return, so that the port is free for the next start
+        self.stop_running(&cancel, false); // before we return, so that the port is free for the next start
         self.tell_state(&self.state.hold());
     }
 
@@ -627,7 +689,7 @@ impl Engine {
 
     /// Come up, and after a failure try again until it works or nobody wants it any more.
     fn start(&self, cancel: &Arc<Event>) {
-        self.stop_running(Some(cancel)); // it still runs if the interface was lost under it
+        self.stop_running(cancel, true); // it still runs if the interface was lost under it
         let times = &self.options.times;
         let mut retry = times.retry.iter().chain(std::iter::repeat(times.retry.last().unwrap_or(&times.link_check)));
         while !cancel.is_set() {
@@ -729,18 +791,22 @@ impl Engine {
         let _ = self.spawn("awdl-loop", move |me| {
             let mut rounds = Rounds::default();
             while !stop.wait(ROUND) {
-                me.round(&mut rounds, &stop);
+                // One bad turn must not leave AWDL without its loop: a time limit would never end
+                if catch_unwind(AssertUnwindSafe(|| me.round(&mut rounds, &stop))).is_err() {
+                    log::error!("A turn of the loop failed. The next one comes all the same");
+                }
             }
         });
         self.tell_state(s);
     }
 
-    /// Take everything down that runs; with `unless`, only if that has not happened.
-    fn stop_running(&self, unless: Option<&Event>) {
+    /// Take everything down that runs, to start `again` or not. `cancel` is that of the caller: there may be a newer
+    /// start by the time it is our turn. That one takes down what was there before it, and is not ours to end.
+    fn stop_running(&self, cancel: &Arc<Event>, again: bool) {
         let _life = self.life.hold();
         let on = {
             let mut s = self.state.hold();
-            if unless.is_some_and(Event::is_set) {
+            if !Arc::ptr_eq(&s.cancel, cancel) || (again && cancel.is_set()) {
                 return;
             }
             self.close_window(&mut s);
@@ -756,7 +822,7 @@ impl Engine {
             self.grants.clear();
             self.sync_bluetooth(&s);
             self.tell_peers(&s);
-            if unless.is_some() {
+            if again {
                 self.tell_state(&s); // it is not on until it has started again
             }
             on
@@ -861,7 +927,7 @@ impl Engine {
             Err(e) => log::warn!("Nothing about us in mDNS: {e}"),
         }
         let watch = SessionWatch::new(self.options.quiet_start, self.link.sessions(), slept());
-        s.window = Some(Window { until, tlvs, watch });
+        s.window = Some(Window { until, tlvs, watch, unheard: Unheard::default() });
         self.sync_bluetooth(s);
         log::info!("Receiving: visible as {}", s.name);
     }
@@ -974,27 +1040,31 @@ impl Engine {
     }
 
     /// Links and text for the desktop. A link opens by itself only if the user said yes to it, and to no more than
-    /// that one: no web page is to appear because somebody nearby wants it to.
-    fn tell_handoffs(&self, t: &Transfer, items: &[(&'static str, String)]) {
+    /// that one: no web page is to appear because somebody nearby wants it to. Among files it is not `alone`.
+    fn tell_handoffs(&self, t: &Transfer, items: &[(&'static str, String)], alone: bool) {
         for (kind, value) in items {
-            let open = *kind == "url" && t.by_hand && items.len() == 1;
+            let open = *kind == "url" && t.by_hand && alone && items.len() == 1;
             (self.tell)("HandoffReceived", vec![json!({"sender": t.peer, "kind": kind, "value": value, "auto_open": open})]);
         }
     }
 
-    /// Files a run before this one received and did not get to save: `job` does it now.
-    pub fn recover(&self, files: Vec<String>, job: impl FnOnce() -> Result<Vec<PathBuf>> + Send + 'static) -> String {
+    /// Files that are here and were not saved: `job` does it now. They came with the transfer `of`, which stays as it is
+    /// if nothing comes of it; without one a run before this one received them, and they get a transfer of their own.
+    pub fn recover(&self, of: Option<&str>, files: Vec<String>, job: impl FnOnce() -> Moved + Send + 'static) -> String {
         let mut s = self.state.hold();
-        let mut t = Transfer::new(s.new_id('t'), Stage::Receiving);
-        (t.peer, t.files) = ("an earlier transfer".into(), files);
-        let id = t.id.clone();
-        self.add_transfer(&mut s, t);
+        let id = of.map_or_else(|| {
+            let mut t = Transfer::new(s.new_id('t'), Stage::Receiving);
+            (t.peer, t.files) = ("an earlier transfer".into(), files);
+            let id = t.id.clone();
+            self.add_transfer(&mut s, t);
+            id
+        }, String::from);
         self.save(&mut s, &id, job);
         id
     }
 
     /// On a thread of its own, so that other uploads go on meanwhile.
-    fn save(&self, s: &mut State, id: &str, job: impl FnOnce() -> Result<Vec<PathBuf>> + Send + 'static) {
+    fn save(&self, s: &mut State, id: &str, job: impl FnOnce() -> Moved + Send + 'static) {
         s.saving += 1;
         let transfer = id.to_string();
         let run = move |me: &Engine| {
@@ -1003,26 +1073,33 @@ impl Engine {
             me.now_saved(&mut s, &transfer, result);
         };
         if let Err(e) = self.spawn("awdl-deliver", run) {
-            self.now_saved(s, id, Err(e.into()));
+            self.now_saved(s, id, Moved::failed(e));
         }
     }
 
-    fn now_saved(&self, s: &mut State, id: &str, result: Result<Vec<PathBuf>>) {
+    fn now_saved(&self, s: &mut State, id: &str, moved: Moved) {
         s.saving -= 1;
         self.saved.notify_all();
         let Some(t) = s.transfers.get_mut(id) else { return };
-        match result {
-            Ok(paths) => self.arrived(t, &paths),
-            Err(e) => {
-                log::warn!("Saving the files of {id} failed: {e}");
-                t.now(Stage::Failed, format!("could not save the files: {e}"));
-                self.tell_transfer(t);
-            }
+        let Some(e) = moved.error else { return self.arrived(t, &moved.files) };
+        t.add_paths(&moved.files);
+        let why = match t.paths.len() {
+            0 => format!("could not save the files: {e}"),
+            n => format!("could not save all the files, only {n} of them: {e}"),
+        };
+        // Tried again, and still nothing: that is no news, though the words may be others (how much room there is)
+        let news = t.stage != Stage::Failed || !moved.files.is_empty();
+        if news {
+            log::warn!("Saving the files of {id}: {why}");
+        }
+        t.now(Stage::Failed, why);
+        if news {
+            self.tell_transfer(t);
         }
     }
 
     fn arrived(&self, t: &mut Transfer, paths: &[PathBuf]) {
-        t.paths = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        t.add_paths(paths);
         t.done = t.done.max(t.total);
         t.now(Stage::Done, "");
         self.tell_transfer(t);
@@ -1064,12 +1141,17 @@ impl Engine {
                 peer.model = word("ReceiverModelName", &peer.model);
                 peer.takes_files = info.get("IsAirDropable") != Some(&Plist::Bool(false));
                 (peer.resolved, peer.fails) = (true, 0);
+                peer.ask_at = Instant::now() + NAMELESS_AGAIN;
                 self.tell_peers(&s);
             }
             Err(e) => {
                 log::debug!("/Discover to {id}: {e}");
                 peer.ask_at = Instant::now() + Duration::from_secs((2 << peer.fails.min(3)).min(15));
+                let was = peer.silent();
                 peer.fails += 1;
+                if peer.silent() != was {
+                    self.tell_peers(&s);
+                }
             }
         }
     }
@@ -1144,13 +1226,13 @@ impl Engine {
     }
 
     fn cancel_transfer(&self, t: &mut Transfer) -> bool {
-        if t.over() || (t.incoming && t.stop.is_none() && t.accepted.is_none()) {
+        if t.over() || (t.incoming && t.stop.is_none() && !t.accepted) {
             return false; // or all here, and on its way to Downloads
         }
         t.cancelled.set();
         if let Some(stop) = &t.stop {
             stop();
-        } else if t.accepted.is_some() {
+        } else if t.accepted {
             // Nothing was sent yet: take the yes back
             self.grants.revoke(&t.remote, &t.id);
             t.now(Stage::Cancelled, "");
@@ -1161,7 +1243,9 @@ impl Engine {
 
     /// Those that are over leave the list.
     pub fn clear_finished(&self) {
-        self.state.hold().transfers.retain(|_, t| !t.over());
+        let mut s = self.state.hold();
+        s.transfers.retain(|_, t| !t.over());
+        (self.tell)("TransfersCleared", Vec::new());
     }
 
     // ----------------------------------------------------------------------------------------- again and again
@@ -1179,23 +1263,25 @@ impl Engine {
         if s.peers.len() != before {
             self.tell_peers(&s);
         }
-        for t in s.transfers.values_mut() {
-            if t.stage == Stage::Receiving && t.accepted.is_some_and(|t| now.saturating_duration_since(t) > UploadGrants::TTL) {
+        for id in self.grants.sweep() {
+            if let Some(t) = s.transfers.get_mut(&id).filter(|t| t.stage == Stage::Receiving && t.accepted) {
                 t.now(Stage::Failed, "The sender never sent the files");
                 self.tell_transfer(t);
             }
         }
-        let mut room = MAX_RESOLVING.saturating_sub(s.peers.values().filter(|p| p.resolving).count());
-        for p in s.peers.values_mut().filter(|p| !p.resolved && !p.resolving && now >= p.ask_at) {
-            if room == 0 {
-                break;
-            }
-            room -= 1;
-            let id = p.id.clone();
-            p.resolving = self.spawn("awdl-discover", move |me| me.resolve(&id)).is_ok();
+        let room = (MAX_RESOLVING + 1).saturating_sub(Arc::strong_count(&self.asking));
+        let mut waiting: Vec<&mut Peer> = s.peers.values_mut().filter(|p| p.to_ask(now)).collect();
+        waiting.sort_by_key(|p| (p.resolved, p.fails, p.ask_at)); // those that never answer are not in the way of a new one
+        for p in waiting.into_iter().take(room) {
+            let (id, one) = (p.id.clone(), self.asking.clone());
+            let ask = move |me: &Engine| {
+                me.resolve(&id);
+                drop(one);
+            };
+            p.resolving = self.spawn("awdl-discover", ask).is_ok();
         }
         let browsing = s.browsers > 0;
-        let sending = |t: &Transfer| matches!(t.stage, Stage::Sending | Stage::Receiving) && t.accepted.is_none();
+        let sending = |t: &Transfer| matches!(t.stage, Stage::Sending | Stage::Receiving) && !t.accepted;
         // The driver reads out what it heard under the same lock it moves our frames with: not often while it has to
         let pause = Duration::from_secs(if s.transfers.values().any(sending) { 3 } else { 1 });
         drop(s);
@@ -1230,7 +1316,7 @@ impl Engine {
             }
         };
         r.bad += 1;
-        if r.bad >= BAD_LOOKS && s.status != Status::Starting {
+        if r.bad >= BAD_LOOKS && s.status == Status::On { // not if it starts already, or is being turned off
             log::warn!("{} stopped working ({why}): starting AWDL again", self.link.name());
             r.bad = 0;
             self.begin(&mut s);
@@ -1243,6 +1329,7 @@ impl Engine {
         let mut guard = self.state.hold();
         let s = &mut *guard;
         let Some(on) = s.on.as_ref().filter(|_| !stop.is_set()) else { return };
+        self.link.settle();
         if let Some(window) = &mut s.window {
             match window.watch.look(sessions, slept(), Instant::now()) {
                 Some(Services::TakeOut) => {
@@ -1265,6 +1352,35 @@ impl Engine {
         new.iter().for_each(|mac| neighbors.know(link_local(*mac)));
         if !new.is_empty() {
             self.announce_waking(&mut self.state.hold());
+        }
+    }
+
+    /// A device asks who takes files, and knows some. If we are not among them time after time, it does not hear us.
+    fn asked_at(&self, ip: Ipv6Addr, knows_us: bool, now: Instant) {
+        if knows_us {
+            return self.heard_us(ip, "names us", now);
+        }
+        let mut s = self.state.hold();
+        if s.on.as_ref().is_none_or(|on| on.interface.ipv6 == ip) {
+            return; // another program here
+        }
+        // Without our services in the frames there is nothing to cure
+        let Some(window) = s.window.as_mut().filter(|w| !w.watch.is_out()) else { return };
+        let Some(cure) = window.unheard.missed(ip, now) else { return };
+        if window.watch.cure(cure == Cure::Long, now) == Some(Services::TakeOut) {
+            let time = match cure {
+                Cure::Short => "a while",
+                Cure::Long => "longer, until there is a new session: the short time did not help",
+            };
+            log::info!("{ip} asks who takes files and knows others, but not us: our services leave AWDL's frames for {time}");
+            self.link.set_services(&[]);
+        }
+    }
+
+    fn heard_us(&self, ip: Ipv6Addr, how: &str, now: Instant) {
+        let mut s = self.state.hold();
+        if let Some(ago) = s.window.as_mut().and_then(|w| w.unheard.heard(ip, now)) {
+            log::info!("{ip} {how} now, {} s after our services left AWDL's frames for its sake", ago.as_secs());
         }
     }
 
@@ -1337,6 +1453,10 @@ impl mdns::Listener for Engine {
         self.know(ip);
     }
 
+    fn asked(&self, ip: Ipv6Addr, knows_us: bool) {
+        self.asked_at(ip, knows_us, Instant::now());
+    }
+
     fn peer(&self, new: &SharePeer) {
         if new.instance_id == self.instance {
             return;
@@ -1350,15 +1470,26 @@ impl mdns::Listener for Engine {
         if let Some(p) = s.peers.get_mut(&id) {
             let quic_port = if quic_port == 0 { p.quic_port } else { quic_port };
             let news = (p.quic_port, &p.host) != (quic_port, &new.host_name);
+            let was = p.silent();
             if (p.ipv6, p.port) != (new.ipv6, new.port) {
                 (p.ask_at, p.fails) = (now, 0); // it moved: worth asking again
             }
             (p.ipv6, p.port, p.quic_port, p.last_seen) = (new.ipv6, new.port, quic_port, now);
-            if news {
+            if news || was != p.silent() {
                 p.host = new.host_name.clone();
                 self.tell_peers(s);
             }
-        } else if s.peers.len() < MAX_PEERS {
+        } else {
+            if s.peers.len() >= MAX_PEERS {
+                // Make room: the one that failed most, of these the one not heard from for longest
+                let worst = s.peers.values().filter(|p| !p.resolved).max_by_key(|p| (p.fails, Reverse(p.last_seen)));
+                let Some(worst) = worst.map(|p| p.id.clone()) else {
+                    log::debug!("{MAX_PEERS} devices are in the list already: no room for {id}");
+                    return;
+                };
+                log::debug!("The list of devices is full: {id} takes the place of {worst}");
+                s.peers.remove(&worst);
+            }
             s.peers.insert(id.clone(), Peer {
                 id, ipv6: new.ipv6, port: new.port, host: new.host_name.clone(), name: String::new(), model: String::new(),
                 takes_files: true, resolved: false, resolving: false, fails: 0, ask_at: now, quic_port, last_seen: now,
@@ -1384,6 +1515,10 @@ impl Receiver for Engine {
         &self.grants
     }
 
+    fn room(&self) -> Option<u64> {
+        self.options.room.as_ref()?()
+    }
+
     fn started(&self, up: Started) {
         let mut s = self.state.hold();
         // Failed: it broke off, and the sender tries again on the same yes
@@ -1392,7 +1527,7 @@ impl Receiver for Engine {
         s.uploads.insert(up.id.into(), id.clone());
         let t = &mut s.transfers[&id];
         t.now(Stage::Receiving, "");
-        (t.done, t.accepted, t.h3, t.stop) = (0, None, up.id.starts_with("h3-"), Some(up.cancel.clone()));
+        (t.done, t.accepted, t.h3, t.stop) = (0, false, up.id.starts_with("h3-"), Some(up.cancel.clone()));
         t.total = t.total.max(up.total);
         self.tell_transfer(t);
     }
@@ -1409,8 +1544,8 @@ impl Receiver for Engine {
 
     fn received(&self, upload: &str, files: &[PathBuf], remote: &str) -> bool {
         // What came, which need not be what the request said
-        let dir = self.options.staging.canonicalize().unwrap_or_else(|_| self.options.staging.clone());
-        let mut names: Vec<String> = files.iter().filter_map(|p| Some(p.strip_prefix(&dir).ok()?.iter().next()?.to_string_lossy().into_owned())).collect();
+        let dir = &self.options.staging;
+        let mut names: Vec<String> = files.iter().filter_map(|p| Some(p.strip_prefix(dir).ok()?.iter().next()?.to_string_lossy().into_owned())).collect();
         names.sort();
         names.dedup();
         let mut s = self.state.hold();
@@ -1421,10 +1556,10 @@ impl Receiver for Engine {
         let t = &mut s.transfers[&id];
         t.stop = None; // from here on it cannot be cancelled
         if !names.is_empty() {
-            t.files = names;
+            (t.files, t.asked) = (names, 0);
         }
         if t.has_link {
-            self.tell_handoffs(t, &links_in(files));
+            self.tell_handoffs(t, &links_in(files), t.files.len() == 1);
         }
         match &self.options.deliver {
             Some(deliver) => {
@@ -1461,6 +1596,7 @@ impl Host for Engine {
     fn peer(&self, remote: &str) {
         if let Ok(ip) = peer_key(remote).parse() {
             self.know(ip);
+            self.heard_us(ip, "has connected", Instant::now());
         }
     }
 
@@ -1471,6 +1607,8 @@ impl Host for Engine {
         // By its name alone, or with an ID that is new to us, a device may ask but is not let in
         let may_ask = known || self.known.is_named(&offer.sender);
         let remote = peer_key(&offer.remote);
+        let mut shown = shown_offer(offer, known); // before the lock: there may be very many files
+        shown["new_id"] = json!(may_ask && !known); // worth a word in the question
         let (to_us, answers) = mpsc::channel();
         let (id, shown) = {
             let mut s = self.state.hold();
@@ -1478,6 +1616,10 @@ impl Host for Engine {
             let refused = if s.window.is_none() || s.mode == Mode::Off {
                 Some("we are not receiving".into())
             } else if s.mode == Mode::Contacts && !may_ask {
+                if s.is_news(&remote) {
+                    let kind = device_kind(&offer.model, &offer.sender);
+                    (self.tell)("RequestRefused", vec![crate::names::shown(&offer.sender, "", MAX_NAME_CHARS).into(), kind.into()]);
+                }
                 Some("we do not know it".into())
             } else if !auto && (s.offers.len() >= MAX_OFFERS || same >= MAX_OFFERS_PER_PEER) {
                 Some(format!("{} requests are waiting already, {same} of them its own", s.offers.len()))
@@ -1485,12 +1627,11 @@ impl Host for Engine {
                 None
             };
             if let Some(why) = refused {
-                log::info!("Request from {}: declined, {why}", offer.sender);
+                log::info!("Request from {}: declined, {why}", shown_name(&offer.sender));
                 return false;
             }
             let id = s.new_id('o');
-            let mut shown = shown_offer(&id, offer, known);
-            shown["new_id"] = json!(may_ask && !known); // worth a word in the question
+            shown["id"] = id.as_str().into();
             if !auto {
                 let held = Held { shown: shown.clone(), remote: remote.clone(), until: Instant::now() + self.options.times.ask, answer: to_us };
                 (self.tell)("OfferAdded", vec![held.json()]);
@@ -1500,7 +1641,7 @@ impl Host for Engine {
         };
         let sender = shown["sender"].as_str().unwrap_or_default();
         log::info!("Request {id} from {sender} ({}, known: {known}, let in without asking: {auto}): {} file(s), {} item(s), {} bytes",
-                   offer.model, offer.files.len(), offer.items.len(), offer.total);
+                   shown_name(&offer.model), offer.files.len(), offer.items.len(), offer.total);
         let answer = if auto { Answer { accept: true, trust: false } } else { self.wait_for_answer(&id, &answers, gone) };
         if !answer.accept {
             return false;
@@ -1517,17 +1658,17 @@ impl Host for Engine {
         t.peer = sender.into();
         t.peer_id = s.sender(&remote).1;
         t.files = shown["files"].as_array().into_iter().flatten().filter_map(|f| f["name"].as_str().map(String::from)).collect();
+        t.asked = shown["count"].as_u64().map_or(0, |n| n as usize);
         (t.total, t.trusted, t.by_hand) = (offer.total, known || answer.trust, !auto);
         t.has_link = offer.files.iter().any(is_link);
         if !only_items {
-            t.accepted = Some(Instant::now());
-            self.grants.grant(&remote, &offer.files, &t.id);
-            offer.granted = true;
+            t.accepted = true;
+            offer.grant = Some(self.grants.grant(&remote, &offer.files, &t.id));
         }
         t.remote = remote;
         let id = t.id.clone();
         self.add_transfer(&mut s, t);
-        self.tell_handoffs(&s.transfers[&id], &handoff_items(&offer.items));
+        self.tell_handoffs(&s.transfers[&id], &handoff_items(&offer.items), only_items);
         true
     }
 }
@@ -1655,26 +1796,38 @@ fn refused(e: &Error) -> bool {
 
 // --------------------------------------------------------------------------------------------- what a request says
 
-/// A request for the desktop. All of it is the sender's word, made fit to be shown.
-fn shown_offer(id: &str, o: &http::Offer, known: bool) -> Value {
+/// A request for the desktop, still without its ID. All of it is the sender's word, made fit to be shown. `count`
+/// is the true number of files; of very many only some are there by name.
+fn shown_offer(o: &http::Offer, known: bool) -> Value {
     let text = |v: &Value| match v {
         Value::Null => String::new(),
         Value::String(t) => t.clone(),
         other => other.to_string(),
     };
-    let mut files: Vec<Value> = o.files.iter().map(|f| json!({
-        "name": shown(&text(&f["FileName"]), "", 255), "type": text(&f["FileType"]), "is_dir": f["FileIsDirectory"] == true,
-    })).collect();
+    let mut types = HashSet::new();
+    let some = o.files.iter().enumerate().filter_map(|(i, f)| {
+        let kind = shown(&text(&f["FileType"]), "", 100);
+        // One of each type is always there: "300 photos" with a program among them are not 300 photos. The type is
+        // the sender's word, so the ending counts too
+        let ending = f["FileName"].as_str().and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_lowercase());
+        let first = types.insert((kind.clone(), ending));
+        (i < MAX_SHOWN || first).then(|| json!({"name": shown(&text(&f["FileName"]), "", 255), "type": kind, "is_dir": f["FileIsDirectory"] == true}))
+    });
+    let mut files: Vec<Value> = some.take(2 * MAX_SHOWN).collect();
+    if let Some(last) = files.get_mut(2 * MAX_SHOWN - 1) {
+        last["type"] = "".into(); // there may be more types than we looked at
+    }
     if files.is_empty() {
-        files.extend(o.items.iter().map(|item| {
+        files.extend(o.items.iter().take(MAX_SHOWN).map(|item| {
             let label = ["URL", "String", "Title"].iter().filter_map(|key| item[key].as_str()).find(|t| !t.is_empty());
             json!({"name": shown(label.or(item.as_str()).unwrap_or("Link"), "Link", 120), "type": "public.url", "is_dir": false})
         }));
     }
     let (sender, model) = (shown(&o.sender, "Unknown", MAX_NAME_CHARS), shown(&o.model, "Unknown", MAX_NAME_CHARS));
     json!({
-        "id": id, "sender": sender, "model": model, "sender_id": o.sender_id, "trusted": known, "kind": device_kind(&model, &sender),
-        "files": files, "icon": base64(&o.icon), "total": o.total, "expires_in": 0,
+        "id": "", "sender": sender, "model": model, "sender_id": shown(&o.sender_id, "", 255), "trusted": known, "kind": device_kind(&model, &sender),
+        "files": files, "count": if o.files.is_empty() { o.items.len() } else { o.files.len() },
+        "icon": base64(&o.icon), "total": o.total, "expires_in": 0,
     })
 }
 

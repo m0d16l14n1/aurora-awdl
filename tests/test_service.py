@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""aurora-awdld over a real D-Bus, talking to a second engine over a veth pair.
+"""aurora-awdld over a real D-Bus, talking to another device over a veth pair.
 
 Needs no root and no container: the module runs itself again in new user, network and mount
 namespaces with a session bus of its own, where a veth pair stands in for the radio. Skipped
 where user namespaces or PyGObject are missing.
 
+    cd service && cargo build --bins --example device; cd ../ui/core && cargo build --example probe
     python3 -m unittest tests.test_service
 """
 
@@ -23,25 +24,12 @@ import threading
 import time
 import unittest
 
+from tests.tools import ROOT, Device, built
 from tests.ui_probe import Ui
 
-ROOT = Path(__file__).resolve().parent.parent
 INSIDE = os.environ.get("AWDL_TEST_NS") == "1"
-
-
-def _program(variable: str, name: str, module: str) -> list:
-    """The one that is named, else what cargo built last, else the older one in Python."""
-    if path := os.environ.get(variable):
-        return [path]
-    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "service" / "target"))
-    built = [p for kind in ("debug", "release") if (p := target / kind / name).exists()]
-    if built:
-        return [str(max(built, key=lambda p: p.stat().st_mtime))]
-    return [sys.executable, "-W", "ignore", "-m", module]
-
-
-DAEMON = _program("AWDL_TEST_DAEMON", "aurora-awdld", "aurora_awdl.daemon")
-COMMAND = _program("AWDL_TEST_COMMAND", "aurora-awdl", "aurora_awdl.cli")
+DAEMON = os.environ.get("AWDL_TEST_DAEMON") or built("aurora-awdld")
+COMMAND = os.environ.get("AWDL_TEST_COMMAND") or built("aurora-awdl")
 SETUP = """
 mount -t sysfs sysfs /sys  # the interfaces of this namespace
 ip link set lo up
@@ -52,7 +40,9 @@ exec dbus-run-session -- "$0" -W ignore -m unittest -v ${AWDL_TEST_ONLY:+-k "$AW
 
 
 def _missing() -> str:
-    for tool in ("unshare", "ip", "dbus-run-session", "openssl"):
+    if not (DAEMON and COMMAND and built("examples/device")):
+        return "the service, the command or the example device is not built"
+    for tool in ("unshare", "ip", "dbus-run-session"):
         if not shutil.which(tool):
             return f"{tool} not installed"
     try:
@@ -88,6 +78,24 @@ def tree(top: Path) -> dict:
     return {str(p.relative_to(top)): (digest(p) if p.is_file() else "") for p in sorted(top.rglob("*"))}
 
 
+def offer(sock, paths):
+    """As a program hands over what is to be sent, see docs/ipc.md"""
+    def file(path, name):
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        socket.send_fds(sock, [b"F" + os.fsencode(name)], [fd])
+        os.close(fd)
+
+    for path in paths:
+        if path.is_file():
+            file(path, path.name)
+            continue
+        sock.send(b"D" + os.fsencode(path.name))
+        for inner in sorted(p for p in path.rglob("*") if not p.is_symlink()):
+            name = str(path.name / inner.relative_to(path))
+            file(inner, name) if inner.is_file() else sock.send(b"D" + os.fsencode(name))
+    sock.send(b"E")
+
+
 @unittest.skipUnless(INSIDE, "runs inside the namespace")
 class ServiceTests(unittest.TestCase):
     @classmethod
@@ -95,7 +103,6 @@ class ServiceTests(unittest.TestCase):
         cls.addClassCleanup(cls.clean_up)
         cls.daemon = cls.peer = None
         from gi.repository import Gio
-        from aurora_awdl.engine import Engine
         cls.tmp = tempfile.TemporaryDirectory(prefix="awdl-service-")
         cls.dir = Path(cls.tmp.name)
         cls.state = cls.dir / "state"
@@ -103,28 +110,17 @@ class ServiceTests(unittest.TestCase):
         (cls.state / "outgoing" / "left-over").write_text("from a run that was killed")
         cls.log = open(cls.dir / "daemon.log", "w+")
         cls.daemon = subprocess.Popen(
-            [*DAEMON, "--session-bus", "--no-ble", "--no-polkit", "--no-neighbors", "--quiet-start", "0", "--state-dir", str(cls.state), "--name", "Aurora Air", "-v"],
+            [DAEMON, "--session-bus", "--no-ble", "--no-polkit", "--no-neighbors", "--quiet-start", "0", "--state-dir", str(cls.state), "--name", "Aurora Air", "-v"],
             stdout=cls.log, stderr=subprocess.STDOUT, cwd=ROOT)
         cls.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         cls.logind()
-        cls.accept = True
-        cls.events = []
-
-        def emit(kind, payload):
-            cls.events.append((kind, payload))
-            if kind == "offer" and cls.accept is not None:
-                threading.Timer(0.1, lambda: cls.peer.answer(payload["id"], cls.accept)).start()
-        cls.peer = Engine(emit=emit, ifname="awdlb", computer_name="Test iPhone", model="iPhone", ble=False,
-                          quiet_start=0, neighbors=False, staging_dir=cls.dir / "peer-in",
-                          cert_dir=cls.dir / "peer-tls", trust_path=cls.dir / "peer-trust.json")
+        cls.peer = Device(open(cls.dir / "peer.log", "w"), interface="awdlb", dir=str(cls.dir / "peer"), name="Test iPhone",
+                          model="iPhone")
         cls.wait(lambda: cls.call("GetState"), "the service on the bus")
         cls.call("SetEnabled", "(b)", True)
-        cls.peer.set_enabled(True)
-        cls.wait(lambda: cls.call("GetState")["enabled"] and cls.peer.enabled, "both ends on", 8)
+        cls.wait(lambda: cls.call("GetState")["enabled"] and cls.peer.state()["enabled"], "both ends on", 8)
         cls.call("SetReceiveMode", "(si)", "everyone", 0)
-        cls.peer.set_receive_mode("everyone", 0)
         cls.call("Browse", "(b)", True)
-        cls.peer.browse(True)
         cls.wait(lambda: cls.near() and [p for p in cls.peer.peers() if p["resolved"]], "each sees the other")
 
     @classmethod
@@ -154,8 +150,7 @@ class ServiceTests(unittest.TestCase):
 
     @classmethod
     def clean_up(cls):
-        if cls.peer is not None:
-            cls.peer.shutdown()
+        ended = cls.peer.close() if cls.peer is not None else 0
         if cls.daemon is None:
             return
         cls.daemon.terminate()
@@ -164,8 +159,9 @@ class ServiceTests(unittest.TestCase):
         text = cls.log.read()
         cls.log.close()
         cls.tmp.cleanup()
-        if code != 0 or "Traceback" in text:
+        if code != 0 or "panicked" in text:
             raise AssertionError(f"the service ended with {code}:\n{text[-4000:]}")
+        assert ended == 0, f"the other device ended with {ended}"
 
     @classmethod
     def call(cls, method, sig=None, *args, fdlist=None):
@@ -206,8 +202,7 @@ class ServiceTests(unittest.TestCase):
 
     def send_files(self, paths, break_off=False):
         from gi.repository import Gio
-        from aurora_awdl import outbox
-        ours, theirs = outbox.socket_pair()
+        ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         fdlist = Gio.UnixFDList()
         handle = fdlist.append(theirs.fileno())
         theirs.close()
@@ -217,7 +212,7 @@ class ServiceTests(unittest.TestCase):
                 if break_off:
                     ours.send(b"Dhalf")
                 else:
-                    outbox.offer(ours, paths)
+                    offer(ours, paths)
         t = threading.Thread(target=hand_over)
         t.start()
         try:
@@ -287,7 +282,7 @@ class ServiceTests(unittest.TestCase):
     def test_4_no_sleep_during_a_transfer(self):
         self.wait(lambda: all(let_go(fd) for _, fd in self.awake), "the locks of earlier transfers to end")
         before = len(self.awake)
-        type(self).accept = None  # they think about it
+        self.peer.says(None)  # they think about it
         try:
             tid = self.send_files([ROOT / "README.md"])
             self.wait(lambda: len(self.awake) > before, "the lock")
@@ -296,14 +291,14 @@ class ServiceTests(unittest.TestCase):
             time.sleep(0.3)
             self.assertFalse(let_go(self.awake[-1][1]))
         finally:
-            type(self).accept = True
+            self.peer.says(True)
         self.assertTrue(self.call("Cancel", "(s)", tid))
         self.ended(tid)
         self.wait(lambda: let_go(self.awake[-1][1]), "the lock to end")
         self.assertEqual(len(self.awake), before + 1)
 
     def test_4_cancel_while_they_think(self):
-        type(self).accept = None
+        self.peer.says(None)
         try:
             f = self.dir / "out.bin"
             f.write_bytes(b"x" * 1000)
@@ -315,7 +310,7 @@ class ServiceTests(unittest.TestCase):
             self.assertLess(time.monotonic() - t0, 3)
             self.wait(lambda: not self.peer.offers(), "their prompt to go away", timeout=10)
         finally:
-            type(self).accept = True
+            self.peer.says(True)
 
     def test_5_text_title_stays_in_its_folder(self):
         tid = self.call("SendText", "(sss)", self.near()[0]["id"], "hello there", "../../../../tmp/awdl-escape")
@@ -384,7 +379,7 @@ class ServiceTests(unittest.TestCase):
         ui = self.ui()
         ui.do("view", name="main", on=True)
         peer = self.wait(lambda: ui.part("peers"), "the devices")[0]
-        type(self).accept = False
+        self.peer.says(False)
         try:
             ui.do("pick", text="a word", title="Note")
             self.wait(lambda: ui.part("pending").get("count"), "the choice")
@@ -392,7 +387,7 @@ class ServiceTests(unittest.TestCase):
             row = self.wait(lambda: [t for t in ui.part("transfers") if t["again"]], "a second chance")[0]
             self.assertIn("declined", row["line"])
         finally:
-            type(self).accept = True
+            self.peer.says(True)
         ui.do("retry", id=row["key"])
         self.wait(lambda: ui.part("transfers")[0]["tone"] == "good", "the second try")
 
@@ -421,7 +416,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(saved(), "everyone")
 
     def command(self, *args, stdin=None, **kw):
-        return subprocess.Popen([*COMMAND, *map(str, args)], cwd=ROOT, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL, stdout=subprocess.PIPE,
+        return subprocess.Popen([COMMAND, *map(str, args)], cwd=ROOT, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, **kw)
 
     def said(self, *args, stdin=None):
@@ -446,16 +441,16 @@ class ServiceTests(unittest.TestCase):
         code, _, err = self.said("send", "--to", "Mac", "-t", "0.5", ROOT / "README.md")
         self.assertEqual((code, err), (1, "aurora-awdl: No device called “Mac” nearby. There is: Test iPhone"))
         self.assertEqual(self.said("status")[1].splitlines()[4], "service:   on, as “Aurora Air”. Receiving: Everyone")
-        type(self).accept = False
+        self.peer.says(False)
         try:
             self.assertEqual(self.said("send", ROOT / "README.md"),
                              (1, "", "Waiting for Test iPhone…\nTest iPhone declined"))
         finally:
-            type(self).accept = True
+            self.peer.says(True)
 
     def test_6_command_line_interrupted(self):
         before = {t["id"] for t in self.call("GetTransfers")}
-        type(self).accept = None  # they think about it
+        self.peer.says(None)  # they think about it
         try:
             p = self.command("send", ROOT / "README.md")
             tid = self.wait(lambda: next((t["id"] for t in self.call("GetTransfers") if t["id"] not in before
@@ -465,7 +460,7 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(p.communicate(timeout=20)[1].splitlines()[-1], "Cancelled")
             self.assertEqual((p.returncode, self.ended(tid)["state"]), (130, "cancelled"))
         finally:
-            type(self).accept = True
+            self.peer.says(True)
 
     def test_7_command_line_off_and_on(self):
         self.assertEqual(self.said("off"), (0, "AWDL is off", ""))
@@ -492,13 +487,10 @@ class ServiceTests(unittest.TestCase):
 
     def test_7_one_port_number(self):
         """HTTP/3 has the port number of HTTPS, so that a firewall needs one rule; another where it is taken."""
-        from aurora_awdl.quic import quic_available
-        if not quic_available():
-            self.skipTest("aioquic not installed")
         self.assertEqual(self.call("GetState")["quic_port"], 8770)
         self.addCleanup(self.peer.set_enabled, True)  # the next test needs it, however this one ends
         self.peer.set_enabled(False)
-        self.wait(lambda: self.peer.status == "off", "the peer to stop")
+        self.wait(lambda: self.peer.state()["status"] == "off", "the peer to stop")
         subprocess.run(["ip", "link", "set", "awdlb", "up"], check=True)
         # Its address is only there while it is up, and comes a little later
         self.wait(lambda: b"fe80::bb:ff:fe00:2" in subprocess.check_output(["ip", "-6", "address", "show", "dev", "awdlb"]),
@@ -506,7 +498,7 @@ class ServiceTests(unittest.TestCase):
         with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as other:
             other.bind(("fe80::bb:ff:fe00:2", 8770, 0, socket.if_nametoindex("awdlb")))
             self.peer.set_enabled(True)
-            self.wait(lambda: self.peer.enabled and self.near(), "the peer again")
+            self.wait(lambda: self.peer.state()["enabled"] and self.near(), "the peer again")
             self.assertNotIn(self.peer.state()["quic_port"], (0, 8770))
             self.assertEqual(self.ended(self.send_files([ROOT / "README.md"]))["state"], "done")
 

@@ -18,11 +18,12 @@ StateDirectoryMode=0711
 Restart=on-failure
 RestartSec=3
 # root for the interface, its neighbours, the driver's debugfs files and BlueZ management.
-# ProtectSystem=strict makes /home read-only too, so homes are listed in ReadWritePaths: received
-# files are moved there by a child that runs as the receiving user (service/src/mover.rs);
-# the service itself never writes into one. /var/home is where Fedora Atomic keeps homes.
+# ProtectSystem=strict makes everything read-only, so the places where people have their Downloads are listed in
+# ReadWritePaths: homes, and other disks. Received files are moved there by a child that runs as the receiving
+# user (service/src/mover.rs); the service itself never writes into one. /var/home is where Fedora Atomic keeps homes.
 ProtectSystem=strict
 ReadWritePaths=/proc/sys/net/ipv6/conf /sys/kernel/debug -/home -/var/home
+ReadWritePaths=-/mnt -/media -/run/media -/data -/srv
 ProtectHome=no
 PrivateTmp=yes
 NoNewPrivileges=no

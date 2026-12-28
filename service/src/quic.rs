@@ -5,7 +5,7 @@
 use std::io;
 use std::net::{Ipv6Addr, SocketAddrV6};
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use std::thread;
@@ -26,17 +26,21 @@ use crate::archive::Frames;
 use crate::cert::Cert;
 use crate::h3;
 use crate::http::{
-    AFTER_UPLOAD_IDLE, HANDSHAKE_TIMEOUT, Host, Link, MAX_HEAD, MAX_META, Place, Places, STALL, closed, failure_status, respond, timed_out,
+    AFTER_UPLOAD_IDLE, BODY_TIME, Body, FIRST_REQUEST, HANDSHAKE_TIMEOUT, Host, Link, MAX_META, Room, STALL, closed,
+    failure_status, respond, timed_out,
 };
 use crate::plist::Plist;
+use crate::serve::{Place, Places};
 use crate::sock::{self, Stop};
 use crate::tls;
-use crate::upload::{Headers, IDLE_TIMEOUT, IncomingUpload, Receiver};
+use crate::upload::{Granted, Headers, IDLE_TIMEOUT, IncomingUpload, Receiver, UploadGrant};
 use crate::{Error, Result};
 
 const IDLE: Duration = Duration::from_secs(300);
-/// What the other side may send before we have read it
+/// What the other side may send before we have read it, over one connection
 const CONNECTION_WINDOW: u32 = 32 << 20;
+/// and before anybody said yes to it: with pieces missing in front, all of it lies in our memory
+const STRANGER_WINDOW: u32 = 1 << 20;
 const STREAM_WINDOW: u32 = 16 << 20;
 /// What fits into the 1484 bytes of awdl0 after the headers of IPv6 and UDP. Were it too much for the way
 /// to somebody, the losses would bring it down to 1200.
@@ -48,6 +52,10 @@ const SILENCE: Duration = Duration::from_secs(60);
 const CONNECT: Duration = Duration::from_secs(10);
 const GOODBYE: Duration = Duration::from_secs(1);
 const REQUESTS: u32 = 32;
+/// For the head of a request to come, all of it
+const HEAD_TIME: Duration = if cfg!(test) { Duration::from_secs(1) } else { STALL };
+/// and for an upload to begin after its head: as long as it may pause later on
+const FIRST_BYTE: Duration = if cfg!(test) { Duration::from_secs(1) } else { IDLE_TIMEOUT };
 /// Read from a stream in one go
 const PIECE: usize = 256 << 10;
 
@@ -125,17 +133,20 @@ fn endpoint(rt: &Runtime, addr: SocketAddrV6, server: Option<ServerConfig>) -> R
     Ok(Endpoint::new(config, server, sock.into(), Arc::new(TokioRuntime))?)
 }
 
-fn transport(keep_alive: Option<Duration>) -> Arc<TransportConfig> {
+fn transport(keep_alive: Option<Duration>, window: u32) -> Arc<TransportConfig> {
     let mut t = TransportConfig::default();
     t.max_idle_timeout(IDLE.try_into().ok()).keep_alive_interval(keep_alive)
-        .receive_window(CONNECTION_WINDOW.into()).stream_receive_window(STREAM_WINDOW.into()).send_window(SEND_AHEAD)
+        .receive_window(window.into()).stream_receive_window(STREAM_WINDOW.into()).send_window(SEND_AHEAD)
         .initial_mtu(PAYLOAD).mtu_discovery_config(None)
         .max_concurrent_bidi_streams(REQUESTS.into()).max_concurrent_uni_streams(8u32.into());
     Arc::new(t)
 }
 
-/// The streams beside the requests: ours, and what comes on theirs is of no use to us.
+/// The streams beside the requests: ours, and what comes on theirs is of no use to us. Nor are datagrams, but one
+/// that nobody reads would be kept, and the whole packet with it.
 fn greet(conn: &Connection) {
+    let theirs = conn.clone();
+    tokio::spawn(async move { while theirs.read_datagram().await.is_ok() {} });
     let conn = conn.clone();
     tokio::spawn(async move {
         let mut ours = Vec::new(); // kept as long as the connection: that one ends is an error to the other side
@@ -200,7 +211,7 @@ impl Reader {
                         (self.at, self.data) = (self.at + head, len);
                         continue;
                     }
-                    h3::HEADERS if len > MAX_HEAD as u64 => return Err(unusable("endless headers")),
+                    h3::HEADERS if len > h3::MAX_HEAD => return Err(unusable("endless headers")),
                     h3::HEADERS if (here.len() - head) as u64 >= len => {
                         let all = &here[head..head + len as usize];
                         self.at += head + len as usize;
@@ -263,7 +274,7 @@ impl Server {
         let mut tls = (*tls::server_config(cert)?).clone();
         tls.alpn_protocols = vec![b"h3".to_vec()];
         let mut config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).map_err(unusable)?));
-        config.transport_config(transport(None));
+        config.transport_config(transport(None, STRANGER_WINDOW));
         let rt = runtime()?;
         let endpoint = endpoint(&rt, addr, Some(config))?;
         let port = endpoint.local_addr()?.port();
@@ -296,7 +307,7 @@ async fn accept(endpoint: Endpoint, host: Arc<dyn Host>) {
     while let Some(new) = endpoint.accept().await {
         match Place::take(&places, &new.remote_address().ip().to_string()) {
             Some(place) => {
-                tokio::spawn(connection(new, place, host.clone()));
+                tokio::spawn(connection(new, Arc::new(place), host.clone()));
             }
             None => new.refuse(),
         }
@@ -306,89 +317,92 @@ async fn accept(endpoint: Endpoint, host: Arc<dyn Host>) {
 /// The other end of one connection
 struct Caller {
     host: Arc<dyn Host>,
-    place: Place,
-    /// Bytes of requests we hold for it
-    held: AtomicUsize,
+    granted: Granted,
+    room: Arc<Room>,
+    conn: Connection,
 }
 
-async fn connection(new: Incoming, place: Place, host: Arc<dyn Host>) {
-    let ready = timeout(HANDSHAKE_TIMEOUT, async { new.accept()?.await }).await.unwrap_or(Err(ConnectionError::TimedOut));
-    let conn = match ready {
-        Ok(conn) => conn,
-        Err(e) => return log::info!("HTTP/3 from {}: no connection: {e}", place.remote),
+impl Caller {
+    /// Something big may come now
+    fn widen(&self) {
+        self.conn.set_receive_window(CONNECTION_WINDOW.into());
+    }
+}
+
+async fn connection(new: Incoming, place: Arc<Place>, host: Arc<dyn Host>) {
+    let gone = Arc::new(Notify::new());
+    let stop = gone.clone();
+    let _ = place.stop.by(move || stop.notify_one());
+    let ready = timeout(HANDSHAKE_TIMEOUT, async { new.accept()?.await });
+    let conn = match first(gone.notified(), ready).await {
+        Either::Right(Ok(Ok(conn))) => conn,
+        Either::Right(Ok(Err(e))) => return log::info!("HTTP/3 from {}: no connection: {e}", place.remote),
+        Either::Right(Err(_)) | Either::Left(()) => return,
     };
+    let ours = conn.clone();
+    if place.stop.by(move || ours.close(NO_ERROR, b"")).is_err() {
+        return conn.close(NO_ERROR, b"");
+    }
     log::info!("HTTP/3 connection from {}", place.remote);
     greet(&conn);
-    let caller = Arc::new(Caller { host, place, held: AtomicUsize::new(0) });
+    let caller = Arc::new(Caller { granted: Granted::new(host.clone(), place.clone()), host, room: Arc::default(), conn: conn.clone() });
+    let mut next = timeout(FIRST_REQUEST, conn.accept_bi()).await.unwrap_or_else(|_| {
+        conn.close(NO_ERROR, b"");
+        Err(ConnectionError::LocallyClosed)
+    });
     loop {
-        match conn.accept_bi().await {
+        match next {
             Ok((send, recv)) => tokio::spawn(request(caller.clone(), send, Reader::new(recv))),
-            Err(e) => return log::info!("HTTP/3 connection from {} ended: {e}", caller.place.remote),
+            Err(e) => break log::info!("HTTP/3 connection from {} ended: {e}", place.remote),
         };
+        next = conn.accept_bi().await;
     }
-}
-
-/// The body of a request that is kept in memory. All of those of one connection share the limit.
-struct Body {
-    of: Arc<Caller>,
-    data: Vec<u8>,
-}
-
-impl Body {
-    /// False: too much
-    fn add(&mut self, piece: &[u8]) -> bool {
-        let held = self.of.held.fetch_add(piece.len(), Ordering::Relaxed);
-        self.data.extend_from_slice(piece);
-        (held + piece.len()) as u64 <= MAX_META
-    }
-}
-
-impl Drop for Body {
-    fn drop(&mut self) {
-        self.of.held.fetch_sub(self.data.len(), Ordering::Relaxed);
-    }
+    place.stop.forget();
 }
 
 async fn request(caller: Arc<Caller>, mut send: SendStream, mut r: Reader) {
-    let remote = &*caller.place.remote;
-    let Ok(Step::Head(headers)) = r.step().await else {
+    let remote = &*caller.granted.place.remote;
+    let Ok(Ok(Step::Head(headers))) = timeout(HEAD_TIME, r.step()).await else {
         log::debug!("HTTP/3 from {remote}: a stream without a request");
         let _ = send.reset(MESSAGE_ERROR);
         return;
     };
     let (post, path) = (headers.text(":method") == "POST", headers.text(":path").to_string());
+    caller.granted.place.heard();
     if post {
         caller.host.peer(remote);
     }
     if post && path == "/Upload" {
         return upload(caller, send, r, headers).await;
     }
-    let mut body = Body { of: caller.clone(), data: Vec::new() };
-    loop {
-        match r.step().await {
-            Ok(Step::Data) => {
-                if !body.add(r.take()) {
-                    drop(body); // the next request has the room again
-                    return refuse(send, r, &path, 413).await;
+    let mut body = Body::new(&caller.room, &path);
+    let all = async {
+        loop {
+            match r.step().await {
+                Ok(Step::Data) => body.add(r.take())?,
+                Ok(Step::Head(_)) => {} // after the body: nothing we know
+                Ok(Step::End) => return Ok(()),
+                Err(e) => {
+                    log::warn!("HTTP/3 {path} from {remote}: {e}");
+                    return Err(400);
                 }
             }
-            Ok(Step::Head(_)) => {} // after the body: nothing we know
-            Ok(Step::End) => break,
-            Err(e) => {
-                log::warn!("HTTP/3 {path} from {remote}: {e}");
-                return refuse(send, r, &path, 400).await;
-            }
         }
+    };
+    if let Err(status) = timeout(BODY_TIME, all).await.unwrap_or(Err(400)) {
+        drop(body); // the next request has the room again
+        return refuse(send, r, &path, status).await;
     }
     if !post {
         answer(&mut send, &path, 404, None).await;
         return;
     }
     // On a thread of its own: an /Ask waits for the user, and the network must go on meanwhile
+    let busy = caller.granted.place.busy();
     let gone = Arc::new(AtomicBool::new(false));
     let mut work = spawn_blocking({
         let (caller, gone, path) = (caller.clone(), gone.clone(), path.clone());
-        move || respond(&*caller.host, &path, &body.data, &caller.place.remote, &mut || gone.load(Ordering::Acquire))
+        move || respond(&*caller.host, &path, &body.data, &caller.granted, &mut || gone.load(Ordering::Acquire))
     });
     let done = match first(&mut work, send.stopped()).await {
         Either::Left(done) => done,
@@ -398,6 +412,10 @@ async fn request(caller: Arc<Caller>, mut send: SendStream, mut r: Reader) {
         }
     };
     let (status, payload) = done.unwrap_or((500, None));
+    if path == "/Ask" && status == 200 {
+        caller.widen();
+    }
+    drop(busy); // a stranger may never take the answer
     answer(&mut send, &path, status, payload.as_ref()).await;
 }
 
@@ -428,25 +446,34 @@ async fn refuse(mut send: SendStream, r: Reader, path: &str, status: u16) {
 /// Straight to the disk, and answered as soon as the archive is whole
 async fn upload(caller: Arc<Caller>, mut send: SendStream, mut r: Reader, headers: Headers) {
     // It begins with its first byte: an empty one is none
-    match r.step().await {
-        Ok(Step::Data) => {}
-        Ok(_) => {
-            log::info!("HTTP/3 upload: 0 bytes (no body) from {}", caller.place.remote);
+    match timeout(FIRST_BYTE, r.step()).await {
+        Ok(Ok(Step::Data)) => {}
+        Ok(Ok(_)) => {
+            log::info!("HTTP/3 upload: 0 bytes (no body) from {}", caller.granted.place.remote);
             answer(&mut send, "/Upload", 200, None).await;
             return;
         }
-        Err(e) => return log::info!("HTTP/3 upload from {}: {e}", caller.place.remote),
+        Ok(Err(e)) => return log::info!("HTTP/3 upload from {}: {e}", caller.granted.place.remote),
+        Err(_) => {
+            log::info!("HTTP/3 upload from {}: {}", caller.granted.place.remote, timed_out(FIRST_BYTE));
+            return refuse(send, r, "/Upload", 400).await;
+        }
     }
-    let rt = Handle::current();
-    let _ = spawn_blocking(move || take_upload(&rt, &caller, send, r, headers)).await;
+    // Only one with a yes is worth a thread: there are not so many of those
+    let Some(grant) = caller.granted.take() else {
+        log::warn!("HTTP/3 upload from {} refused: it has no accepted request", caller.granted.place.remote);
+        return refuse(send, r, "/Upload", 401).await;
+    };
+    caller.widen();
+    let (rt, _busy) = (Handle::current(), caller.granted.place.busy());
+    if let Ok(Some((send, r, status))) = spawn_blocking(move || take_upload(&rt, &caller, grant, send, r, headers)).await {
+        refuse(send, r, "/Upload", status).await;
+    }
 }
 
-fn take_upload(rt: &Handle, caller: &Caller, mut send: SendStream, mut r: Reader, headers: Headers) {
-    let (remote, grants) = (&*caller.place.remote, caller.host.grants());
-    let Some(grant) = grants.take(remote) else {
-        log::warn!("HTTP/3 upload from {remote} refused: it has no accepted request");
-        return rt.block_on(refuse(send, r, "/Upload", 401));
-    };
+/// What to refuse it with, if it was not taken and not cancelled
+fn take_upload(rt: &Handle, caller: &Caller, grant: UploadGrant, mut send: SendStream, mut r: Reader, headers: Headers) -> Option<(SendStream, Reader, u16)> {
+    let remote = &*caller.granted.place.remote;
     let cancel = Arc::new(Notify::new());
     let to: Arc<dyn Receiver> = caller.host.clone();
     let stop = cancel.clone();
@@ -454,8 +481,8 @@ fn take_upload(rt: &Handle, caller: &Caller, mut send: SendStream, mut r: Reader
         Ok(up) => up,
         Err(e) => {
             log::warn!("HTTP/3 upload from {remote}: no place for it: {e}");
-            grants.put_back(remote, grant);
-            return rt.block_on(refuse(send, r, "/Upload", if matches!(e, Error::Io(_)) { 507 } else { 400 }));
+            caller.host.grants().put_back(remote, grant);
+            return Some((send, r, if matches!(e, Error::Io(_)) { 507 } else { 400 }));
         }
     };
     r.buf.resize(PIECE.max(r.buf.len()), 0);
@@ -477,9 +504,9 @@ fn take_upload(rt: &Handle, caller: &Caller, mut send: SendStream, mut r: Reader
         up.failed(&e);
         if up.check_cancelled().is_err() {
             let _ = (send.reset(CANCELLED), r.recv.stop(CANCELLED));
-            return;
+            return None;
         }
-        return rt.block_on(refuse(send, r, "/Upload", failure_status(&e)));
+        return Some((send, r, failure_status(&e)));
     }
     // The sender does not wait for the files to be moved to Downloads, nor for the end of its own body (some
     // hold it back until they are answered).
@@ -489,6 +516,7 @@ fn take_upload(rt: &Handle, caller: &Caller, mut send: SendStream, mut r: Reader
     if !ended {
         rt.spawn(r.drain(AFTER_UPLOAD_IDLE));
     }
+    None
 }
 
 // -------------------------------------------------------------------------------------------- sending files
@@ -610,7 +638,7 @@ impl H3 {
                 tls.alpn_protocols = vec![b"h3".to_vec()];
                 tls.enable_sni = true;
                 let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).map_err(unusable)?));
-                config.transport_config(transport(Some(Duration::from_secs(10)))); // a person may take minutes for the answer
+                config.transport_config(transport(Some(Duration::from_secs(10)), CONNECTION_WINDOW)); // a person may take minutes for the answer
                 CONFIG.get_or_init(|| config).clone()
             }
         };
@@ -769,6 +797,138 @@ impl Drop for H3 {
         thread::spawn(move || {
             wait(&rt, 2 * GOODBYE);
             rt.shutdown_background();
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::http::Offer;
+    use crate::upload::UploadGrants;
+
+    struct Nobody(UploadGrants);
+
+    impl Receiver for Nobody {
+        fn dir(&self) -> PathBuf {
+            std::env::temp_dir()
+        }
+
+        fn grants(&self) -> &UploadGrants {
+            &self.0
+        }
+
+        fn received(&self, _: &str, _: &[PathBuf], _: &str) -> bool {
+            false
+        }
+    }
+
+    impl Host for Nobody {
+        fn names(&self) -> (String, String) {
+            Default::default()
+        }
+
+        fn ask(&self, _: &mut Offer, _: &mut dyn FnMut() -> bool) -> bool {
+            false
+        }
+    }
+
+    fn here(port: u16) -> SocketAddrV6 {
+        SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0)
+    }
+
+    fn server() -> Server {
+        Server::start(here(0), &Cert::make("test").unwrap(), Arc::new(Nobody(UploadGrants::new(Duration::ZERO)))).unwrap()
+    }
+
+    /// Somebody who talks to it as they like
+    fn stranger(rt: &Runtime, how: TransportConfig) -> Endpoint {
+        let mut tls = (*tls::client_config().unwrap()).clone();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+        config.transport_config(Arc::new(how));
+        let mut endpoint = endpoint(rt, here(0), None).unwrap();
+        endpoint.set_default_client_config(config);
+        endpoint
+    }
+
+    fn head(path: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        h3::put_frame(&mut out, h3::HEADERS, &h3::encode(&[(":method", "POST"), (":scheme", "https"), (":authority", "x"), (":path", path)]));
+        out
+    }
+
+    /// All the connections one device may have wait for it to take our answer. It gets another one.
+    #[test]
+    fn nobody_takes_the_answers() {
+        let (server, rt) = (server(), runtime().unwrap());
+        let mut nothing = TransportConfig::default();
+        nothing.stream_receive_window(0u32.into());
+        let stranger = stranger(&rt, nothing);
+        let connect = || stranger.connect(here(server.port()).into(), "aurora").unwrap();
+        rt.block_on(async {
+            let mut open = Vec::new();
+            for _ in 0..12 {
+                let conn = connect().await.unwrap();
+                let (mut send, recv) = conn.open_bi().await.unwrap();
+                send.write_all(&head("/Discover")).await.unwrap();
+                send.finish().unwrap();
+                open.push((conn, send, recv));
+            }
+            sleep(Duration::from_millis(500)).await;
+            assert!(open.iter().all(|(conn, ..)| conn.close_reason().is_none()));
+            connect().await.expect("a place");
+        });
+    }
+
+    /// Without a yes nobody has us keep a request that does not go on, nor one with an endless head.
+    #[test]
+    fn requests_that_stand_still() {
+        let (server, rt) = (server(), runtime().unwrap());
+        let stranger = stranger(&rt, TransportConfig::default());
+        let mut endless = Vec::new();
+        h3::put_number(&mut endless, h3::HEADERS);
+        h3::put_number(&mut endless, h3::MAX_HEAD + 1);
+        rt.block_on(async {
+            let conn = stranger.connect(here(server.port()).into(), "aurora").unwrap().await.unwrap();
+            let answer = async |data: &[u8]| {
+                let (mut send, recv) = conn.open_bi().await.unwrap();
+                send.write_all(data).await.unwrap();
+                timeout(Duration::from_secs(5), read_answer(Reader::new(recv))).await.expect("still held").map(|(status, _)| status).ok()
+            };
+            let (upload, half) = (head("/Upload"), head("/Ask"));
+            assert_eq!(answer(&upload).await, Some(400));
+            assert_eq!(answer(&half[..half.len() / 2]).await, None);
+            let began = Instant::now();
+            assert_eq!(answer(&endless).await, None);
+            assert!(began.elapsed() < HEAD_TIME / 2, "it waits for the rest of it");
+        });
+    }
+
+    /// Datagrams are nothing we asked for: they are thrown away as they come.
+    #[test]
+    fn nobody_keeps_datagrams() {
+        let rt = runtime().unwrap();
+        let mut tls = (*tls::server_config(&Cert::make("test").unwrap()).unwrap()).clone();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
+        let (ours, stranger) = (endpoint(&rt, here(0), Some(config)).unwrap(), stranger(&rt, TransportConfig::default()));
+        rt.block_on(async {
+            let to = ours.local_addr().unwrap();
+            let here = tokio::spawn(async move { ours.accept().await.unwrap().await.unwrap() });
+            let there = stranger.connect(to, "aurora").unwrap().await.unwrap();
+            let here = here.await.unwrap();
+            greet(&here);
+            for _ in 0..20 {
+                there.send_datagram(b"x"[..].into()).unwrap();
+            }
+            while here.stats().frame_rx.datagram < 20 {
+                sleep(Duration::from_millis(10)).await;
+            }
+            sleep(Duration::from_millis(100)).await;
+            assert!(timeout(Duration::from_millis(100), here.read_datagram()).await.is_err(), "one is still there");
         });
     }
 }

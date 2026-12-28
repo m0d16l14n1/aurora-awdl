@@ -2,20 +2,16 @@
 """The core of the interface without its window (ui/core/examples/probe.rs), for the tests."""
 
 import json
-import os
 import subprocess
 import threading
 import unittest
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+from tests.tools import built
 
 
 def probe() -> str:
-    """The interface's core without a window: cargo build --release --example probe, in ui/core."""
-    target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "ui" / "core" / "target")
-    built = [p for kind in ("release", "debug") if (p := target / kind / "examples" / "probe").exists()]
-    return str(max(built, key=lambda p: p.stat().st_mtime)) if built else ""
+    """The interface's core without a window: cargo build --example probe, in ui/core."""
+    return built("examples/probe")
 
 
 class Ui:

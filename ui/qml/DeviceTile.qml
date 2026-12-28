@@ -10,6 +10,7 @@ T.AbstractButton {
     required property string kind
     required property string line
     required property string tone
+    required property string hint
     required property bool ready
     required property var model // "out" and "in" are words of the language
 
@@ -23,7 +24,7 @@ T.AbstractButton {
     implicitHeight: circle + 12 + nameLabel.height + lineLabel.height + 8
     hoverEnabled: true
     Accessible.name: qsTr("Send to %1").arg(name)
-    Accessible.description: line
+    Accessible.description: hint ? line + ". " + hint : line
     onClicked: Awdl.call("send", {id: key})
     Keys.onReturnPressed: click()
 
@@ -94,5 +95,5 @@ T.AbstractButton {
             Awdl.call("send", {id: tile.key, files: event.urls.map(String)});
         }
     }
-    Hint { text: tile.name; shown: tile.hovered && nameLabel.truncated }
+    Hint { text: tile.hint || tile.name; shown: tile.hovered && (tile.hint !== "" || nameLabel.truncated) }
 }

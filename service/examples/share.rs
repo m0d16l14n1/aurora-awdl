@@ -90,7 +90,7 @@ impl Host for Demo {
 fn serve(v: &Value) -> Result<()> {
     let s = |key: &str, other: &str| v[key].as_str().unwrap_or(other).to_string();
     let host = Arc::new(Demo {
-        dir: s("dir", ".").into(), names: (s("name", "Air"), s("model", "Mac")), grants: UploadGrants::default(),
+        dir: s("dir", ".").into(), names: (s("name", "Air"), s("model", "Mac")), grants: UploadGrants::new(Duration::from_secs(v["unused"].as_u64().unwrap_or(30))),
         answer: Mutex::new(s("answer", "yes")), cancel: Mutex::default(),
     });
     let addr = SocketAddrV6::new(s("address", "::1").parse().unwrap(), v["port"].as_u64().unwrap_or(0) as u16, 0,
@@ -163,6 +163,7 @@ fn send_over(stop: Arc<Stop>, link: impl Link, v: &Value) -> Result<()> {
 }
 
 fn main() {
+    awdl::serve::give_memory_back();
     let args: Vec<String> = std::env::args().collect();
     let v: Value = serde_json::from_str(&args[2]).expect("the second argument is JSON");
     let run = if args[1] == "serve" { serve } else { send };

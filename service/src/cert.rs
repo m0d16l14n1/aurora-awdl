@@ -62,7 +62,8 @@ impl Cert {
         Self::parse(cert.as_bytes(), key.as_bytes())
     }
 
-    fn parse(cert: &[u8], key: &[u8]) -> Result<Cert> {
+    /// Both as PEM
+    pub fn parse(cert: &[u8], key: &[u8]) -> Result<Cert> {
         let chain = CertificateDer::pem_slice_iter(cert).collect::<Result<Vec<_>, _>>().map_err(unusable)?;
         let key = PrivateKeyDer::from_pem_slice(key).map_err(unusable)?;
         let signer = rustls::crypto::ring::sign::any_supported_type(&key).map_err(unusable)?;
@@ -106,7 +107,7 @@ mod tests {
     #[test]
     fn made_kept_and_renewed() {
         let dir = std::env::temp_dir().join(format!("awdl-cert-{}", crate::util::token_hex(6)));
-        let first = Cert::load(&dir, "Nick’s MacBook", true).unwrap();
+        let first = Cert::load(&dir, "Büro’s MacBook", true).unwrap();
         assert_eq!(Cert::load(&dir, "another", true).unwrap().chain, first.chain);
         #[cfg(unix)]
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(dir.join("key.pem")).unwrap().permissions()) & 0o777, 0o600);

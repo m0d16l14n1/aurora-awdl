@@ -2,25 +2,23 @@
 //! File sharing over HTTPS: `Server` takes files, `Client` over `Https` sends them. Three requests make a
 //! transfer: /Discover (who are you), /Ask (may I, with the names of the files) and /Upload (the archive).
 
-use std::collections::HashMap;
 use std::io;
-use std::net::{SocketAddr, SocketAddrV6, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::net::{SocketAddrV6, TcpStream};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rustls::{ClientConfig, ServerConfig};
 use serde_json::Value;
-use socket2::{Domain, Socket, Type};
 
 use crate::archive::{Bundle, Frames, MAX_EXTRACT};
 use crate::cert::Cert;
+use crate::names::{MAX_NAME_CHARS, shown};
 use crate::plist::{Plist, dict};
+use crate::serve::{self, Place, Places};
 use crate::sock::{self, Stop};
 use crate::tls::{self, Got, Tls};
-use crate::upload::{Headers, IDLE_TIMEOUT, IncomingUpload, Receiver};
-use crate::util::Lock;
+use crate::upload::{Granted, Headers, IDLE_TIMEOUT, IncomingUpload, MAX_FIELDS, Receiver};
+use crate::util::{Lock, brief};
 use crate::{Error, Result};
 
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -29,17 +27,24 @@ pub(crate) const STALL: Duration = Duration::from_secs(30);
 /// How long a connection may sit there between requests. After /Ask a phone may first fetch the originals
 /// from its cloud; after an upload nothing more is expected, though iPhones hold on to it.
 const REQUEST_IDLE: Duration = Duration::from_secs(900);
+/// Whoever connects has something to say
+pub(crate) const FIRST_REQUEST: Duration = Duration::from_secs(30);
 pub(crate) const AFTER_UPLOAD_IDLE: Duration = Duration::from_secs(30);
 /// After answering an upload early, how long the end of its body may still take to arrive
 const UPLOAD_TAIL: Duration = Duration::from_secs(5);
 /// For the lists of /Discover and /Ask, which are kept in memory. The largest hold a preview picture and
 /// the names of thousands of files: a few MB.
 pub const MAX_META: u64 = 16 << 20;
+/// For those of anything else: who the sender is, and no more
+const MAX_SMALL: u64 = 64 << 10;
+/// All of such a body has to come within this time
+pub(crate) const BODY_TIME: Duration = Duration::from_secs(120);
+/// All such bodies together, over HTTPS and HTTP/3, may take up this much,
+const MAX_HELD: u64 = 64 << 20;
+/// beside this much for every connection: for a usual /Ask there is always room
+const OWN_ROOM: u64 = 256 << 10;
 const MAX_LINE: usize = 8192;
-pub(crate) const MAX_HEAD: usize = 64 << 10;
-/// Every connection is a thread; one peer must not be able to use them all up.
-const MAX_CONNECTIONS: usize = 64;
-const MAX_PER_PEER: usize = 12;
+const MAX_HEAD: usize = 64 << 10;
 
 pub const MEDIA_CAPABILITIES: &[u8] = br#"{"Version":1,"Codecs":{"hvc1":{"Profiles":{"Main":{"MaxLevel":153}}}},"ContainerFormats":{"public.heic":{},"public.jpeg":{},"public.png":{}}}"#;
 
@@ -67,15 +72,33 @@ enum State {
     Done,
 }
 
-enum Head {
+pub(crate) enum Head {
     Lines(Vec<String>),
     Idle,
     End,
 }
 
-/// Heads and bodies off a TLS connection. What was read past one stays for the next.
-struct Http {
-    tls: Tls,
+/// What a conversation goes over: TLS, or the socket itself
+pub(crate) trait Conn {
+    /// Append what comes next: at least one byte, unless it says otherwise
+    fn read(&mut self, out: &mut Vec<u8>, timeout: Option<Duration>) -> Got;
+    /// Send these pieces as one
+    fn write(&mut self, parts: &[&[u8]]) -> io::Result<()>;
+}
+
+impl Conn for Tls {
+    fn read(&mut self, out: &mut Vec<u8>, timeout: Option<Duration>) -> Got {
+        Tls::read(self, out, timeout)
+    }
+
+    fn write(&mut self, parts: &[&[u8]]) -> io::Result<()> {
+        Tls::write(self, parts)
+    }
+}
+
+/// Heads and bodies off a connection. What was read past one stays for the next.
+pub(crate) struct Http<C> {
+    pub conn: C,
     buf: Vec<u8>,
     at: usize,
     state: State,
@@ -89,9 +112,9 @@ fn bad_request(text: impl Into<String>) -> Error {
     Error::bad(text)
 }
 
-impl Http {
-    fn new(tls: Tls) -> Self {
-        Http { tls, buf: Vec::new(), at: 0, state: State::Done, chunked: false, left: 0, size: 0, limit: 0 }
+impl<C: Conn> Http<C> {
+    pub fn new(conn: C) -> Self {
+        Http { conn, buf: Vec::new(), at: 0, state: State::Done, chunked: false, left: 0, size: 0, limit: 0 }
     }
 
     fn fill(&mut self, timeout: Option<Duration>) -> Got {
@@ -101,7 +124,7 @@ impl Http {
             self.buf.drain(..self.at);
         }
         self.at = 0;
-        self.tls.read(&mut self.buf, timeout)
+        self.conn.read(&mut self.buf, timeout)
     }
 
     /// The other side has gone. What it sends meanwhile is kept.
@@ -109,15 +132,39 @@ impl Http {
         self.buf.len() - self.at < MAX_HEAD && self.fill(Some(Duration::ZERO)) == Got::End
     }
 
-    /// The lines of the next head. `idle` is the time until it begins.
-    fn head(&mut self, idle: Duration) -> Result<Head> {
-        let mut timeout = idle;
+    /// Empty lines before a head are allowed
+    fn skip_empty(&mut self) {
+        while matches!(self.buf.get(self.at), Some(b'\r' | b'\n')) {
+            self.at += 1;
+        }
+    }
+
+    /// Wait for the next head to begin.
+    pub fn wait(&mut self, idle: Duration) -> Got {
+        let end = Instant::now() + idle;
         loop {
-            while matches!(self.buf.get(self.at), Some(b'\r' | b'\n')) {
-                self.at += 1; // empty lines before a request are allowed
+            self.skip_empty();
+            if self.at < self.buf.len() {
+                return Got::Data;
             }
+            match self.fill(Some(end.saturating_duration_since(Instant::now()))) {
+                Got::Data => {}
+                other => return other,
+            }
+        }
+    }
+
+    /// The lines of the next head, all of which has to come within this time
+    pub fn head(&mut self, time: Duration) -> Result<Head> {
+        let end = Instant::now() + time;
+        loop {
+            self.skip_empty();
             let new = &self.buf[self.at..];
             if let Some(end) = head_end(new) {
+                // Beside the headers: the request itself, and the empty line
+                if new[..end].iter().filter(|b| **b == b'\n').count() > MAX_FIELDS + 2 {
+                    return Err(bad_request("too many headers"));
+                }
                 let text = String::from_utf8_lossy(&new[..end]);
                 let lines = text.lines().map(|l| l.trim_end().to_string()).collect();
                 self.at += end;
@@ -126,8 +173,8 @@ impl Http {
             if new.len() > MAX_HEAD {
                 return Err(bad_request("endless headers"));
             }
-            match self.fill(Some(timeout)) {
-                Got::Data => timeout = STALL,
+            match self.fill(Some(end.saturating_duration_since(Instant::now()))) {
+                Got::Data => {}
                 Got::Idle => return Ok(Head::Idle),
                 Got::End => return Ok(Head::End),
             }
@@ -141,7 +188,7 @@ impl Http {
     }
 
     /// The body these headers announce
-    fn expect_body(&mut self, headers: &Headers, limit: u64) -> Result<()> {
+    pub fn expect_body(&mut self, headers: &Headers, limit: u64) -> Result<()> {
         let length = if chunked(headers) {
             None
         } else {
@@ -183,7 +230,7 @@ impl Http {
     }
 
     /// The next piece of the body
-    fn next(&mut self, timeout: Option<Duration>) -> Result<Next<'_>> {
+    pub fn next(&mut self, timeout: Option<Duration>) -> Result<Next<'_>> {
         loop {
             if self.state == State::Done {
                 return Ok(Next::End);
@@ -211,7 +258,7 @@ impl Http {
     }
 
     /// Read past what is left of the body; true once its end came.
-    fn drain(&mut self, timeout: Duration) -> bool {
+    pub fn drain(&mut self, timeout: Duration) -> bool {
         let end = Instant::now() + timeout;
         loop {
             match self.next(Some(end.saturating_duration_since(Instant::now()))) {
@@ -222,24 +269,96 @@ impl Http {
         }
     }
 
-    /// All of the body. `open`: it goes on until the connection ends.
-    fn body(&mut self, timeout: Duration, open: bool) -> Result<Vec<u8>> {
+    /// All of the body, or none if it has not come by then. `open`: it goes on until the connection ends.
+    fn body(&mut self, end: Instant, open: bool) -> Result<Option<Vec<u8>>> {
         let mut out = Vec::new();
         loop {
-            match self.next(Some(timeout))? {
+            match self.next(Some(end.saturating_duration_since(Instant::now())))? {
                 Next::Data(piece) => out.extend_from_slice(piece),
-                Next::End => return Ok(out),
-                Next::Eof if open => return Ok(out),
+                Next::End => return Ok(Some(out)),
+                Next::Eof if open => return Ok(Some(out)),
                 Next::Eof => return Err(io::Error::new(io::ErrorKind::ConnectionReset,
                                                        format!("the other device closed the connection after {} bytes", out.len())).into()),
-                Next::Idle => return Err(timed_out(timeout)),
+                Next::Idle => return Ok(None),
             }
+        }
+    }
+
+    /// Is there nothing left to read of the body?
+    pub fn body_over(&self) -> bool {
+        self.state == State::Done
+    }
+
+    /// The answer to the request just sent, all of which has to come within this time: its status and body,
+    /// and whether the connection can take another
+    pub fn answer(&mut self, time: Duration, limit: u64) -> Result<(u16, Vec<u8>, bool)> {
+        let end = Instant::now() + time;
+        let late = || Err(io::Error::new(io::ErrorKind::TimedOut, format!("no answer within {} s", time.as_secs())).into());
+        loop {
+            let lines = match self.head(end.saturating_duration_since(Instant::now()))? {
+                Head::Lines(lines) => lines,
+                Head::Idle => return late(),
+                Head::End => return Err(io::Error::new(io::ErrorKind::ConnectionReset, "the other device closed the connection without an answer").into()),
+            };
+            let Some((version, status)) = status_of(&lines[0]) else {
+                return Err(bad_request("the other device gave an answer that is not HTTP"));
+            };
+            if (100..200).contains(&status) {
+                if Instant::now() >= end {
+                    return late();
+                }
+                continue;
+            }
+            let headers = headers(&lines[1..])?;
+            let open = !chunked(&headers) && headers.get("Content-Length").is_none() && status != 204;
+            if open {
+                self.expect(Some(limit), limit);
+            } else {
+                self.expect_body(&headers, limit)?;
+            }
+            let Some(body) = self.body(end, open)? else { return late() };
+            log::debug!("HTTP {status}, {} bytes, headers {:?}", body.len(), headers.0);
+            return Ok((status, body, !open && stays_open(version, &headers)));
+        }
+    }
+}
+
+impl Http<Tls> {
+    /// Send a piece of a body. False: the other side takes no more of it, and `answer` says why.
+    fn send(&mut self, parts: &[&[u8]]) -> io::Result<bool> {
+        self.buf.drain(..self.at);
+        self.at = 0;
+        let (conn, at) = (&mut self.conn, &mut self.at);
+        conn.write_while(parts, &mut self.buf, &mut |heard| refused(heard, at))
+    }
+}
+
+/// Is there a refusal in here? What only says "go on" is skipped; and whoever is content already
+/// may still want the rest.
+fn refused(heard: &[u8], at: &mut usize) -> bool {
+    loop {
+        while matches!(heard.get(*at), Some(b'\r' | b'\n')) {
+            *at += 1;
+        }
+        let new = &heard[*at..];
+        let Some(end) = head_end(new) else { return new.len() > MAX_HEAD };
+        match status_of(String::from_utf8_lossy(&new[..end]).lines().next().unwrap_or_default()) {
+            Some((_, 100..200)) => *at += end,
+            Some((_, 200..300)) => return new.len() > MAX_HEAD,
+            _ => return true,
         }
     }
 }
 
 pub(crate) fn timed_out(after: Duration) -> Error {
     io::Error::new(io::ErrorKind::TimedOut, format!("nothing came for {} s", after.as_secs())).into()
+}
+
+/// The version and the status in the first line of an answer
+fn status_of(line: &str) -> Option<(&str, u16)> {
+    let mut words = line.split_whitespace();
+    let version = words.next().filter(|v| v.starts_with("HTTP/1."))?;
+    Some((version, words.next()?.parse().ok()?))
 }
 
 /// Where the lines of a head end, the empty one included
@@ -256,11 +375,12 @@ fn head_end(data: &[u8]) -> Option<usize> {
     None
 }
 
-fn chunked(headers: &Headers) -> bool {
+pub(crate) fn chunked(headers: &Headers) -> bool {
     headers.text("Transfer-Encoding").to_ascii_lowercase().contains("chunked")
 }
 
-fn headers(lines: &[String]) -> Result<Headers> {
+/// Of the lines from `Http::head`, which sees to it that there are not too many
+pub(crate) fn headers(lines: &[String]) -> Result<Headers> {
     let mut out = Headers::default();
     for line in lines.iter().filter(|l| !l.is_empty()) {
         if line.starts_with([' ', '\t']) {
@@ -276,7 +396,7 @@ fn headers(lines: &[String]) -> Result<Headers> {
 }
 
 /// Does the connection stay open after this message?
-fn stays_open(version: &str, headers: &Headers) -> bool {
+pub(crate) fn stays_open(version: &str, headers: &Headers) -> bool {
     let connection = headers.text("Connection").to_ascii_lowercase();
     if version == "HTTP/1.0" { connection.contains("keep-alive") } else { !connection.contains("close") }
 }
@@ -297,8 +417,81 @@ pub struct Offer {
     /// The preview the sender attached: a JPEG or JPEG 2000 picture, or nothing
     pub icon: Vec<u8>,
     pub total: u64,
-    /// Set by a host that opened the door for the upload itself
-    pub granted: bool,
+    /// The number of the grant, from a host that opened the door for the upload itself
+    pub grant: Option<u64>,
+}
+
+/// Memory for the bodies of requests until they are answered
+struct Budget {
+    held: Mutex<u64>,
+    max: u64,
+}
+
+static BUDGET: Budget = Budget { held: Mutex::new(0), max: MAX_HELD };
+
+/// What one connection has of it
+pub(crate) struct Room {
+    of: &'static Budget,
+    held: Mutex<u64>,
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        Room { of: &BUDGET, held: Mutex::new(0) }
+    }
+}
+
+impl Room {
+    fn set(&self, size: impl FnOnce(u64) -> u64) -> Result<(), u16> {
+        let (mut mine, mut all) = (self.held.hold(), self.of.held.hold());
+        let new = size(*mine);
+        let rest = *all - mine.saturating_sub(OWN_ROOM);
+        let sum = rest + new.saturating_sub(OWN_ROOM);
+        if new > *mine {
+            if new > MAX_META {
+                return Err(413);
+            }
+            if sum > *all && sum > self.of.max {
+                return Err(503);
+            }
+        }
+        (*mine, *all) = (new, sum);
+        Ok(())
+    }
+}
+
+/// The body of a request that is kept in memory
+pub(crate) struct Body {
+    room: Arc<Room>,
+    limit: u64,
+    pub data: Vec<u8>,
+}
+
+/// How long the body of a request for this may be
+fn body_limit(path: &str) -> u64 {
+    if path == "/Ask" { MAX_META } else { MAX_SMALL }
+}
+
+impl Body {
+    pub fn new(room: &Arc<Room>, path: &str) -> Body {
+        Body { room: room.clone(), limit: body_limit(path), data: Vec::new() }
+    }
+
+    /// Or else the status to refuse the request with
+    pub fn add(&mut self, piece: &[u8]) -> Result<(), u16> {
+        if (self.data.len() + piece.len()) as u64 > self.limit {
+            return Err(413);
+        }
+        self.room.set(|held| held + piece.len() as u64)?;
+        self.data.extend_from_slice(piece);
+        Ok(())
+    }
+}
+
+impl Drop for Body {
+    fn drop(&mut self) {
+        let _ = self.room.set(|held| held - self.data.len() as u64);
+    }
 }
 
 /// The receiver, as the servers see it (HTTPS and HTTP/3)
@@ -312,8 +505,10 @@ pub trait Host: Receiver {
     fn ask(&self, offer: &mut Offer, gone: &mut dyn FnMut() -> bool) -> bool;
 }
 
-/// The answer to /Discover and /Ask, whatever carried it: the status and what goes with it.
-pub fn respond(host: &dyn Host, path: &str, body: &[u8], remote: &str, gone: &mut dyn FnMut() -> bool) -> (u16, Option<Plist>) {
+/// The answer to /Discover and /Ask, whatever carried it: the status and what goes with it. What is granted
+/// is `granted` from then on.
+pub fn respond(host: &dyn Host, path: &str, body: &[u8], granted: &Granted, gone: &mut dyn FnMut() -> bool) -> (u16, Option<Plist>) {
+    let remote = &*granted.place.remote;
     let ours = || {
         let (name, model) = host.names();
         [("ReceiverComputerName", name.into()), ("ReceiverModelName", model.into())]
@@ -336,8 +531,11 @@ pub fn respond(host: &dyn Host, path: &str, body: &[u8], remote: &str, gone: &mu
                 return (401, None);
             }
             // A yes to a link is not a yes to files
-            if !offer.granted && (!offer.files.is_empty() || offer.items.is_empty()) {
-                host.grants().grant(remote, &offer.files, "");
+            if offer.grant.is_none() && (!offer.files.is_empty() || offer.items.is_empty()) {
+                offer.grant = Some(host.grants().grant(remote, &offer.files, ""));
+            }
+            if let Some(number) = offer.grant {
+                granted.add(number);
             }
             (200, Some(dict(ours())))
         }
@@ -345,7 +543,34 @@ pub fn respond(host: &dyn Host, path: &str, body: &[u8], remote: &str, gone: &mu
     }
 }
 
+/// Longer than any name, path or ID that a real request has
+const MAX_WORD: usize = 1024;
+/// Links and texts that one request may bring
+const MAX_ITEMS: usize = 1000;
+/// A preview has some hundred kilobytes. All that wait for an answer have to fit into one message of the bus.
+const MAX_ICON: usize = 1 << 20;
+
+/// Files in a request: more than anybody shares in one go. Each takes memory until there is an answer.
+pub const MAX_FILES: usize = 40_000;
+
+/// Of a file in a request only what somebody asks for, as it is kept until there is an answer
+fn asked_file(file: &Plist) -> Value {
+    let kept = ["FileName", "FileType", "FileBomPath", "FileIsDirectory", "FileSize"].into_iter().filter_map(|key| {
+        let value = match file.get(key)? {
+            Plist::Text(t) => t[..t.floor_char_boundary(MAX_WORD)].into(),
+            one @ (Plist::Bool(_) | Plist::Int(_)) => one.to_json(),
+            _ => return None,
+        };
+        Some((key.to_string(), value))
+    });
+    Value::Object(kept.collect())
+}
+
+/// One request at a time is read: a small one can take a hundred times its size until that is done
+static READING: Mutex<()> = Mutex::new(());
+
 fn read_ask(body: &[u8], remote: &str) -> Result<Offer> {
+    let _alone = READING.hold();
     let req = if body.is_empty() { dict([]) } else { Plist::read(body)? };
     let Plist::Dict(entries) = &req else { return Err(bad_request("not a dictionary")) };
     let word = |key: &str| match req.get(key) {
@@ -353,36 +578,47 @@ fn read_ask(body: &[u8], remote: &str) -> Result<Offer> {
         Some(Plist::Int(n)) if *n != 0 => n.to_string(),
         _ => String::new(),
     };
-    let or_unknown = |s: String| if s.is_empty() { "Unknown".into() } else { s };
+    let name = |key: &str| shown(&word(key), "Unknown", MAX_NAME_CHARS);
+    let id = |key: &str| Some(word(key)).filter(|id| id.len() <= MAX_WORD).unwrap_or_default();
     let files: Vec<&Plist> = req.get("Files").map_or(&[][..], Plist::array).iter().filter(|f| matches!(f, Plist::Dict(_))).collect();
+    if files.len() > MAX_FILES {
+        return Err(bad_request("too many files"));
+    }
     let sizes = files.iter().filter_map(|f| if let Some(Plist::Int(n)) = f.get("FileSize") { Some((*n).max(0)) } else { None });
-    let icon = [&req].into_iter().chain(files.iter().copied()).filter_map(|p| p.get("FileIcon")?.data()).find(|d| !d.is_empty());
+    let icon = [&req].into_iter().chain(files.iter().copied()).filter_map(|p| p.get("FileIcon")?.data()).find(|d| !d.is_empty() && d.len() <= MAX_ICON);
     let offer = Offer {
-        sender: or_unknown(word("SenderComputerName")), model: or_unknown(word("SenderModelName")),
-        sender_id: word("SenderID"), transfer_id: word("TransferID"), remote: remote.into(),
+        sender: name("SenderComputerName"), model: name("SenderModelName"),
+        sender_id: id("SenderID"), transfer_id: id("TransferID"), remote: remote.into(),
         total: sizes.fold(0u64, |sum, n| sum.saturating_add(u64::try_from(n).unwrap_or(u64::MAX))),
         icon: icon.map(<[u8]>::to_vec).unwrap_or_default(),
-        files: files.iter().map(|f| f.to_json()).collect(),
-        items: req.get("Items").map_or(&[][..], Plist::array).iter().map(Plist::to_json).collect(),
-        granted: false,
+        files: files.iter().map(|f| asked_file(f)).collect(),
+        items: req.get("Items").map_or(&[][..], Plist::array).iter().take(MAX_ITEMS).map(Plist::to_json).collect(),
+        grant: None,
     };
     if log::log_enabled!(log::Level::Info) {
         let mut keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_str()).collect();
         keys.sort();
-        log::info!("Ask keys {keys:?}; {} file(s), the first ones {}; ConvertMediaFormats {:?}", offer.files.len(),
-                   Value::from(offer.files.iter().take(20).cloned().collect::<Vec<_>>()), req.get("ConvertMediaFormats"));
+        let first: Vec<String> = offer.files.iter().take(20).map(|f| brief(format_args!("{f}"), 400)).collect();
+        log::info!("Ask keys {}; {} file(s), the first ones [{}]; ConvertMediaFormats {}", brief(format_args!("{keys:?}"), 1000),
+                   offer.files.len(), first.join(","), brief(format_args!("{:?}", req.get("ConvertMediaFormats")), 100));
     }
     Ok(offer)
 }
 
-fn reason(status: u16) -> &'static str {
+pub(crate) fn reason(status: u16) -> &'static str {
     match status {
         100 => "Continue",
         200 => "OK",
+        204 => "No Content",
+        206 => "Partial Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        413 => "Content Too Large",
+        416 => "Range Not Satisfiable",
         501 => "Not Implemented",
+        503 => "Service Unavailable",
         507 => "Insufficient Storage",
         _ => "Error",
     }
@@ -393,159 +629,39 @@ pub fn failure_status(e: &Error) -> u16 {
     if matches!(e, Error::Io(e) if matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded)) { 507 } else { 400 }
 }
 
-struct Shared {
-    host: Arc<dyn Host>,
-    tls: Arc<ServerConfig>,
-    places: Arc<Places>,
-    open: Mutex<HashMap<u64, Arc<Stop>>>,
-    next: AtomicU64,
-    closing: AtomicBool,
-}
-
-pub struct Server {
-    shared: Arc<Shared>,
-    #[cfg(unix)]
-    listener: TcpListener,
-    addr: SocketAddr,
-    thread: Option<JoinHandle<()>>,
-}
+pub struct Server(serve::Server);
 
 impl Server {
     pub fn start(addr: SocketAddrV6, cert: &Cert, host: Arc<dyn Host>) -> Result<Server> {
-        let sock = Socket::new(Domain::IPV6, Type::STREAM, None)?;
-        // Not on Windows: there it would let another program take the port over
-        #[cfg(unix)]
-        sock.set_reuse_address(true)?;
-        #[cfg(target_os = "linux")]
-        let _ = sock.set_freebind_v6(true);
-        sock::tune(&sock); // what it accepts inherits it
-        sock.bind(&addr.into())?;
-        sock.listen(32)?;
-        let listener = TcpListener::from(sock);
-        let addr = listener.local_addr()?;
-        let shared = Arc::new(Shared {
-            host, tls: tls::server_config(cert)?, places: Arc::default(), open: Mutex::default(), next: AtomicU64::new(0),
-            closing: AtomicBool::new(false),
-        });
-        let (l, s) = (listener.try_clone()?, shared.clone());
-        let thread = thread::Builder::new().name("awdl-https".into()).spawn(move || accept(&l, &s))?;
-        Ok(Server {
-            shared, addr, thread: Some(thread),
-            #[cfg(unix)]
-            listener,
-        })
+        let listener = serve::listen(addr.into(), |sock| {
+            #[cfg(target_os = "linux")]
+            let _ = sock.set_freebind_v6(true);
+            sock::tune(sock);
+        })?;
+        let config = tls::server_config(cert)?;
+        Ok(Server(serve::Server::start("awdl-https", listener, Places::default(), move |sock, place| connection(&host, &config, sock, place))?))
     }
 
     pub fn port(&self) -> u16 {
-        self.addr.port()
+        self.0.port()
     }
 
     /// Stop taking connections and end those that are open. A phone keeps one for minutes, and would go on
     /// talking to a receiver that is off.
     pub fn stop(&mut self) {
-        let Some(thread) = self.thread.take() else { return };
-        self.shared.closing.store(true, Ordering::Release);
-        #[cfg(unix)] // wakes the thread that waits for the next connection
-        let _ = socket2::SockRef::from(&self.listener).shutdown(std::net::Shutdown::Both);
-        for stop in self.shared.open.hold().values() {
-            stop.now();
-        }
-        let _ = thread.join();
+        self.0.stop();
     }
 }
 
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-fn accept(listener: &TcpListener, shared: &Arc<Shared>) {
-    let closing = || shared.closing.load(Ordering::Acquire);
-    while !closing() {
-        if !matches!(sock::readable(listener, None, &closing), Ok(true)) || closing() {
-            continue;
-        }
-        let (sock, addr) = match listener.accept() {
-            Ok(new) => new,
-            Err(e) => {
-                if !closing() && !matches!(e.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted) {
-                    log::warn!("Taking a connection failed: {e}");
-                    thread::sleep(Duration::from_millis(100)); // out of descriptors, most likely
-                }
-                continue;
-            }
-        };
-        let remote = addr.ip().to_string();
-        let Some(place) = Place::take(&shared.places, &remote) else { continue };
-        let shared = shared.clone();
-        let run = move || {
-            if let Err(e) = connection(&shared, sock, &place.remote) {
-                log::debug!("connection from {} ended: {e}", place.remote);
-            }
-        };
-        if let Err(e) = thread::Builder::new().name("awdl-conn".into()).spawn(run) {
-            log::warn!("No thread for a connection: {e}");
-        }
-    }
-}
-
-/// The connections that are open, by address
-#[derive(Default)]
-pub(crate) struct Places(Mutex<HashMap<String, usize>>);
-
-/// One of the connections we allow; given back when dropped
-pub(crate) struct Place {
-    places: Arc<Places>,
-    pub remote: String,
-}
-
-impl Place {
-    pub fn take(places: &Arc<Places>, remote: &str) -> Option<Place> {
-        let mut count = places.0.hold();
-        let (mine, all) = (count.get(remote).copied().unwrap_or(0), count.values().sum::<usize>());
-        if mine >= MAX_PER_PEER || all >= MAX_CONNECTIONS {
-            log::warn!("Refused a connection from {remote}: {mine} open from it, {all} in all");
-            return None;
-        }
-        count.insert(remote.into(), mine + 1);
-        Some(Place { places: places.clone(), remote: remote.into() })
-    }
-}
-
-impl Drop for Place {
-    fn drop(&mut self) {
-        let mut count = self.places.0.hold();
-        if let Some(n) = count.get_mut(&self.remote) {
-            *n -= 1;
-            if *n == 0 {
-                count.remove(&self.remote);
-            }
-        }
-    }
-}
-
-fn connection(shared: &Arc<Shared>, sock: TcpStream, remote: &str) -> Result<()> {
-    let stop = Arc::new(Stop::default());
-    stop.watch(&sock)?;
-    let id = shared.next.fetch_add(1, Ordering::Relaxed);
-    shared.open.hold().insert(id, stop.clone());
-    struct Listed<'a>(&'a Shared, u64);
-    impl Drop for Listed<'_> {
-        fn drop(&mut self) {
-            self.0.open.hold().remove(&self.1);
-        }
-    }
-    let _listed = Listed(shared, id);
-    if shared.closing.load(Ordering::Acquire) {
-        return Ok(()); // stop() may have gone through the list before we were in it
-    }
-    let tls = Tls::accept(sock, shared.tls.clone(), stop.clone(), HANDSHAKE_TIMEOUT)?;
-    tls.set_write_timeout(STALL)?;
-    let mut c = Conversation { host: &shared.host, http: Http::new(tls), remote, stop, keep: true };
-    let mut idle = REQUEST_IDLE;
-    while c.keep {
-        let Head::Lines(lines) = c.http.head(idle)? else { break };
+fn connection(host: &Arc<dyn Host>, config: &Arc<ServerConfig>, sock: TcpStream, place: &Arc<Place>) -> Result<()> {
+    let remote = &*place.remote;
+    let mut tls = Tls::accept(sock, config.clone(), place.stop.clone(), HANDSHAKE_TIMEOUT)?;
+    tls.set_write_timeout(STALL);
+    let mut c = Conversation { host, http: Http::new(tls), remote, granted: Granted::new(host.clone(), place.clone()), room: Arc::default(), keep: true };
+    let mut idle = FIRST_REQUEST;
+    while c.keep && c.http.wait(idle) == Got::Data {
+        place.heard();
+        let Head::Lines(lines) = c.http.head(STALL)? else { break };
         match c.request(&lines) {
             Ok(next) => idle = next,
             Err(e) => {
@@ -560,9 +676,10 @@ fn connection(shared: &Arc<Shared>, sock: TcpStream, remote: &str) -> Result<()>
 
 struct Conversation<'a> {
     host: &'a Arc<dyn Host>,
-    http: Http,
+    http: Http<Tls>,
     remote: &'a str,
-    stop: Arc<Stop>,
+    granted: Granted,
+    room: Arc<Room>,
     /// The connection stays open for another request
     keep: bool,
 }
@@ -578,7 +695,7 @@ impl Conversation<'_> {
             body.as_ref().map_or(0, Vec::len), if close { "Connection: close\r\n" } else { "" },
         );
         self.keep &= !close;
-        match self.http.tls.write(&[head.as_bytes(), &body.unwrap_or_default()]) {
+        match self.http.conn.write(&[head.as_bytes(), &body.unwrap_or_default()]) {
             Ok(()) => true,
             Err(e) => {
                 self.keep = false;
@@ -605,43 +722,68 @@ impl Conversation<'_> {
             return Ok(REQUEST_IDLE);
         }
         if headers.text("Expect").eq_ignore_ascii_case("100-continue") {
-            self.http.tls.write(&[b"HTTP/1.1 100 Continue\r\n\r\n"])?;
+            self.http.conn.write(&[b"HTTP/1.1 100 Continue\r\n\r\n"])?;
         }
         self.host.peer(self.remote);
         if path == "/Upload" {
             return self.upload(headers);
         }
-        self.http.expect_body(&headers, MAX_META)?;
-        let body = self.http.body(STALL, false)?;
-        let http = &mut self.http;
-        let (status, payload) = respond(&**self.host, path, &body, self.remote, &mut || http.hung_up());
+        self.http.expect_body(&headers, body_limit(path))?;
+        let mut body = Body::new(&self.room, path);
+        if let Err(status) = self.fill(&mut body)? {
+            log::warn!("{path} from {} refused: {} bytes of it, and no room for more", self.remote, body.data.len());
+            drop(body);
+            self.refuse(status);
+            return Ok(REQUEST_IDLE);
+        }
+        let (http, busy) = (&mut self.http, self.granted.place.busy());
+        let (status, payload) = respond(&**self.host, path, &body.data, &self.granted, &mut || http.hung_up());
+        drop(busy); // a stranger may never take the answer
         self.answer(status, payload.as_ref(), false);
         Ok(REQUEST_IDLE)
+    }
+
+    /// Read all of it, or the status to refuse the request with
+    fn fill(&mut self, body: &mut Body) -> Result<Result<(), u16>> {
+        let end = Instant::now() + BODY_TIME;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match self.http.next(Some(STALL.min(left)))? {
+                Next::End => return Ok(Ok(())),
+                Next::Data(_) if left.is_zero() => return Err(timed_out(BODY_TIME)),
+                Next::Data(piece) => {
+                    if let Err(status) = body.add(piece) {
+                        return Ok(Err(status));
+                    }
+                }
+                Next::Eof => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
+                Next::Idle => return Err(timed_out(STALL.min(left))),
+            }
+        }
     }
 
     /// Straight to the disk, and answered as soon as the archive is whole
     fn upload(&mut self, headers: Headers) -> Result<Duration> {
         let remote = self.remote;
         self.http.expect_body(&headers, MAX_EXTRACT)?;
-        if self.http.state == State::Done {
+        if self.http.body_over() {
             log::info!("Upload: 0 bytes (no body) from {remote}");
             self.answer(200, None, false);
             return Ok(REQUEST_IDLE);
         }
         let host = self.host;
-        let grants = host.grants();
-        let Some(grant) = grants.take(remote) else {
+        let Some(grant) = self.granted.take() else {
             log::warn!("Upload from {remote} refused: it has no accepted request");
             self.refuse(401);
             return Ok(REQUEST_IDLE);
         };
-        let stop = self.stop.clone();
+        let (stop, _busy) = (self.granted.place.stop.clone(), self.granted.place.busy());
         let to: Arc<dyn Receiver> = host.clone();
         let mut up = match IncomingUpload::new(to, remote, headers, Some(grant.clone()), "", Arc::new(move || stop.now())) {
             Ok(up) => up,
             Err(e) => {
                 log::warn!("Upload from {remote}: no place for it: {e}");
-                grants.put_back(remote, grant);
+                host.grants().put_back(remote, grant);
                 self.refuse(if matches!(e, Error::Io(_)) { 507 } else { 400 });
                 return Ok(REQUEST_IDLE);
             }
@@ -798,7 +940,7 @@ pub struct Https {
     to: SocketAddrV6,
     timeout: Duration,
     stop: Arc<Stop>,
-    http: Option<Http>,
+    http: Option<Http<Tls>>,
 }
 
 impl Https {
@@ -811,7 +953,7 @@ impl Https {
         self.stop.clone()
     }
 
-    fn open(&mut self, timeout: Duration) -> Result<&mut Http> {
+    fn open(&mut self, timeout: Duration) -> Result<&mut Http<Tls>> {
         if self.stop.is_set() {
             return Err(Error::Cancelled);
         }
@@ -829,7 +971,7 @@ impl Https {
             self.http = Some(Http::new(Tls::connect(self.to.into(), config, self.stop.clone(), within)?));
         }
         let http = self.http.as_mut().unwrap();
-        http.tls.set_write_timeout(timeout)?;
+        http.conn.set_write_timeout(timeout);
         Ok(http)
     }
 
@@ -843,35 +985,11 @@ impl Https {
 
     /// The answer; the connection is closed if it has to be.
     fn answer(&mut self, timeout: Duration) -> Result<(u16, Vec<u8>)> {
-        let http = self.http.as_mut().ok_or(Error::Cancelled)?;
-        loop {
-            let lines = match http.head(timeout)? {
-                Head::Lines(lines) => lines,
-                Head::Idle => return Err(timed_out(timeout)),
-                Head::End => return Err(io::Error::new(io::ErrorKind::ConnectionReset, "the other device closed the connection without an answer").into()),
-            };
-            let mut first = lines[0].split_whitespace();
-            let (version, status) = (first.next().unwrap_or_default(), first.next().and_then(|s| s.parse::<u16>().ok()));
-            let Some(status) = status.filter(|_| version.starts_with("HTTP/1.")) else {
-                return Err(bad_request("the other device gave an answer that is not HTTP"));
-            };
-            if (100..200).contains(&status) {
-                continue;
-            }
-            let headers = headers(&lines[1..])?;
-            let open = !chunked(&headers) && headers.get("Content-Length").is_none() && status != 204;
-            if open {
-                http.expect(Some(MAX_META), MAX_META);
-            } else {
-                http.expect_body(&headers, MAX_META)?;
-            }
-            let body = http.body(timeout, open)?;
-            log::debug!("HTTP {status}, {} bytes, headers {:?}", body.len(), headers.0);
-            if open || !stays_open(version, &headers) {
-                self.http = None;
-            }
-            return Ok((status, body));
+        let (status, body, open) = self.http.as_mut().ok_or(Error::Cancelled)?.answer(timeout, MAX_META)?;
+        if !open {
+            self.http = None;
         }
+        Ok((status, body))
     }
 
     /// Whatever went wrong after a cancel is the cancel
@@ -902,7 +1020,7 @@ impl Link for Https {
         loop {
             let kept = self.http.is_some();
             let result = (|| {
-                self.open(timeout)?.tls.write(&[head.as_bytes(), body])?;
+                self.open(timeout)?.conn.write(&[head.as_bytes(), body])?;
                 self.answer(timeout)
             })();
             match self.settled(result) {
@@ -916,22 +1034,30 @@ impl Link for Https {
         const CHUNK: usize = 64 << 10;
         let head = self.head("/Upload", "Transfer-Encoding: chunked\r\n", headers);
         let mut wire = 0;
-        let mut send = || -> Result<()> {
-            let tls = &mut self.open(stall)?.tls;
-            tls.write(&[head.as_bytes()])?;
-            while let Some((frame, raw)) = frames.next_frame()? {
+        let mut send = || -> Result<bool> {
+            let http = self.open(stall)?;
+            let mut on = http.send(&[head.as_bytes()])?;
+            while on && let Some((frame, raw)) = frames.next_frame()? {
                 for part in frame.chunks(CHUNK) {
-                    tls.write(&[format!("{:X}\r\n", part.len()).as_bytes(), part, b"\r\n"])?;
+                    on = http.send(&[format!("{:X}\r\n", part.len()).as_bytes(), part, b"\r\n"])?;
+                    if !on {
+                        return Ok(false);
+                    }
                     wire += part.len() as u64;
                 }
                 sent(raw);
             }
-            Ok(tls.write(&[b"0\r\n\r\n"])?)
+            Ok(on && http.send(&[b"0\r\n\r\n"])?)
         };
         let result = match send() {
-            Ok(()) => self.answer(stall),
-            // A receiver that refuses in the middle (disk full, an archive it cannot read) answers and hangs
-            // up: its answer may still be there to read.
+            Ok(true) => self.answer(stall),
+            // A receiver may refuse in the middle: a full disk, an archive it cannot read
+            Ok(false) => {
+                let answer = self.answer(Duration::from_secs(2));
+                self.http = None; // it still waits for the rest
+                answer
+            }
+            // Its answer may still be there to read after it hung up
             Err(e) if closed(&e) && !self.stop.is_set() => self.answer(Duration::from_secs(2)).map_err(|_| e),
             Err(e) => Err(e),
         };
@@ -949,5 +1075,57 @@ impl Link for Https {
 
     fn timeout(&self) -> Duration {
         self.timeout
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// All that it says comes at once
+    struct Says(Vec<u8>);
+
+    impl Conn for Says {
+        fn read(&mut self, out: &mut Vec<u8>, _: Option<Duration>) -> Got {
+            out.append(&mut self.0);
+            Got::Data
+        }
+
+        fn write(&mut self, _: &[&[u8]]) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn not_too_many_headers() {
+        let head = |line: &str, n| Http::new(Says(format!("POST /Ask HTTP/1.1\r\n{}\r\n", line.repeat(n)).into())).head(STALL);
+        let Ok(Head::Lines(lines)) = head("a: b\r\n", MAX_FIELDS) else { panic!("refused") };
+        assert_eq!(headers(&lines[1..]).unwrap().0.len(), MAX_FIELDS);
+        for line in ["a: b\r\n", "a:\n", " more of the one before\n"] {
+            assert!(head(line, MAX_FIELDS + 1).is_err(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn room_for_bodies() {
+        static BUDGET: Budget = Budget { held: Mutex::new(0), max: 20 << 20 };
+        let room = || Arc::new(Room { of: &BUDGET, held: Mutex::new(0) });
+        let (one, two, three) = (room(), room(), room());
+        let some = vec![0; 1 << 20];
+        let with = |room: &Arc<Room>, megabytes: usize| {
+            let mut body = Body::new(room, "/Ask");
+            (0..megabytes).try_for_each(|_| body.add(&some)).map(|()| body)
+        };
+        let first = with(&one, 12).ok().unwrap();
+        assert_eq!(with(&one, 5).err(), Some(413)); // both of one connection
+        assert_eq!(with(&two, 9).err(), Some(503)); // both of all
+        let second = with(&two, 8).ok().unwrap();
+        // What is usual goes on
+        let mut small = Body::new(&three, "/Ask");
+        assert_eq!([small.add(&some[..OWN_ROOM as usize]), small.add(&some)], [Ok(()), Err(503)]);
+        assert_eq!(*BUDGET.held.hold(), (20 << 20) - 2 * OWN_ROOM);
+        drop((first, second, small));
+        assert_eq!((*BUDGET.held.hold(), *one.held.hold()), (0, 0));
+        assert_eq!(Body::new(&one, "/Discover").add(&some), Err(413));
     }
 }

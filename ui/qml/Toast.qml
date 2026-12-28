@@ -15,8 +15,11 @@ Rectangle {
     }
 
     readonly property bool open: timer.running
+    readonly property real room: parent.width - 60
+    // Beside a long text the button would leave no room to read it
+    readonly property bool below: button !== null && words.implicitWidth > 2 * (room - action.width - 12)
     width: Math.min(parent.width - 32, row.implicitWidth + 28)
-    height: Math.max(40, words.height + 20)
+    height: Math.max(40, (below ? row.height - 6 : words.height) + 20)
     radius: 11
     color: Theme.dark ? "#eef1f6" : "#23262e"
     opacity: open ? 1 : 0
@@ -28,22 +31,26 @@ Rectangle {
 
     Timer { id: timer; running: false }
     HoverHandler { onHoveredChanged: if (toast.open) timer.restart() }
-    Row {
+    Grid {
         id: row
         anchors.centerIn: parent
-        spacing: 12
+        anchors.verticalCenterOffset: toast.below ? 3 : 0
+        columns: toast.below ? 1 : 2
+        columnSpacing: 12
+        rowSpacing: 4
+        verticalItemAlignment: Grid.AlignVCenter
+        horizontalItemAlignment: toast.below ? Grid.AlignRight : Grid.AlignLeft
         Label {
             id: words
-            anchors.verticalCenter: parent.verticalCenter
-            width: Math.min(implicitWidth, toast.parent.width - 60 - (action.visible ? action.width + 12 : 0))
+            objectName: "words"
+            width: Math.min(implicitWidth, toast.room - (toast.button && !toast.below ? action.width + 12 : 0))
             text: toast.text
             color: Theme.dark ? "#15171c" : "#ffffff"
             wrapMode: Text.Wrap
-            maximumLineCount: 3
+            maximumLineCount: toast.below ? 5 : 3
         }
         Btn {
             id: action
-            anchors.verticalCenter: parent.verticalCenter
             visible: toast.button !== null
             look: "quiet"
             implicitHeight: 28

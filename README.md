@@ -50,10 +50,9 @@ Arch Linux ARM / Omarchy, Debian or Fedora:
 curl -fsSL https://raw.githubusercontent.com/m0d16l14n1/aurora-awdl/main/install.sh | sudo bash
 ```
 
-It installs what is needed (Qt 6, BlueZ, polkit, and for the shared clipboard and the second display Python 3 with
-PyGObject, iproute2, openssl and fuse3), the `aurora-awdl`, `aurora-awdld` and `aurora-awdl-ui` commands, the parts in
-Python (`/usr/lib/aurora-awdl`), the service, D-Bus and polkit files, the app entry, the autostart entry, the widget for
-KDE Plasma 6 (`/usr/share/plasma/plasmoids/org.aurora.awdl`), symbolic icons, and the udev rule
+It installs what is needed (Qt 6, BlueZ, polkit, and fuse3 for files in the shared clipboard), the `aurora-awdl`,
+`aurora-awdld` and `aurora-awdl-ui` commands, the service, D-Bus and polkit files, the app entry, the autostart entry, the
+widget for KDE Plasma 6 (`/usr/share/plasma/plasmoids/org.aurora.awdl`), symbolic icons, and the udev rule
 that keeps NetworkManager off `awdl0`. It also tells the Wi-Fi driver to make `awdl0`
 (`options apple_centauri awdl_enable=1` in `/etc/modprobe.d/aurora-awdl.conf`), which takes a restart
 the first time, and adds "Send with AWDL" to Dolphin, Nautilus (with `nautilus-python`), Nemo and
@@ -90,26 +89,19 @@ in TCP and UDP 8770 and UDP 5353 on `awdl0`; the doctor has the commands for ufw
   - `link.rs`: the interface: on and off, its address, the neighbours, what the driver says.
   - `trust.rs`: the known devices. `outbox.rs`, `user.rs`, `mover.rs`: files between the service, which is root, and
     a user: opened by them for sending, and moved into their Downloads with their rights.
-- **For what is still in Python**: `aurora_awdl/ble.py` (Bluetooth), `awdl.py` (the interface), `mdns.py` (link-local
-  DNS-SD) and `http_proto.py` (HTTPS).
-- **Handoff & Continuity (`aurora_awdl/continuity.py`)**: BLE Continuity scanner, `.webloc` and
-  `/Ask` `Items` URL/text handoff helpers, and TLS clipboard/handoff service.
-- **Shared clipboard (`aurora_awdl/clipboard.py`, `aurora_awdl/appleclip.py`, `aurora_awdl/wlclip.py`,
-  `aurora_awdl/companion/`)**: the service of the session, the asking side of Apple's shared clipboard, a
-  Wayland data-control client (no polling, no focus, content made when it is pasted), and the protocol
-  core of [omclip](https://github.com/bydash-xyz/omclip) (MIT).
-- **Shared clipboard with a paired Mac (`aurora_awdl/clipshare.py`, `cliplink.py`, `clippair.py`,
-  `clipcopy.py`, `clipfs.py`, `mac/`)**: the Linux side, the side of the Mac (Python 3.9, standard library
-  only), pairing and pinned TLS, what a copy is made of, and a FUSE folder whose files come over the
-  network when they are read.
-- **AirPlay (`aurora_awdl/airplay.py`)**: AWDL + LAN AirPlay discovery, `/server-info`, `/photo`,
-  `/play` with HTTP Range serving, and AirPlay target receiver + BLE beacon.
-- **Wireless Second Display (`aurora_awdl/sidecar.py`)**: KDE Plasma 6 `RemoteDesktop` +
-  `ScreenCast` virtual monitor over PipeWire/GStreamer (with X11/Spectacle/uinput fallbacks),
-  one-time token auth, and a zero-install iPad Safari client with Direct Touch and Trackpad modes.
+  - `handoff.rs`: links and texts between two Linux computers with the same passphrase.
+  - `clip/`: the shared clipboard. `lan.rs`, `pair.rs`, `share.rs`: the Linux side of a paired Mac, pairing and pinned
+    TLS. `apple.rs`: asks Apple devices for theirs. `wayland.rs`: a data-control client (no polling, no focus, content
+    made when it is pasted). `mount.rs`: a FUSE folder whose files come over the network when they are read.
+  - `companion/`: Apple's side of that, after [omclip](https://github.com/bydash-xyz/omclip) (MIT).
+  - `airplay.rs`: finds AirPlay receivers over AWDL and in the local network, shows photos and videos on them, and is one.
+  - `sidecar.rs`: the second display: a virtual monitor of KDE Plasma 6 over PipeWire and GStreamer (or X11, Spectacle
+    and uinput), a token that works once, and the page for the iPad's Safari with touch and trackpad.
+  - `session.rs`: runs the shared clipboard and the second display for the window, as the user.
+- **The helper on a Mac (`mac/`)**: the other side of a paired Mac. Python 3.9 and its standard library, so that nothing
+  has to be built there.
 - **Window, popup and panel icon (`ui/`, `packaging/plasma/org.aurora.awdl/`)**: Rust for everything that is
-  not drawing, QML for what is seen, a thin C++ layer between. `aurora_awdl/session.py` runs the shared clipboard and
-  the second display for it. [docs/ui.md](docs/ui.md) explains it, [docs/ipc.md](docs/ipc.md) the way to the service.
+  not drawing, QML for what is seen, a thin C++ layer between. [docs/ui.md](docs/ui.md) explains it, [docs/ipc.md](docs/ipc.md) the way to the service.
 
 ## CLI Usage
 
@@ -154,7 +146,7 @@ aurora-awdl airplay receive --name "Aurora Linux"
 ## Testing with an iPhone, iPad or Mac
 
 You need a Mac with an N1 Wi-Fi/Bluetooth chip running a kernel with the `awdl0` interface
-(aurora-silicon/linux#3462), BlueZ and `iproute2`.
+(aurora-silicon/linux#3462) and BlueZ.
 
 - **Receiving on Linux (iPhone/iPad/Mac → Linux):** works in both **Everyone** and **Known Devices
   Only** modes. In **Everyone**, click **Accept & Trust** once to save the peer; after that you can
@@ -282,17 +274,20 @@ like a password: whoever has them can read the clipboard of your devices.
 ## Unit tests
 
 ```bash
-python3 -m unittest discover -s tests -v
-(cd service && cargo test)
+(cd service && cargo test && cargo build --bins --examples)
 (cd ui/core && cargo test)
+python3 -m unittest discover -s tests -v
 ```
 
-The tests need no radio, no root and no Apple device: transfers over HTTPS and HTTP/3, archives,
-mDNS, BLE parsing, trust, the shared clipboard (in a KWin of its own, if there is one, and with both ends
-of a paired Mac, whose pasteboard is a stand-in), the AirPlay
-and second-display servers, and (`test_service.py`, in a
-network namespace of its own) the service driven over D-Bus: sending folders, declining, cancelling
-and switching off and on, also from the core of the window.
+The tests need no radio, no root and no Apple device. Those in Rust: transfers over HTTPS and HTTP/3, archives,
+mDNS, BLE parsing, trust, the shared clipboard (in a KWin of its own, if there is one), the AirPlay
+and second-display servers. `service/tests/all/answers.jsonl` has what version 2.0, which was in Python, answered
+to some 2,700 questions, and what the Rust code has to answer too.
+
+Those in Python use the built programs: `test_service.py`, in a network namespace of its own, drives the service over
+D-Bus with another device nearby (`service/examples/device.rs`): sending folders, declining, cancelling
+and switching off and on, also from the core of the window. `test_mac_clip.py` puts the helper of a paired Mac at the
+other end, with a stand-in for its pasteboard; `test_mac_helper.py` tests that helper by itself.
 
 For the window: `ui/core/tests` has what it shows and does, `test_desk.py` the icon, its menu and the notifications,
 `test_pipe.py` the way to a service on Windows, `test_install.py` the installer in a root of its own (it changes
@@ -303,7 +298,7 @@ QT_QPA_PLATFORM=offscreen qmltestrunner -import build/qml -input ui/tests
 ```
 
 `tests/bench/bench_transfer.py` measures transfer speed over a link with a chosen delay, loss or
-AWDL-like on/off pattern.
+AWDL-like on/off pattern. It needs `cargo build --release --example share` in `service/`.
 
 ## Test of the installed service (no radio)
 
@@ -314,5 +309,5 @@ sandbox, and a transfer each way over a `veth` pair standing in for `awdl0`. How
 
 GPL-2.0-only, see `LICENSE`. Written for Aurora from public protocol descriptions and our own
 captures of transfers between our own devices. It contains no vendor code, binaries or captured
-data. `aurora_awdl/companion/` is from omclip, MIT, Copyright (c) 2026 Dash Shi; see the `LICENSE`
+data. `service/src/companion/` is after omclip, MIT, Copyright (c) 2026 Dash Shi; see the `LICENSE`
 and `NOTICE.md` there.

@@ -146,6 +146,24 @@ Item {
                     }
                 }
                 Repeater {
+                    model: settings.clip.asking ?? []
+                    SettingRow {
+                        id: asking
+                        required property var modelData
+                        title: qsTr("Is “%1” yours?").arg(modelData.name)
+                        line: qsTr("It says so, but can’t prove it. If it is, what you copy there can be pasted here")
+                        picture: "phone"
+                        Btn {
+                            text: qsTr("No")
+                            onClicked: settings.helper("allow", {id: asking.modelData.id, yes: false})
+                        }
+                        Btn {
+                            text: qsTr("Yes")
+                            onClicked: settings.helper("allow", {id: asking.modelData.id, yes: true})
+                        }
+                    }
+                }
+                Repeater {
                     model: settings.clip.paired ?? []
                     SettingRow {
                         id: paired

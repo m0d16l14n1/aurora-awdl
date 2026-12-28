@@ -70,6 +70,11 @@ pub fn switch(c: &mut Client, on: bool) -> Result<String> {
     Ok(format!("AWDL is {}", summary(&c.state, awdl_ui_core::clock::local)))
 }
 
+/// Without an interface it only waits for one: that is there again seconds after a sleep
+fn failed(state: &Value) -> bool {
+    word(state, "status") == "error"
+}
+
 /// `starting`: it was just asked to
 fn wait_until_on(c: &mut Client, starting: bool) -> Result<()> {
     let end = Instant::now() + STARTS_WITHIN;
@@ -78,7 +83,7 @@ fn wait_until_on(c: &mut Client, starting: bool) -> Result<()> {
         if !starting && c.state["wanted"] != true {
             return problem("AWDL is turned off. Turn it on: aurora-awdl on");
         }
-        if matches!(word(&c.state, "status"), "error" | "unavailable") || Instant::now() >= end {
+        if failed(&c.state) || Instant::now() >= end {
             return problem(format!("AWDL did not start: {}", summary(&c.state, |_| (0, 0))));
         }
         if !told {
@@ -91,8 +96,12 @@ fn wait_until_on(c: &mut Client, starting: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn status(link: &Link, client: Option<Client>) -> u8 {
-    let said = client.as_ref().map(|c| summary(&c.state, awdl_ui_core::clock::local));
+pub fn status(link: &Link, client: Result<Client>) -> u8 {
+    let said = match client {
+        Ok(c) => summary(&c.state, awdl_ui_core::clock::local),
+        Err(Stop::NotAllowed(why)) => why,
+        Err(_) => "not running".into(),
+    };
     let name = link.name();
     match link.find() {
         Some(on) => {
@@ -105,7 +114,7 @@ pub fn status(link: &Link, client: Option<Client>) -> u8 {
             return 1;
         }
     }
-    say(format_args!("service:   {}", said.as_deref().unwrap_or("not running")));
+    say(format_args!("service:   {}", said));
     let report = link.report();
     if !report.trim().is_empty() {
         say("driver:");
@@ -151,10 +160,18 @@ pub fn discover(c: &mut Client, time: Option<Duration>) -> Result<u8> {
         c.wait(Some(end))?;
         c.there()?;
     }
-    if told.is_empty() {
+    let silent = c.peers.iter().filter(|p| yes(p, "silent")).count();
+    if silent > 0 {
+        eprintln!("{}", unanswered(silent));
+    } else if told.is_empty() {
         eprintln!("No devices found. On an iPhone, iPad or Mac nearby, open AirDrop and let everyone send.");
     }
     Ok(0)
+}
+
+fn unanswered(count: usize) -> String {
+    let (who, it) = if count == 1 { ("One Apple device is near but doesn’t".into(), "it") } else { (format!("{count} Apple devices are near but don’t"), "them") };
+    format!("{who} answer. Unlock {it}, and in AirDrop let everyone send.")
 }
 
 /// The devices `want` may mean: those of exactly that name or ID, else those it is a part of
@@ -191,7 +208,11 @@ fn nobody(peers: &[Value], want: &str) -> String {
     let there: Vec<String> = peers.iter().filter(|p| yes(p, "resolved"))
         .map(|p| format!("{}{}", word(p, "name"), if yes(p, "takes_files") { "" } else { " (takes no files now)" })).collect();
     let who = if want.is_empty() { "No device nearby".into() } else { format!("No device called “{want}” nearby") };
-    if there.is_empty() { who } else { format!("{who}. There is: {}", there.join(", ")) }
+    let who = if there.is_empty() { who } else { format!("{who}. There is: {}", there.join(", ")) };
+    match peers.iter().filter(|p| yes(p, "silent")).count() {
+        0 => who,
+        n => format!("{who}. {}", unanswered(n)),
+    }
 }
 
 fn find(c: &mut Client, want: &str, time: Duration) -> Result<Value> {
@@ -307,12 +328,13 @@ pub fn whole_path(path: PathBuf) -> Result<PathBuf> {
     there.or_else(|_| problem(format!("File not found: {}", path.display())))
 }
 
-pub fn send(c: &mut Client, paths: Vec<PathBuf>, text: Option<String>, want: &str, time: Option<Duration>) -> Result<u8> {
+/// The paths, or a text or link; `title` is what the other device calls that
+pub fn send(c: &mut Client, paths: Vec<PathBuf>, text: Option<String>, title: &str, want: &str, time: Option<Duration>) -> Result<u8> {
     wait_until_on(c, false)?;
     let peer = find(c, want, time.unwrap_or(LOOK))?;
     let to = word(&peer, "id");
     let id = match text {
-        Some(text) => c.call("SendText", json!([to, text, ""]))?.as_str().unwrap_or_default().into(),
+        Some(text) => c.call("SendText", json!([to, text, title]))?.as_str().unwrap_or_default().into(),
         None => c.send_files(to, paths)?,
     };
     follow(c, &id, word(&peer, "name"))
@@ -353,6 +375,10 @@ mod tests {
         assert_eq!(nobody(&[], ""), "No device nearby");
         assert_eq!(nobody(&[asleep], ""), "No device nearby");
         assert_eq!(nobody(&[device("Anna", "", "phone"), busy], "Otto"), "No device called “Otto” nearby. There is: Anna, Busy (takes no files now)");
+        let mut mute = device("", "", "phone");
+        (mute["resolved"], mute["silent"]) = (false.into(), true.into());
+        assert_eq!(nobody(&[mute.clone()], ""), "No device nearby. One Apple device is near but doesn’t answer. Unlock it, and in AirDrop let everyone send.");
+        assert!(nobody(&[mute.clone(), mute], "").ends_with("2 Apple devices are near but don’t answer. Unlock them, and in AirDrop let everyone send."));
     }
 
     #[test]
@@ -378,6 +404,13 @@ mod tests {
         assert_eq!(summary(&state, |_| (9, 5)), "on, as “Aurora Air”. Receiving: Everyone until 09:05, then Known Devices Only");
         assert_eq!(summary(&json!({"enabled": false, "status": "off", "detail": ""}), |_| (0, 0)), "off");
         assert_eq!(summary(&json!({"enabled": false, "status": "error", "detail": "No radio"}), |_| (0, 0)), "No radio");
+    }
+
+    #[test]
+    fn what_is_worth_waiting_for() {
+        for (status, over) in [("starting", false), ("unavailable", false), ("error", true)] {
+            assert_eq!(failed(&json!({"status": status})), over, "{status}");
+        }
     }
 
     #[test]

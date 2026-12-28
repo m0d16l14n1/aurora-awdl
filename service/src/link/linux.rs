@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use super::{Interface, Mac, State, System, link_local, parse_mac, parse_peers, parse_services, status_number};
+use super::{Interface, Mac, State, System, link_local, parse_mac, parse_peers, parse_services, sessions_in};
 use crate::fds::{self, Alarm};
 use crate::tlv::Heard;
 
@@ -152,7 +152,7 @@ impl System for Ours {
     }
 
     fn sessions(&self) -> Option<u64> {
-        status_number(&read_driver_file("awdl_status"), "starts")
+        sessions_in(&read_driver_file("awdl_status"))
     }
 
     fn report(&self) -> String {

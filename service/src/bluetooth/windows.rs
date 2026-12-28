@@ -93,6 +93,11 @@ impl Listener {
         let other = watcher.clone();
         Going::new("listening", news, move || watcher.Start(), move || other.Stop()).map(Listener)
     }
+
+    /// `Going` sees to that
+    pub fn running(&self) -> bool {
+        true
+    }
 }
 
 fn heard(args: &BluetoothLEAdvertisementReceivedEventArgs) -> windows::core::Result<Vec<ble::Frame>> {
@@ -129,5 +134,9 @@ impl Advertiser {
         })).map_err(told)?;
         let other = publisher.clone();
         Going::new("advertising", news, move || publisher.Start(), move || other.Stop()).map(Advertiser)
+    }
+
+    pub fn running(&self) -> bool {
+        true
     }
 }

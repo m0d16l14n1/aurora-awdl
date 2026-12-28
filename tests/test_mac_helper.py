@@ -1,21 +1,24 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""The macOS helper, without macOS: its pasteboard code against objects that answer the same messages,
-its installer, and what it needs being there. Only a Mac can show that the real ones do."""
+"""The macOS helper, without macOS: its pasteboard code against objects that answer the same messages, how it
+finds computers, its installer, and what it needs being there. Only a Mac can show that the real ones do."""
 
 import ctypes
 import importlib.util
+import os
 from pathlib import Path
+import random
 import re
+import struct
 import subprocess
 import tempfile
 import unittest
 
-from aurora_awdl.clipcopy import HTML, PNG, RTF, TEXT
+from tests.tools import ROOT
 
-ROOT = Path(__file__).resolve().parent.parent
-spec = importlib.util.spec_from_file_location("aurora_clip", ROOT / "mac" / "aurora-clip.py")
+spec = importlib.util.spec_from_file_location("helper", ROOT / "mac" / "aurora-clip.py")
 helper = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(helper)
+HTML, PNG, RTF, TEXT = helper.HTML, helper.PNG, helper.RTF, helper.TEXT
 ID, INT, UINT, STR, BOOL = helper.ID, helper.INT, helper.UINT, helper.STR, helper.BOOL
 
 # selector -> (types of the arguments, type of the answer), from Apple's headers
@@ -175,6 +178,48 @@ class BoardTests(unittest.TestCase):
         self.assertEqual(helper._html(b"<meta CHARSET=utf-8>x"), b"<meta CHARSET=utf-8>x")
 
 
+class FindTests(unittest.TestCase):
+    KIND = "_aurora-clip._tcp.local."
+
+    def packet(self, *records, flags=0x8400, questions=0):
+        """Names after the first are written as pointers to it, which stands in the first record."""
+        out = struct.pack("!6H", 0, flags, questions, 1, 0, len(records) - 1)
+        for name, what, ttl, data in records:
+            out += name + struct.pack("!2HIH", what, 1, ttl, len(data)) + data
+        return out
+
+    def test_an_answer(self):
+        from aurora_clip.mdns import services
+        kind = b"\x0c_Aurora-Clip\x04_tcp\x05local\0"  # at 12
+        name = b"\x05Ab.12\xc0\x0c"  # at 49: kind has 25 bytes and the head of a record 10, in it the PTR's data
+        at = 12 + len(kind) + 10
+        me, host = struct.pack("!H", 0xC000 | at), b"\x04desk\xc0" + bytes([12 + 18])
+        ptr = (kind, 12, 120, name)
+        srv, txt = (me, 33, 120, struct.pack("!3H", 0, 0, 8774) + host), (me, 16, 120, b"\x06pair=1\x07name=\xc3\xa9\x01x\0\x06pair=2")
+        a = (host, 1, 120, bytes([10, 9, 0, 1]))
+        (s,) = services(self.packet(ptr, srv, txt, a), self.KIND)
+        self.assertEqual((s.name, s.port, s.ipv4, s.txt), ("Ab.12", 8774, "10.9.0.1", {"pair": "1", "name": "é", "x": ""}))
+        (s,) = services(self.packet(ptr, srv), self.KIND)
+        self.assertEqual((s.ipv4, s.txt), ("", {}))
+        gone = (me, 33, 0, srv[3])
+        for other in (self.packet(ptr, gone, txt, a), self.packet(ptr, txt, a), self.packet(ptr, srv, flags=0),
+                      self.packet(ptr, srv, questions=9), b"", b"\0" * 12):
+            self.assertEqual(services(other, self.KIND), [])
+        self.assertEqual(services(self.packet(ptr, srv), "_other._tcp.local."), [])
+        whole = self.packet(ptr, srv, txt, a)
+        dice = random.Random(1)
+        for n in range(20000):  # it comes to an end, and does not fall over
+            broken = bytearray(whole[:dice.randrange(len(whole) + 1)])
+            for _ in range(dice.randrange(4) if broken else 0):
+                broken[dice.randrange(len(broken))] = dice.choice((0, 0xC0, 0xFF, dice.randrange(256)))
+            services(bytes(broken), self.KIND)
+        self.assertEqual(services(struct.pack("!6H", 0, 0x8400, 0, 1, 0, 0) + b"\xc0\x0c" + b"\0" * 20, self.KIND), [])
+
+    def test_the_question(self):
+        from aurora_clip.mdns import query
+        self.assertEqual(query(self.KIND).hex(), "000000000001000000000000" + "0c5f6175726f72612d636c6970" "045f746370" "056c6f63616c" "00" "000c" "8001")
+
+
 class InstallTests(unittest.TestCase):
     SCRIPT = ROOT / "mac" / "install.sh"
 
@@ -188,7 +233,7 @@ class InstallTests(unittest.TestCase):
                                         f'echo "$@" >> {tmp}/launchctl'}.items():
             (tools / name).write_text(f"#!/bin/sh\n{text}\n")
             (tools / name).chmod(0o755)
-        return subprocess.run(["bash", *(["-s", "--"] if curl else [str(self.SCRIPT)]), *args], capture_output=True,
+        return subprocess.run([os.environ.get("AWDL_TEST_BASH", "bash"), *(["-s", "--"] if curl else [str(self.SCRIPT)]), *args], capture_output=True,
                               text=True, timeout=30, input=self.SCRIPT.read_text() if curl else "", cwd=tmp,
                               env={"HOME": str(home), "PATH": f"{tools}:/usr/bin:/bin"}), home
 
@@ -219,7 +264,7 @@ class InstallTests(unittest.TestCase):
             res, home = self.run_it(tmp, "--no-pair", curl=get.format(tmp=tmp))
             self.assertEqual((res.returncode, res.stderr), (0, ""))
             lib = home / ".local/share/aurora-clip"
-            for f in ("aurora_awdl/cliplink.py", "mac/aurora-clip.py"):
+            for f in ("mac/aurora_clip/__init__.py", "mac/aurora_clip/mdns.py", "mac/aurora-clip.py"):
                 self.assertEqual((lib / f).read_bytes(), (ROOT / f).read_bytes())
 
     def test_no_connection(self):
@@ -231,6 +276,11 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(list(home.iterdir()), [])
             self.assertFalse((Path(tmp) / "launchctl").exists())
 
+    def test_for_the_bash_of_a_mac(self):
+        """3.2 does not expand {a,b} in an array after "local": all of it is one word there. With such a bash in
+        AWDL_TEST_BASH the other tests here find that too."""
+        self.assertNotRegex(self.SCRIPT.read_text(), r"(?m)^\s*(local|declare|readonly|export)\b.*=\(.*\{")
+
     def test_not_a_mac(self):
         with tempfile.TemporaryDirectory() as tmp:
             res, home = self.run_it(tmp, uname="Linux")
@@ -238,8 +288,8 @@ class InstallTests(unittest.TestCase):
 
     def test_nothing_new_for_an_old_python(self):
         """Python 3.9 has no match, and no X | Y outside of annotations."""
-        for name in re.findall(r"(?:aurora_awdl|mac)/[\w-]+\.py", self.SCRIPT.read_text().split("files=(")[1].split(")")[0]):
-            text = (ROOT / name).read_text()
+        for name in [ROOT / "mac/aurora-clip.py", *(ROOT / "mac/aurora_clip").glob("[!_]*.py")]:
+            text = name.read_text()
             compile(text, name, "exec", dont_inherit=True)
             self.assertIn("from __future__ import annotations", text)
             self.assertIsNone(re.search(r"^\s*match .*:$|slots=True|zip\(.*strict=|except\*", text, re.M), name)

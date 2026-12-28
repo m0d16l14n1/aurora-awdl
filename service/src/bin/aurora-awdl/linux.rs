@@ -3,7 +3,6 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc::channel;
@@ -15,9 +14,11 @@ use awdl_ui_core::client::Teller;
 
 use crate::doctor::{Finding, bad, ok, warn};
 
-/// What is still in Python: AirPlay, the second display and the shared clipboard
-const TOOLS: &str = "/usr/lib/aurora-awdl/tools";
-const TOOL_COMMANDS: [&str; 4] = ["airplay", "clipboard", "display", "handoff"];
+#[path = "clipboard.rs"]
+mod clipboard;
+#[path = "media.rs"]
+mod media;
+
 /// TCP for HTTPS, UDP for HTTP/3
 const PORT: u16 = 8770;
 
@@ -26,7 +27,7 @@ More, each with a --help of its own:
   aurora-awdl airplay                       Send photos and videos to a TV, or receive them
   aurora-awdl clipboard                     Share the clipboard with your other devices
   aurora-awdl display                       Use an iPad as a second display
-  aurora-awdl handoff                       Pass a link on, or see what devices nearby announce
+  aurora-awdl handoff                       Pass links on, share texts between two Linux computers
 ";
 pub const DRIVER_HINT: &str = "Turn AWDL off and on. If that does not help: sudo dmesg | grep -i awdl";
 pub const LOG_HINT: &str = "journalctl -b -u aurora-awdld.service";
@@ -41,34 +42,49 @@ pub fn other_command(args: &[OsString]) -> Option<ExitCode> {
             word => break word,
         }
     };
-    if !TOOL_COMMANDS.contains(&word) {
-        return None;
-    }
-    let e = Command::new(TOOLS).args(args).exec(); // comes back only if it did not work
-    eprintln!("aurora-awdl: {word} is not installed here: {TOOLS}: {}", awdl::Error::from(e));
-    Some(ExitCode::FAILURE)
+    // The last one is for the desktop program, and in no help text
+    matches!(word, "airplay" | "clipboard" | "display" | "handoff" | "session").then(|| media::run(args))
 }
 
-/// Ctrl-C ends what the client waits for. Again: ends us at once. Has to come before any other thread is
-/// started: each gets the mask of the one that starts it.
-pub fn on_interrupt(tell: Teller) {
-    // SAFETY: the set is made by sigemptyset, and lives until after the calls
-    let set = unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        libc::sigaddset(&mut set, libc::SIGINT);
-        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
-        set
-    };
-    let wait = move || {
+/// Signals that come to `wait` and no longer end us. Has to come before any other thread is started: each
+/// gets the mask of the one that starts it.
+pub struct Signals(libc::sigset_t);
+
+impl Signals {
+    pub fn hold(which: &[libc::c_int]) -> Signals {
+        // SAFETY: the set is made by sigemptyset, and lives until after the calls
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            for signal in which {
+                libc::sigaddset(&mut set, *signal);
+            }
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            Signals(set)
+        }
+    }
+
+    pub fn wait(&self) {
         let mut signal = 0;
         // SAFETY: as above
-        while unsafe { libc::sigwait(&set, &mut signal) } != 0 {}
-    };
+        while unsafe { libc::sigwait(&self.0, &mut signal) } != 0 {}
+    }
+
+    /// The same, but no longer than that. True if one came.
+    pub fn wait_for(&self, time: Duration) -> bool {
+        let time = libc::timespec { tv_sec: time.as_secs() as _, tv_nsec: time.subsec_nanos() as _ };
+        // SAFETY: as above; it wants no details of the signal
+        unsafe { libc::sigtimedwait(&self.0, std::ptr::null_mut(), &time) > 0 }
+    }
+}
+
+/// Ctrl-C ends what the client waits for. Again: ends us at once.
+pub fn on_interrupt(tell: Teller) {
+    let signals = Signals::hold(&[libc::SIGINT]);
     std::thread::spawn(move || {
-        wait();
+        signals.wait();
         tell.interrupt();
-        wait();
+        signals.wait();
         std::process::exit(130);
     });
 }
@@ -276,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn commands_in_python() {
+    fn commands_of_their_own() {
         let to = |line: &str| other_command(&line.split_whitespace().map(OsString::from).collect::<Vec<_>>()).is_some();
         assert!(!to("send clipboard") && !to("") && !to("-i airplay status"));
     }

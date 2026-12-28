@@ -48,7 +48,7 @@ Column {
             Icon {
                 anchors.centerIn: parent
                 size: 38
-                name: status.page === "problem" || status.page === "retry" ? "problem" : status.page === "off" ? "mark-off" : "mark"
+                name: ["problem", "retry", "refused"].includes(status.page) ? "problem" : status.page === "off" ? "mark-off" : "mark"
                 color: status.page === "wait" ? Theme.accent : status.page === "off" ? Theme.faint : Theme.warn
             }
         }
@@ -79,10 +79,10 @@ Column {
     Btn {
         id: button
         anchors.horizontalCenter: parent.horizontalCenter
-        visible: status.page === "off" || status.page === "retry"
-        enabled: Awdl.main.usable
+        visible: ["off", "retry", "refused"].includes(status.page)
+        enabled: Awdl.main.usable || status.page === "refused"
         look: "primary"
-        text: status.page === "off" ? qsTr("Turn on") : qsTr("Try again")
-        onClicked: Awdl.call("power", {on: true})
+        text: status.page === "off" ? qsTr("Turn on") : status.page === "refused" ? qsTr("Allow…") : qsTr("Try again")
+        onClicked: status.page === "refused" ? Awdl.call("allow") : Awdl.call("power", {on: true})
     }
 }
