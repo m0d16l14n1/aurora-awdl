@@ -23,7 +23,7 @@ const SOON: Duration = Duration::from_secs(10);
 const FORGET: Duration = Duration::from_secs(300);
 /// After a short cure that did not help comes a long one. Later than this it is a new case.
 const SAME_CASE: Duration = Duration::from_secs(600);
-/// After a long one: until the next cure. It doubles each time, up to the second value.
+/// After a long one: until the next cure for the same device. It doubles each time, up to the second value.
 const PAUSE: (Duration, Duration) = (Duration::from_secs(300), Duration::from_secs(3600));
 /// Anyone can make up addresses
 const MAX_ASKERS: usize = 256;
@@ -45,18 +45,27 @@ struct Asker {
     answered: bool,
 }
 
+/// The last cure for the sake of a device
 struct Case {
-    device: Ipv6Addr,
     cure: Cure,
     at: Instant,
+    /// Long ones so far
+    long: u32,
+}
+
+impl Case {
+    /// From a long one until the next cure
+    fn pause(&self) -> Duration {
+        PAUSE.0.saturating_mul(1 << self.long.saturating_sub(1).min(16)).min(PAUSE.1)
+    }
 }
 
 #[derive(Default)]
 pub struct Unheard {
     askers: HashMap<Ipv6Addr, Asker>,
-    last: Option<Case>,
-    /// Long cures since somebody heard us
-    long: u32,
+    /// Each device has its own. If they shared one, a device that hears us well would end the pauses of one at
+    /// the edge of the range, and that one would keep the cure from a device that needs it.
+    cases: HashMap<Ipv6Addr, Case>,
 }
 
 impl Unheard {
@@ -81,25 +90,24 @@ impl Unheard {
             return None;
         }
         self.askers.clear();
-        let cure = match &self.last {
-            Some(c) if c.cure == Cure::Long && now.saturating_duration_since(c.at) < self.pause() => return None,
-            Some(c) if c.cure == Cure::Short && now.saturating_duration_since(c.at) < SAME_CASE => Cure::Long,
+        if self.cases.len() >= MAX_ASKERS && !self.cases.contains_key(&device) {
+            self.cases.clear();
+        }
+        let last = self.cases.get(&device).map(|c| (c, now.saturating_duration_since(c.at)));
+        let cure = match last {
+            Some((c, ago)) if c.cure == Cure::Long && ago < c.pause() => return None,
+            Some((c, ago)) if c.cure == Cure::Short && ago < SAME_CASE => Cure::Long,
             _ => Cure::Short,
         };
-        self.long += u32::from(cure == Cure::Long);
-        self.last = Some(Case { device, cure, at: now });
+        let long = last.map_or(0, |(c, _)| c.long) + u32::from(cure == Cure::Long);
+        self.cases.insert(device, Case { cure, at: now, long });
         Some(cure)
-    }
-
-    fn pause(&self) -> Duration {
-        PAUSE.0.saturating_mul(1 << self.long.saturating_sub(1).min(16)).min(PAUSE.1)
     }
 
     /// This one hears us: it named us, or has connected. If there was a cure for its sake: how long ago.
     pub fn heard(&mut self, device: Ipv6Addr, now: Instant) -> Option<Duration> {
         self.askers.remove(&device);
-        self.long = 0;
-        let case = self.last.take_if(|c| c.device == device)?;
+        let case = self.cases.remove(&device)?;
         Some(now.saturating_duration_since(case.at))
     }
 }
@@ -107,6 +115,7 @@ impl Unheard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::link::SessionWatch;
 
     const PHONE: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
     const OTHER: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
@@ -151,23 +160,51 @@ mod tests {
         assert_eq!(pauses[..4], [5, 10, 20, 40]);
         assert!(pauses[4..].iter().all(|p| *p == 60), "{pauses:?}");
 
-        // Another one hears us: the pauses are short again, but this one is not cured
+        // Another one hears us: that changes nothing for this one
         let last = *long.last().unwrap();
         assert_eq!(u.heard(OTHER, at(last + 100)), None);
-        assert!(asked(&mut u, at(last + 100), &[0.0, 1.0, 2.0]).iter().all(Option::is_none));
-        assert_eq!(asked(&mut u, at(last + 300), &[0.0, 1.0, 2.0])[2], Some(Cure::Short));
+        assert!(asked(&mut u, at(last + 1800), &[0.0, 1.0, 2.0]).iter().all(Option::is_none));
+        // And if another one does not hear us, it does not have to wait
+        let other: Vec<_> = (0..3).map(|t| u.missed(OTHER, at(last + 1900 + t))).collect();
+        assert_eq!(other, [None, None, Some(Cure::Short)]);
+        assert_eq!(asked(&mut u, at(last + 3600), &[0.0, 1.0, 2.0])[2], Some(Cure::Short));
         // Then it does
-        assert_eq!(u.heard(PHONE, at(last + 310)), Some(Duration::from_secs(8)));
-        assert_eq!(u.heard(PHONE, at(last + 311)), None);
-        assert_eq!(asked(&mut u, at(last + 320), &[0.0, 1.0, 2.0])[2], Some(Cure::Short));
+        assert_eq!(u.heard(PHONE, at(last + 3610)), Some(Duration::from_secs(8)));
+        assert_eq!(u.heard(PHONE, at(last + 3611)), None);
+        assert_eq!(asked(&mut u, at(last + 3620), &[0.0, 1.0, 2.0])[2], Some(Cure::Short));
+    }
+
+    /// Four hours with one device that hears us well and one at the edge of the range that never does. Both ask
+    /// every ten seconds, and there is a scan every five minutes.
+    #[test]
+    fn one_at_the_edge_and_one_that_hears_us() {
+        let (start, s) = (Instant::now(), Duration::from_secs);
+        let (mut u, mut w) = (Unheard::default(), SessionWatch::new(s(20), Some(0), s(0)));
+        let (mut out, mut cures) = (0, 0);
+        for t in 0..4 * 3600 {
+            let now = start + s(t);
+            w.look(Some(t / 303), s(0), now);
+            if t % 10 == 0 {
+                u.heard(OTHER, now);
+            }
+            if t % 10 == 5 && !w.is_out() && let Some(cure) = u.missed(PHONE, now) {
+                cures += 1;
+                w.cure(cure == Cure::Long, now);
+            }
+            out += u32::from(w.is_out());
+        }
+        // The scans alone make it 940 s
+        assert!(out < 3600 && cures <= 14, "out for {out} s of 14400, {cures} cures");
     }
 
     #[test]
     fn made_up_addresses() {
-        let mut u = Unheard::default();
+        let (mut u, start) = (Unheard::default(), Instant::now());
         for i in 0..2000 {
-            u.missed(Ipv6Addr::from(i), Instant::now());
+            for t in 0..3 {
+                u.missed(Ipv6Addr::from(i), start + Duration::from_secs(t));
+            }
         }
-        assert!(u.askers.len() <= MAX_ASKERS);
+        assert!(u.askers.len() <= MAX_ASKERS && u.cases.len() <= MAX_ASKERS);
     }
 }
