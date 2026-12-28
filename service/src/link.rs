@@ -109,6 +109,8 @@ pub(crate) trait System: Send + Sync {
 pub struct Link {
     name: String,
     system: Box<dyn System>,
+    /// What the driver did not take of our services
+    owed: Mutex<Option<Vec<u8>>>,
 }
 
 impl Link {
@@ -117,7 +119,7 @@ impl Link {
     }
 
     pub(crate) fn on(name: &str, system: Box<dyn System>) -> Link {
-        Link { name: name.into(), system }
+        Link { name: name.into(), system, owed: Mutex::default() }
     }
 
     pub fn name(&self) -> &str {
@@ -213,9 +215,20 @@ impl Link {
         self.told("name", self.system.set_host(label))
     }
 
-    /// Our services in there (see tlv.rs); none: take them out
+    /// Our services in there (see tlv.rs); none: take them out. If that fails, `settle` tries again.
     pub fn set_services(&self, tlvs: &[u8]) -> bool {
-        self.told("services", self.system.set_services(tlvs))
+        let mut owed = self.owed.hold();
+        let done = self.told("services", self.system.set_services(tlvs));
+        *owed = (!done).then(|| tlvs.into());
+        done
+    }
+
+    /// What it did not take the last time
+    pub fn settle(&self) {
+        let owed = self.owed.hold().clone();
+        if let Some(tlvs) = owed && self.set_services(&tlvs) {
+            log::info!("The driver has taken our services now ({} bytes)", tlvs.len());
+        }
     }
 
     fn told(&self, what: &str, result: io::Result<()>) -> bool {

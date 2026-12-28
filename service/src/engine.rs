@@ -1243,6 +1243,7 @@ impl Engine {
         let mut guard = self.state.hold();
         let s = &mut *guard;
         let Some(on) = s.on.as_ref().filter(|_| !stop.is_set()) else { return };
+        self.link.settle();
         if let Some(window) = &mut s.window {
             match window.watch.look(sessions, slept(), Instant::now()) {
                 Some(Services::TakeOut) => {
