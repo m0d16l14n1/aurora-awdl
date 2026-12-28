@@ -33,6 +33,7 @@ use windows_sys::Win32::System::RemoteDesktop::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken};
 use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, KF_FLAG_CREATE, SHGetKnownFolderPath};
 
+use crate::archive::{disk_space, usable};
 use crate::mover::{self, Moved};
 use crate::util::wide;
 use crate::{Error, Result};
@@ -90,6 +91,15 @@ impl User {
         give(from, &access)?;
         let downloads = token.downloads()?;
         token.act(|| mover::move_all(from, &downloads))
+    }
+
+    /// How many bytes may arrive in this folder of the service's so that they can be moved to the user's Downloads,
+    /// too. None: as many as there is room for in here, since on the same disk nothing is copied.
+    pub fn room(&self, from: &Path) -> Result<Option<u64>> {
+        let disk = |path: &Path| Ok::<_, io::Error>(path.canonicalize()?.components().next().map(|c| c.as_os_str().to_owned()));
+        let token = Token::signed_in(self)?;
+        let (downloads, ours) = (token.downloads()?, disk(from)?);
+        token.act(|| if disk(&downloads)? == ours { Ok(None) } else { Ok(Some(usable(disk_space(&downloads)?))) })?
     }
 }
 

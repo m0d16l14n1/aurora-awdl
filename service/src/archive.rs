@@ -773,6 +773,8 @@ struct Cpio {
     /// Where each folder went, by its name in the archive
     remap: HashMap<String, PathBuf>,
     links: u32,
+    /// The most bytes that can be saved where they go in the end
+    room: u64,
     /// Bytes written since the disk was asked about its free space
     unchecked: u64,
     disk_space: fn(&Path) -> Result<(u64, u64)>,
@@ -793,9 +795,14 @@ impl Extractor {
                 dest, max_total, wrappers, state: State::Header(Vec::new()), mode: 0, mtime: 0, size: 0,
                 newc: false, current: None, complete: false, extracted: 0, files: Vec::new(), made_files: Vec::new(),
                 made_dirs: Vec::new(), dir_times: Vec::new(), remap: HashMap::new(), links: 0,
-                unchecked: 0, disk_space,
+                room: u64::MAX, unchecked: 0, disk_space,
             },
         })
+    }
+
+    /// The files go on to another place, which has room for so many bytes.
+    pub fn set_room(&mut self, bytes: u64) {
+        self.cpio.room = bytes;
     }
 
     pub fn complete(&self) -> bool {
@@ -1140,6 +1147,7 @@ impl Cpio {
 
     /// Is there room for so many bytes more?
     fn check_space(&mut self, size: u64) -> Result<()> {
+        fits(size, self.room.saturating_sub(self.extracted))?;
         self.unchecked += SMALLEST;
         if size < BIG_FILE && self.unchecked < LOOK_AGAIN {
             return Ok(());
@@ -1349,5 +1357,16 @@ mod tests {
         x.feed(&whole[..10 << 20]).unwrap();
         x.cpio.disk_space = |_| Ok((0, 1 << 40));
         full(x.feed(&whole[10 << 20..]));
+    }
+
+    #[test]
+    fn no_more_than_fits_where_it_goes() {
+        let dir = TempDir::new();
+        let mut x = unpack(dir.path());
+        x.set_room(10);
+        x.feed(&file("a", b"123456")).unwrap();
+        x.feed(&file("b", b"1234")).unwrap();
+        x.feed(&file("c", b"")).unwrap();
+        full(x.feed(&file("d", b"1")));
     }
 }

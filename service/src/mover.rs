@@ -104,6 +104,20 @@ fn files(path: &Path) -> io::Result<Vec<(PathBuf, u64)>> {
     Ok(all)
 }
 
+/// How many bytes may arrive beside `sample`, a file of the service's, so that they can be copied into
+/// `downloads`, too. None: as many as there is room for there, since a copy takes none.
+#[cfg(unix)]
+pub fn room(sample: &File, downloads: &Path) -> Result<Option<u64>> {
+    use std::os::unix::fs::MetadataExt;
+    fs::create_dir_all(downloads)?;
+    if clones(sample, downloads) {
+        return Ok(None);
+    }
+    let usable = crate::archive::usable(disk_space(downloads)?);
+    let same_disk = sample.metadata()?.dev() == fs::metadata(downloads)?.dev();
+    Ok(Some(if same_disk { usable / 2 } else { usable })) // there twice until it is copied
+}
+
 /// Does a copy of this file in there share its place on the disk with it? We try, with a file without a name.
 #[cfg(target_os = "linux")]
 fn clones(file: &File, dir: &Path) -> bool {
@@ -286,6 +300,21 @@ mod tests {
         assert_eq!(moved.files, [to.join("z")]);
         assert!(moved.error.is_some());
         assert_eq!(names(&from), [long]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn room_for_what_comes() {
+        let dir = TempDir::new();
+        let path = dir.path().join("sample");
+        fs::write(&path, [7; 4096]).unwrap();
+        let (sample, to) = (File::open(&path).unwrap(), dir.path().join("Downloads"));
+        let room = room(&sample, &to).unwrap();
+        assert!(to.is_dir());
+        assert_eq!(room.is_none(), clones(&sample, &to));
+        assert!(room.is_none_or(|bytes| bytes <= disk_space(&to).unwrap().0 / 2)); // the same disk
+        assert_eq!(names(&to), [""; 0]);
+        assert!(super::room(&sample, &path).is_err());
     }
 
     #[test]

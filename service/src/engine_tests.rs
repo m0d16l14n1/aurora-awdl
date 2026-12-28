@@ -99,7 +99,7 @@ fn air_with(change: impl FnOnce(&mut Options)) -> Air {
     let mut options = Options {
         name: "Air".into(), model: "MacBookAir".into(), port: 0, quic: false, quic_port: 0, quiet_start: Duration::ZERO,
         bluetooth: None, neighbors: false, staging: dir.path().join("in"), certificate: Some(dir.path().join("tls")),
-        known: Some(dir.path().join("known.json")), deliver: None,
+        known: Some(dir.path().join("known.json")), deliver: None, room: None,
         times: Times {
             ask: Duration::from_secs(5), refused_for: Duration::from_secs(5), refused_again: Duration::from_millis(20),
             retry: [100, 100, 30_000].map(Duration::from_millis).into(), link_check: Duration::from_secs(3600),
@@ -691,7 +691,14 @@ fn answers_with(air: &Air, yes: bool) -> std::thread::JoinHandle<()> {
 
 /// One that takes files, and the port it does that on
 fn receiver() -> (Air, u16) {
-    let air = air_with(|o| o.name = "Phone".into());
+    receiver_with(|_| {})
+}
+
+fn receiver_with(change: impl FnOnce(&mut Options)) -> (Air, u16) {
+    let air = air_with(|o| {
+        o.name = "Phone".into();
+        change(o);
+    });
     air.turn_on();
     air.set_receive_mode("everyone", 0).unwrap();
     let port = air.engine.state.hold().on.as_ref().unwrap().https.port();
@@ -721,6 +728,21 @@ fn from_one_to_the_other() {
     wait_until("the link", || !phone.links().is_empty());
     assert_eq!(phone.links(), [("https://example.org/?a=1".into(), true)]);
     assert!(air.send("nobody", air.file()).is_err());
+}
+
+#[test]
+fn more_than_downloads_has_room_for() {
+    let ((phone, port), air) = (receiver_with(|o| o.room = Some(Arc::new(|| Some(299_999)))), air());
+    air.turn_on();
+    let answer = answers_with(&phone, true);
+    let t = air.ended(&air.send_to(port));
+    answer.join().unwrap();
+    assert_eq!(t["state"], "failed");
+    assert_eq!(t["error"], "The other device has not enough free space");
+    let got = phone.ended(phone.last()["id"].as_str().unwrap());
+    assert_eq!(got["state"], "failed");
+    assert!(got["error"].as_str().unwrap().starts_with("not enough disk space"), "{got}");
+    assert_eq!(std::fs::read_dir(&phone.options.staging).unwrap().count(), 0);
 }
 
 #[test]

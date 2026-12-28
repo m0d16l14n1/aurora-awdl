@@ -71,6 +71,8 @@ const ROUND: Duration = Duration::from_millis(500);
 pub type Tell = Box<dyn Fn(&'static str, Vec<Value>) + Send + Sync>;
 /// Moves the files of a transfer to where their owner wants them
 pub type Deliver = Arc<dyn Fn(&str, &[PathBuf]) -> Moved + Send + Sync>;
+/// How many bytes there is room for where `Deliver` moves them; None if it takes none
+pub type Room = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
 pub struct Options {
     /// The name others see
@@ -95,6 +97,7 @@ pub struct Options {
     pub known: Option<PathBuf>,
     /// Else the files stay in `staging`
     pub deliver: Option<Deliver>,
+    pub room: Option<Room>,
     pub times: Times,
 }
 
@@ -1395,6 +1398,10 @@ impl Receiver for Engine {
 
     fn grants(&self) -> &UploadGrants {
         &self.grants
+    }
+
+    fn room(&self) -> Option<u64> {
+        self.options.room.as_ref()?()
     }
 
     fn started(&self, up: Started) {

@@ -2,9 +2,11 @@
 //! A user is a number here, and the moving is done by a child process that has become that user.
 
 use std::ffi::{CStr, CString, OsStr, OsString};
+use std::fs::File;
 use std::io;
+use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{MetadataExt, lchown};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, lchown};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,8 +16,10 @@ use serde_json::Value;
 use crate::mover::{self, Moved};
 use crate::{Error, Result};
 
-/// The service's first argument when it is that child process
+/// The service's first argument when it is that child process: move what is in a folder,
 const MOVE: &str = "--move-to-downloads";
+/// or say how much there is room for. The standard input is a file on the disk that things would come from.
+const ROOM: &str = "--room-in-downloads";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct User(u32);
@@ -52,6 +56,14 @@ impl User {
         Ok(Moved::from_json(&self.child(&account, MOVE, Some(from), Stdio::null())?))
     }
 
+    /// How many bytes may arrive in this folder of the service's so that they can be moved to the user's Downloads,
+    /// too. None: as many as there is room for in here.
+    pub fn room(&self, from: &Path) -> Result<Option<u64>> {
+        let sample = File::options().read(true).write(true).custom_flags(libc::O_TMPFILE).mode(0o600).open(from)?;
+        sample.write_all_at(&[7; 4096], 0)?;
+        Ok(self.child(&account(self.0)?, ROOM, None, sample.into())?.as_u64())
+    }
+
     /// Do one of our jobs as this user; returns what it said.
     fn child(&self, account: &Account, job: &str, arg: Option<&Path>, input: Stdio) -> Result<Value> {
         let groups = groups(account);
@@ -81,6 +93,7 @@ pub fn as_user(args: &[String]) -> Option<Result<()>> {
     let (job, rest) = args.split_first()?;
     let answer = match (job.as_str(), rest) {
         (MOVE, [from]) => downloads_of_user().map(|to| mover::move_all(Path::new(from), &to).to_json()),
+        (ROOM, []) => downloads_of_user().and_then(|to| Ok(mover::room(&io::stdin().as_fd().try_clone_to_owned()?.into(), &to)?.into())),
         _ => return None,
     };
     Some(answer.map(|answer| println!("{answer}")))

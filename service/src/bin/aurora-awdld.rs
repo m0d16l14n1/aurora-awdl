@@ -95,7 +95,7 @@ impl Setup {
         Options {
             name: self.name.clone().unwrap_or_else(system::computer_name), model: self.model.clone(), port: self.port, quic: self.quic,
             quic_port: self.quic_port, quiet_start: self.quiet_start, bluetooth: self.ble.then_some(0), neighbors: self.neighbors,
-            staging: PathBuf::new(), certificate: None, known: None, deliver: None, times: Default::default(), // the service says where
+            staging: PathBuf::new(), certificate: None, known: None, deliver: None, room: None, times: Default::default(), // the service says where
         }
     }
 }

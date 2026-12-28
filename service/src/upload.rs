@@ -65,6 +65,10 @@ pub trait Receiver: Send + Sync {
     fn keep_failed_dir(&self) -> Option<PathBuf> {
         None
     }
+    /// The most bytes there is room for where the files go in the end. None: `dir` alone counts.
+    fn room(&self) -> Option<u64> {
+        None
+    }
     fn started(&self, _: Started) {}
     fn progress(&self, _id: &str, _remote: &str, _done: u64, _total: u64) {}
     /// The files are whole and yours. False: they could not be handed over.
@@ -171,7 +175,10 @@ impl IncomingUpload {
         let id = format!("{id_prefix}{}", token_hex(6));
         let part = to.dir().join(format!("{PART_PREFIX}{id}"));
         let (max, wrappers) = grant.as_ref().map_or((MAX_EXTRACT, HashSet::new()), |g| (g.max_bytes, g.wrapper_dirs.clone()));
-        let extractor = Extractor::new(&part, headers.text("Content-Encoding"), max, wrappers)?;
+        let mut extractor = Extractor::new(&part, headers.text("Content-Encoding"), max, wrappers)?;
+        if let Some(room) = to.room() {
+            extractor.set_room(room);
+        }
         let up = IncomingUpload {
             total: headers.text("TotalBytes").trim().parse().unwrap_or(0),
             sample_max: if to.keep_failed_dir().is_some() { KEEP_BYTES } else { 32 },

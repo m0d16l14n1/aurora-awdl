@@ -86,8 +86,9 @@ impl Service {
 
         let kept: Arc<Mutex<Kept>> = Arc::default();
         let boxes = Arc::new(Boxes { incoming: incoming.clone(), kept: kept.clone(), known: Mutex::default(), take });
-        let saving = boxes.clone();
+        let (saving, looking) = (boxes.clone(), boxes.clone());
         options.deliver = Some(Arc::new(move |transfer, files| saving.deliver(transfer, files)));
+        options.room = Some(Arc::new(move || looking.room()));
         options.staging = incoming;
         options.certificate = Some(dir.join("tls"));
         options.known = Some(dir.join("trusted.json"));
@@ -335,6 +336,13 @@ impl Boxes {
         self.kept.hold().owner.clone()
     }
 
+    fn room(&self) -> Option<u64> {
+        self.owner()?.room(&self.incoming).unwrap_or_else(|e| {
+            log::warn!("How much room there is for files is not known: {e}");
+            None
+        })
+    }
+
     fn deliver(self: &Arc<Self>, transfer: &str, files: &[PathBuf]) -> Moved {
         let Some(owner) = self.owner() else { return files.to_vec().into() }; // nobody at a desktop: they stay
         let taking = {
@@ -471,7 +479,7 @@ mod tests {
         fs::write(dir.join("state.json"), json!({"owner": somebody()}).to_string()).unwrap();
         let options = Options {
             name: "PC".into(), model: "PC".into(), port: 0, quic: false, quic_port: 0, quiet_start: Duration::ZERO, bluetooth: None, neighbors: false,
-            staging: PathBuf::new(), certificate: None, known: None, deliver: None, times: Default::default(),
+            staging: PathBuf::new(), certificate: None, known: None, deliver: None, room: None, times: Default::default(),
         };
         Service::with(Link::new("no-such-one"), options, dir, Box::new(|_, _| {}), |_, from| {
             let to = from.ancestors().nth(2).unwrap().join("Downloads");
