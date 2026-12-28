@@ -23,7 +23,7 @@ Item {
         id: newThumb
         Rectangle {
             width: 60; height: 60; color: "#0000ff"
-            Thumb { objectName: "thumb"; anchors.fill: parent; corner: 20; picture: "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60'><rect width='60' height='60' fill='red'/></svg>" }
+            Thumb { objectName: "thumb"; anchors.fill: parent; corner: 20; picture: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAICAIAAABsw6g0AAAAGElEQVR42mNg+M+AFeEQZiBZYtSgkWAQAHPOv0HONq5iAAAAAElFTkSuQmCC" }
         }
     }
     SignalSpy { id: toasts; target: Awdl; signalName: "toast" }
@@ -68,11 +68,13 @@ Item {
             verify(place > 0);
             compare(picker.children[0].children[0].x, place * 100 + 3);
         }
-        // These tests run without a graphics chip: no round corners then, but the picture is there
+        // Round corners also without a graphics chip, as these tests run
         function test_0_pictureOfAFile() {
             const box = createTemporaryObject(newThumb, root);
             tryVerify(() => findChild(box, "thumb").pictured);
             tryVerify(() => Qt.colorEqual(grabImage(box).pixel(30, 30), "#ff0000"));
+            verify(Qt.colorEqual(grabImage(box).pixel(8, 30), "#ff0000"), "the sides are cut off, not squeezed in");
+            verify(Qt.colorEqual(grabImage(box).pixel(1, 1), "#0000ff"), "the corner is round");
         }
 
         function test_1_whatIsThere() {

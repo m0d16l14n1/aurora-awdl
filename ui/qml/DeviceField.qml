@@ -3,7 +3,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Shapes
 
-// The devices nearby, over the program's own sign: this computer is the dot
+// The devices nearby, with rings around this computer like those on water
 Item {
     id: field
     property bool moving: true // false while nobody can see it
@@ -13,55 +13,55 @@ Item {
     readonly property int columns: Math.max(1, Math.ceil(count / rows)) // 5 are 3 and 2, not 4 and 1
     readonly property real tileWidth: Math.min(124, (width - 8) / columns)
     readonly property real tileHeight: 126
+    readonly property real below: count > 0 ? 0 : words.y + words.height + 8 // the rings are below the words
 
-    implicitHeight: count > 0 ? rows * tileHeight + 26 : 250
+    implicitHeight: count > 0 ? rows * tileHeight + 16 : 262
+    clip: true
 
     Repeater {
         model: 4
         Shape {
-            id: arc
+            id: ring
             required property int index
-            readonly property real reach: Math.min(field.width * 0.6, field.height - (field.count > 0 ? 8 : words.y + words.height + 26))
-            readonly property real r: reach * (0.31 + index * 0.23)
-            readonly property real calm: field.count > 0 ? 0.08 : 0.24 - index * 0.045 // names stand on them
+            readonly property real reach: field.count > 0 ? Math.max(field.width, field.height) * 0.62 : (field.height - field.below) / 2 - 4
+            readonly property real r: reach * (0.34 + index * 0.22)
+            readonly property real calm: field.count > 0 ? 0.08 - index * 0.015 : 0.24 - index * 0.045 // names stand on them
             property real light: calm
             anchors.fill: parent
             preferredRendererType: Shape.CurveRenderer
             ShapePath {
-                strokeWidth: 2.5
-                strokeColor: Theme.tint(Theme.modeColor(Awdl.main.mode), arc.light)
+                strokeWidth: 2
+                strokeColor: Theme.tint(Theme.modeColor(Awdl.main.mode), ring.light)
                 fillColor: "transparent"
-                capStyle: ShapePath.RoundCap
                 PathAngleArc {
                     centerX: field.width / 2
-                    centerY: field.height - 12
-                    radiusX: arc.r
-                    radiusY: arc.r
-                    startAngle: -145
-                    sweepAngle: 110
+                    centerY: (field.height + field.below) / 2
+                    radiusX: ring.r
+                    radiusY: ring.r
+                    startAngle: 0
+                    sweepAngle: 360
                 }
             }
-            // While nobody is there, the arcs light up one after the other: it is looking
+            // While nobody is there, the rings light up one after the other: it is looking
             SequentialAnimation on light {
                 running: field.moving && field.visible && field.count === 0 && !Shell.still
                 loops: Animation.Infinite
                 alwaysRunToEnd: true
-                onStopped: arc.light = Qt.binding(() => arc.calm)
-                PauseAnimation { duration: arc.index * 220 }
-                NumberAnimation { to: 0.7 - arc.index * 0.1; duration: 380; easing.type: Easing.OutQuad }
-                NumberAnimation { to: arc.calm; duration: 1100; easing.type: Easing.InOutQuad }
-                PauseAnimation { duration: 1300 - arc.index * 220 }
+                onStopped: ring.light = Qt.binding(() => ring.calm)
+                PauseAnimation { duration: ring.index * 220 }
+                NumberAnimation { to: 0.7 - ring.index * 0.1; duration: 380; easing.type: Easing.OutQuad }
+                NumberAnimation { to: ring.calm; duration: 1100; easing.type: Easing.InOutQuad }
+                PauseAnimation { duration: 1300 - ring.index * 220 }
             }
         }
     }
-    Rectangle {
-        x: field.width / 2 - 6
-        y: field.height - 18
-        width: 12
-        height: 12
-        radius: 6
+    Icon {
+        visible: field.count === 0
+        anchors.horizontalCenter: parent.horizontalCenter
+        y: (field.height + field.below - height) / 2
+        size: 30
+        name: "mark"
         color: Theme.modeColor(Awdl.main.mode)
-        opacity: field.count > 0 ? 0.3 : 0.75
     }
 
     Repeater {
@@ -74,7 +74,7 @@ Item {
             width: field.tileWidth
             height: field.tileHeight
             x: field.width / 2 + (index % field.columns - inRow / 2) * width
-            y: Math.max(8, (field.height - 18 - field.rows * height) / 2) + row * height
+            y: Math.max(8, (field.height - field.rows * height) / 2) + row * height
             // Only once it is there: a new one appears in its place
             property bool settled: false
             Behavior on x { enabled: tile.settled; NumberAnimation { duration: Theme.calm; easing.type: Easing.OutCubic } }
