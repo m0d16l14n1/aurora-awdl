@@ -49,6 +49,8 @@ const BATCH_FORGET: u32 = 42;
 const ASYNC_READ: u32 = 1 << 0;
 const PARALLEL_DIROPS: u32 = 1 << 18;
 const KEEP_CACHE: u32 = 1 << 1;
+/// Closing a file waits for no answer: there is nothing to write. Kernels before 5.18 do not know this.
+const NO_FLUSH: u32 = 1 << 5;
 /// Seconds the kernel may keep names and sizes: nothing here changes
 const VALID: u64 = 3600;
 const MAX_READ: u32 = 128 << 10;
@@ -411,7 +413,7 @@ impl Files {
                 tree.last_file += 1;
                 let number = tree.last_file;
                 tree.files.insert(number, to);
-                Ok(Answer::default().u64(&[number]).u32(&[KEEP_CACHE, 0]).0)
+                Ok(Answer::default().u64(&[number]).u32(&[KEEP_CACHE | NO_FLUSH, 0]).0)
             }
             RELEASE => {
                 self.tree.hold().files.remove(&q.u64(0));
@@ -625,6 +627,7 @@ mod tests {
     use crate::clip::wait_for;
     use crate::util::TempDir;
     use std::fs;
+    use std::io::Read;
     use std::os::unix::fs::{FileExt, MetadataExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
@@ -884,6 +887,43 @@ mod tests {
         assert!(threads.into_iter().all(|t| t.join().unwrap()), "no whole file from half of it");
         assert!(began.elapsed() < Duration::from_secs(3));
         assert!(!mounted(&path) && !path.exists());
+    }
+
+    /// A child has all that we have open until its program starts, the line to the kernel too, so the end of the mount
+    /// waits for it. As it starts, it closes the files. If that had to wait for our answer, it would for ever.
+    #[test]
+    fn a_child_that_starts_late() {
+        let Some((_dir, mount)) = begin() else { return };
+        let open = fs::File::open(&mount.publish("one", vec![plain("f", b"x")])[0]).unwrap();
+        let connection = libc::minor(open.metadata().unwrap().dev());
+        let (mut here, there) = UnixStream::pair().unwrap();
+        let file = open.as_raw_fd();
+        let child = thread::spawn(move || {
+            let mut late = Command::new("true");
+            // SAFETY: plain system calls. The file is closed in the child only.
+            unsafe {
+                late.pre_exec(move || {
+                    libc::write(there.as_raw_fd(), [0u8].as_ptr().cast(), 1);
+                    libc::usleep(300_000);
+                    libc::close(file);
+                    Ok(())
+                });
+            }
+            late.status().unwrap().success()
+        });
+        here.read_exact(&mut [0]).unwrap();
+        drop(mount);
+        let reading = thread::spawn(move || open.read_at(&mut [0], 0).is_err());
+        let began = Instant::now();
+        while !(child.is_finished() && reading.is_finished()) && began.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let ended = child.is_finished() && reading.is_finished();
+        if !ended {
+            let _ = fs::write(format!("/sys/fs/fuse/connections/{connection}/abort"), "1"); // nothing else ends it
+        }
+        assert!(child.join().unwrap() && reading.join().unwrap());
+        assert!(ended, "they wait for each other");
     }
 
     #[test]
