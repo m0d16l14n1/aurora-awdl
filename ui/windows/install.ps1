@@ -56,7 +56,7 @@ if ($from -ne $place) {
     $new = "$place.new"; $old = "$place.old"
     Clear-Folder $new
     New-Item -ItemType Directory -Force $new | Out-Null
-    Get-ChildItem -LiteralPath $from | Where-Object { $_.Name -notin 'out', 'try.ps1', 'install.cmd' } | Copy-Item -Destination $new -Recurse
+    Get-ChildItem -LiteralPath $from | Where-Object { $_.Name -notin 'out', 'try.ps1', 'try-install.ps1', 'install.cmd' } | Copy-Item -Destination $new -Recurse
     Stop-Program
     Clear-Folder $old
     if (Test-Path -LiteralPath $place) { Again { Rename-Item -LiteralPath $place $old } }

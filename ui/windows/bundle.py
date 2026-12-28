@@ -135,8 +135,10 @@ def main() -> None:
     if shutil.which("icupkg"):
         for f in a.out.glob("libicudt*.dll"):
             shrink_icu(f, a.tools)
-    for name in ("install.cmd", "install.ps1", "try.ps1"):
+    for name in ("install.cmd", "install.ps1", "try.ps1", "try-install.ps1"):
         shutil.copy2(Path(__file__).with_name(name), a.out)
+    if lost := sorted(n for n in system if n.lower().startswith("lib")):
+        raise SystemExit(f"Windows does not have {', '.join(lost)}: name the folder with --dlls")
     if lost := missing(a.tools, a.out):
         raise SystemExit("This would not start on Windows. Missing:\n  " + "\n  ".join(lost))
     size = sum(f.stat().st_size for f in a.out.rglob("*") if f.is_file())
