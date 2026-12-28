@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! The session helper, a program that shares the clipboard and shows the second display
-//! (aurora_awdl/session.py). A line of JSON each way; it ends when its input is closed.
+//! The session helper, a program that shares the clipboard and shows the second display (`aurora-awdl session`).
+//! A line of JSON each way; it ends when its input is closed.
 
 use crate::app::Msg;
 use crate::run::{To, thread};

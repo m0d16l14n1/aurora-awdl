@@ -649,3 +649,22 @@ fn devices_keep_their_place() {
     let names: Vec<&str> = t.parts["peers"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["A", "C", "D"]);
 }
+
+#[test]
+fn a_device_that_cannot_prove_whose_it_is() {
+    let mut t = T::up(json!({}), vec![]);
+    t.tell(Msg::Helper(json!({"t": "clip", "connected": true, "on": true, "paired": []})));
+    let asks = |id: &str| Msg::Helper(json!({"t": "allow", "id": id, "name": "Mia’s\niPhone"}));
+    let told = |t: &T| t.last.iter().find_map(|e| if let Effect::Helper(v) = e { Some(v.clone()) } else { None });
+    t.tell(asks("A:1"));
+    let (key, text) = t.notes()[0].clone();
+    assert!(text.starts_with("“Mia’s iPhone” says"), "{text}");
+    assert_eq!(t.actions(&key), ["yes", "no"]);
+    t.tell(asks("A:1")).tell(asks("B"));
+    assert_eq!(t.parts["clip"]["asking"].as_array().unwrap().len(), 2, "each of them once");
+    t.tell(Msg::Notice { key, action: "yes".into(), token: String::new() });
+    assert_eq!(told(&t), Some(json!({"do": "allow", "id": "A:1", "yes": true})));
+    t.ui("helper", json!({"do": "allow", "id": "B", "yes": false}));
+    assert_eq!(told(&t), Some(json!({"do": "allow", "id": "B", "yes": false})));
+    assert_eq!(t.parts["clip"]["asking"], json!([]));
+}

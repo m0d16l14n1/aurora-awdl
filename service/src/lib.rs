@@ -37,6 +37,8 @@ pub mod quic;
 pub mod serve;
 pub mod service;
 #[cfg(target_os = "linux")]
+pub mod session;
+#[cfg(target_os = "linux")]
 pub mod sidecar;
 pub mod sock;
 #[cfg(all(test, target_os = "linux"))]

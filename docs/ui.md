@@ -13,8 +13,9 @@ parts as a Plasma widget.
  aurora-awdld   the service                        docs/ipc.md
 ```
 
-The core starts `/usr/lib/aurora-awdl/session` on Linux (`aurora_awdl/session.py`), a process for the shared
-clipboard and the second display. Without it the interface works and does not show those two.
+The core starts `aurora-awdl session` on Linux (`service/src/session.rs`; the command beside `aurora-awdl-ui`, or what
+`AURORA_AWDL_SESSION` names), a process for the shared clipboard and the second display. Without it the interface works and
+does not show those two.
 
 Rules that keep it like that:
 
@@ -91,10 +92,11 @@ What a switch shows is what the user chose, at once; if the service refuses, it 
 A JSON object in a line, in both directions. It ends when its input is closed.
 
 To it, by `do`: `hint` (a device nearby copied something), `copy` (`text` or `paths`), `clip` (`on`), `pair_open`, `pair_close`,
-`pair_answer` (`yes`), `unpair` (`id`), `import` (`url`), `forget`, `display` (`on`).
+`pair_answer` (`yes`), `unpair` (`id`), `import` (`url`), `forget`, `allow` (`id`, `yes`), `display` (`on`).
 
-From it, by `t`: `clip` (`on`, `status`, `connected`, `apple`, `paired`), `copied` (`who`, `what`), `notice` (`text`),
-`pair` (`name`, `digits`), `pair_end` (`name`, `why`), `imported` (`what`, `why`), `display` (`state`: `off`, `starting`, `on`; `url`,
+From it, by `t`: `clip` (`on`, `status`, `connected`, `error`, `apple`, `paired`), `copied` (`who`, `what`), `notice` (`text`),
+`pair` (`name`, `digits`), `pair_end` (`name`, `why`), `imported` (`what`, `why`), `allow` (`id`, `name`: an Apple device that
+says it is the user's and cannot prove it; asked once, and the settings show it until there is an answer), `display` (`state`: `off`, `starting`, `on`; `url`,
 `backend`, `error`).
 
 ## Where the popup and the icon go

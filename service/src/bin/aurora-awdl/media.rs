@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! AirPlay, a second display, and links and texts for other computers: the commands that do most of their work themselves,
-//! without the service.
+//! without the service. The shared clipboard is one of them as well, see clipboard.rs.
 
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
@@ -19,7 +19,7 @@ use awdl::{Error, Result, names};
 use awdl_ui_core::client::Stop;
 
 use crate::share::{self, say};
-use crate::system::Signals;
+use super::{Signals, clipboard};
 
 const AIRPLAY: &str = "\
 aurora-awdl airplay: photos and videos on a TV, or from others
@@ -87,13 +87,13 @@ const OPTIONS: [(&str, &str, bool); 23] = [
 
 /// What somebody typed, taken apart
 #[derive(Debug, Default)]
-struct Typed {
-    words: Vec<String>,
-    options: Vec<(&'static str, String)>,
+pub(super) struct Typed {
+    pub(super) words: Vec<String>,
+    pub(super) options: Vec<(&'static str, String)>,
 }
 
 impl Typed {
-    fn read(args: &[OsString]) -> Result<Typed> {
+    pub(super) fn read(args: &[OsString]) -> Result<Typed> {
         let mut out = Typed::default();
         let mut args = args.iter().map(|a| a.to_str().ok_or_else(|| Error::bad(format!("{} is no text", a.display()))));
         while let Some(arg) = args.next() {
@@ -141,12 +141,12 @@ impl Typed {
         Ok(Some(time).filter(|t| !t.is_zero()))
     }
 
-    fn interface(&self) -> &str {
+    pub(super) fn interface(&self) -> &str {
         self.text("--interface").unwrap_or(INTERFACE)
     }
 
     /// The words after the command, if they are as many as it takes, and no options but these
-    fn only<const N: usize>(&self, what: [&str; N], options: &[&str]) -> Result<[&str; N]> {
+    pub(super) fn only<const N: usize>(&self, what: [&str; N], options: &[&str]) -> Result<[&str; N]> {
         let command = self.words[..2].join(" ");
         if let Some((name, _)) = self.options.iter().find(|(n, _)| !options.contains(n) && !["--interface", "--verbose"].contains(n)) {
             return Err(Error::bad(format!("{command} has no option {name}")));
@@ -160,7 +160,7 @@ impl Typed {
 }
 
 /// How it went, with the exit code. The outer error is one in the command line.
-type Done = Result<Result<u8>>;
+pub(super) type Done = Result<Result<u8>>;
 
 /// All of the command line; the first word is one of ours.
 pub fn run(args: &[OsString]) -> ExitCode {
@@ -171,9 +171,11 @@ pub fn run(args: &[OsString]) -> ExitCode {
     let (help, command): (_, fn(&Typed) -> Done) = match typed.words.first().map(String::as_str) {
         Some("handoff") => (HANDOFF, handoff),
         Some("display") => (DISPLAY, display),
+        Some("clipboard") => (clipboard::HELP, clipboard::clipboard),
+        Some("session") => ("aurora-awdl session: what the AWDL app runs for the shared clipboard and the second display", clipboard::session),
         _ => (AIRPLAY, airplay),
     };
-    if typed.has("--help") || typed.words.len() < 2 {
+    if typed.has("--help") || typed.words.len() < 2 && typed.words[..] != ["session"] {
         say(help.trim_end());
         return if typed.has("--help") { ExitCode::SUCCESS } else { ExitCode::from(2) };
     }
@@ -309,7 +311,7 @@ fn handoff(typed: &Typed) -> Done {
             let sent = crate::connect(&Link::new(typed.interface())).and_then(|mut c| share::send(&mut c, Vec::new(), Some(link.into()), title, to, time));
             match sent {
                 Err(Stop::Interrupted) => Ok(130),
-                Err(Stop::Problem(why)) => Err(Error::bad(why)),
+                Err(Stop::Problem(why) | Stop::NotAllowed(why)) => Err(Error::bad(why)),
                 Ok(code) => Ok(code),
             }
         }
@@ -318,7 +320,7 @@ fn handoff(typed: &Typed) -> Done {
             let port = typed.number("--port", handoff::PORT)?;
             let end = Signals::hold(&[libc::SIGINT, libc::SIGTERM]);
             let given = typed.text("--passphrase").map(String::from).or_else(|| std::env::var("AURORA_AWDL_PASSPHRASE").ok());
-            let asked = given.filter(|p| !p.is_empty()).or_else(|| secret("Passphrase (the same on both computers): ", &end));
+            let asked = given.filter(|p| !p.is_empty()).or_else(|| ask("Passphrase (the same on both computers): ", true, &end));
             let Some(passphrase) = asked else { return Ok(Ok(130)) };
             if passphrase.is_empty() {
                 return Ok(Err(Error::bad("handoff daemon needs a passphrase, the same on both computers: everything you copy goes to the \
@@ -352,11 +354,12 @@ fn handoff(typed: &Typed) -> Done {
     })
 }
 
-/// Ask for something that is not to be seen on the screen. Empty if nobody can be asked. None: one of these
-/// signals came first. They are held back until here, or they would leave the terminal without its echo.
-fn secret(question: &str, end: &Signals) -> Option<String> {
+/// Ask the user. Something `hidden` is not seen on the screen, and only a terminal is asked for it; empty if
+/// there is none. None: one of these signals came first. They are held back until here, or they would leave
+/// the terminal without its echo.
+pub(super) fn ask(question: &str, hidden: bool, end: &Signals) -> Option<String> {
     let mut line = String::new();
-    if !std::io::stdin().is_terminal() {
+    if hidden && !std::io::stdin().is_terminal() {
         return Some(line);
     }
     eprint!("{question}");
@@ -364,7 +367,7 @@ fn secret(question: &str, end: &Signals) -> Option<String> {
     // SAFETY: the struct lives here, and is used only if the first call has filled it
     let before = unsafe {
         let mut mode: libc::termios = std::mem::zeroed();
-        (libc::tcgetattr(0, &mut mode) == 0).then(|| {
+        (hidden && libc::tcgetattr(0, &mut mode) == 0).then(|| {
             let hidden = libc::termios { c_lflag: mode.c_lflag & !libc::ECHO, ..mode };
             libc::tcsetattr(0, libc::TCSAFLUSH, &hidden);
             mode
@@ -385,7 +388,9 @@ fn secret(question: &str, end: &Signals) -> Option<String> {
         // SAFETY: as above
         unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, &mode) };
     }
-    eprintln!();
+    if hidden || ended {
+        eprintln!();
+    }
     (!ended).then(|| line.trim_end_matches(['\r', '\n']).into())
 }
 

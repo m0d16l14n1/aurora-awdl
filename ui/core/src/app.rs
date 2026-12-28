@@ -151,6 +151,8 @@ pub struct App {
     choice: Option<Choice>,
     choices: u64,
     clip: Value,
+    /// Apple devices that say they are the user's and cannot prove it: ID and name
+    asking: Vec<(String, String)>,
     display: Value,
     shown: HashMap<&'static str, Value>,
     out: Vec<Effect>,
@@ -223,6 +225,7 @@ impl App {
             choice: None,
             choices: 0,
             clip: Value::Null,
+            asking: vec![],
             display: json!({"state": "off"}),
             shown: HashMap::new(),
             out: vec![],
@@ -802,6 +805,13 @@ impl App {
         }
     }
 
+    /// What the user says to a device that says it is theirs
+    fn allow(&mut self, id: &str, yes: bool) {
+        self.asking.retain(|(asks, _)| asks != id);
+        self.out.push(Effect::Unnotify(format!("allow:{id}")));
+        self.to_helper(json!({"do": "allow", "id": id, "yes": yes}));
+    }
+
     fn handoff(&mut self, item: &Value) {
         let value = s(item, "value").to_string();
         if value.is_empty() || self.role != Role::App {
@@ -833,6 +843,7 @@ impl App {
             ("link", "open") if is_link(id) => self.emit(json!({"t": "open", "url": id, "token": token})),
             ("done", "open" | "folder") => self.open_received(id, action, token),
             ("done", "retry") => self.retry(id),
+            ("allow", "yes" | "no") => self.allow(id, action == "yes"),
             ("refused", "everyone") => self.ui("mode", &json!({"mode": "everyone", "seconds": 600})),
             _ => self.emit(json!({"t": "window", "page": "main", "token": token})),
         }
@@ -898,8 +909,10 @@ impl App {
             "tray" => self.tray_clicked(&id),
             "args" => self.arguments(a),
             "helper" => {
-                if a["do"] == "display" {
-                    self.display = json!({"state": if b(a, "on") { "starting" } else { "off" }});
+                match s(a, "do") {
+                    "display" => self.display = json!({"state": if b(a, "on") { "starting" } else { "off" }}),
+                    "allow" => return self.allow(&id, b(a, "yes")),
+                    _ => {}
                 }
                 self.to_helper(a.clone());
             }
@@ -1102,10 +1115,18 @@ impl App {
                     self.toast(&why);
                 }
             }
+            "allow" => {
+                let (id, name) = (s(&e, "id"), text::plain(s(&e, "name")));
+                self.asking.retain(|(asks, _)| asks != id);
+                self.asking.push((id.into(), name.clone()));
+                let what = format!("“{name}” says it is one of your Apple devices, but can’t prove it. Paste here what is copied there?");
+                self.tell(&format!("allow:{id}"), &what, vec![("yes", "It’s mine"), ("no", "No")]);
+            }
             "imported" if s(&e, "what").is_empty() => self.toast(&format!("Not imported: {}", s(&e, "why"))),
             "imported" => self.toast(&format!("Imported. It works for {}.", s(&e, "what"))),
             "gone" => {
                 self.clip = Value::Null;
+                self.asking.clear();
                 self.display = json!({"state": "off"});
             }
             _ => {}
@@ -1253,7 +1274,8 @@ impl App {
             let line = if !b(c, "on") { "Off" } else if b(d, "online") { "Connected" } else { "Not in reach" };
             json!({"id": d["id"], "name": text::plain(s(d, "name")), "line": line, "online": b(d, "online") && b(c, "on")})
         }).collect();
-        json!({"there": true, "on": b(c, "on"), "line": s(c, "status"), "apple": b(c, "apple"), "paired": paired})
+        let asking: Vec<Value> = self.asking.iter().map(|(id, name)| json!({"id": id, "name": name})).collect();
+        json!({"there": true, "on": b(c, "on"), "line": s(c, "status"), "apple": b(c, "apple"), "paired": paired, "asking": asking})
     }
 
     fn view_peer(&self, p: &Value) -> Value {

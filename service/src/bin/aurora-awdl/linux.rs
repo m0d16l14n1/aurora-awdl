@@ -3,7 +3,6 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc::channel;
@@ -15,12 +14,11 @@ use awdl_ui_core::client::Teller;
 
 use crate::doctor::{Finding, bad, ok, warn};
 
+#[path = "clipboard.rs"]
+mod clipboard;
 #[path = "media.rs"]
 mod media;
 
-/// What is still in Python: the shared clipboard
-const TOOLS: &str = "/usr/lib/aurora-awdl/tools";
-const TOOL_COMMANDS: [&str; 1] = ["clipboard"];
 /// TCP for HTTPS, UDP for HTTP/3
 const PORT: u16 = 8770;
 
@@ -44,15 +42,8 @@ pub fn other_command(args: &[OsString]) -> Option<ExitCode> {
             word => break word,
         }
     };
-    if matches!(word, "airplay" | "display" | "handoff") {
-        return Some(media::run(args));
-    }
-    if !TOOL_COMMANDS.contains(&word) {
-        return None;
-    }
-    let e = Command::new(TOOLS).args(args).exec(); // comes back only if it did not work
-    eprintln!("aurora-awdl: {word} is not installed here: {TOOLS}: {}", awdl::Error::from(e));
-    Some(ExitCode::FAILURE)
+    // The last one is for the desktop program, and in no help text
+    matches!(word, "airplay" | "clipboard" | "display" | "handoff" | "session").then(|| media::run(args))
 }
 
 /// Signals that come to `wait` and no longer end us. Has to come before any other thread is started: each
@@ -301,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn commands_in_python() {
+    fn commands_of_their_own() {
         let to = |line: &str| other_command(&line.split_whitespace().map(OsString::from).collect::<Vec<_>>()).is_some();
         assert!(!to("send clipboard") && !to("") && !to("-i airplay status"));
     }

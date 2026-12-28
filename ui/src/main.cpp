@@ -57,12 +57,16 @@ bool plasmaWidget()
     return panel.open(QIODevice::ReadOnly) && panel.readAll().contains("org.aurora.awdl");
 }
 
-// Shares the clipboard and the display; only where it is installed
+// The command shares the clipboard and the display: the one that is installed beside us
 QJsonArray helperCommand()
 {
+#ifdef Q_OS_LINUX
     const QString own = qEnvironmentVariable("AURORA_AWDL_SESSION");
-    const QString path = own.isEmpty() ? u"/usr/lib/aurora-awdl/session"_s : own;
-    return QFile::exists(path) ? QJsonArray{path} : QJsonArray();
+    const QString path = own.isEmpty() ? QCoreApplication::applicationDirPath() + "/aurora-awdl"_L1 : own;
+    if (QFile::exists(path))
+        return {path, u"session"_s};
+#endif
+    return {};
 }
 
 QString serverName()
