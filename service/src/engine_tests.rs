@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! The engine on the loopback interface, with a radio that does as it is told.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::*;
 use crate::link::{State as LinkState, System};
 use crate::mdns::Listener;
@@ -662,6 +664,43 @@ fn a_device_with_an_odd_name_for_itself() {
     // Our own name is not in the list
     Listener::peer(&**air, &phone(&air.instance, "fe80::9", 1));
     assert_eq!(air.peers().len(), 4);
+}
+
+/// Takes connections and says nothing, as a phone that sleeps; its port, and how many there were
+fn silent() -> (u16, Arc<AtomicUsize>) {
+    let l = std::net::TcpListener::bind("[::1]:0").unwrap();
+    let (port, count) = (l.local_addr().unwrap().port(), Arc::new(AtomicUsize::new(0)));
+    let so_far = count.clone();
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        for link in l.incoming() {
+            kept.push(link);
+            so_far.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    (port, count)
+}
+
+/// A turn of the loop now
+fn round(air: &Air) {
+    air.round(&mut Rounds::default(), &Event::default());
+}
+
+#[test]
+fn devices_that_go_and_come_back() {
+    let (air, (port, asked)) = (air(), silent());
+    air.turn_on();
+    for _ in 0..20 {
+        for i in 0..MAX_RESOLVING {
+            let name = format!("p{i}");
+            air.peer_gone(&name);
+            Listener::peer(&**air, &phone(&name, "::1", port));
+        }
+        round(&air);
+    }
+    wait_until("the questions", || asked.load(Ordering::Relaxed) >= MAX_RESOLVING);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(asked.load(Ordering::Relaxed), MAX_RESOLVING); // as many as may be asked at once
 }
 
 // ------------------------------------------------------------------------------------------------ sending

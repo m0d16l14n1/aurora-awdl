@@ -434,6 +434,8 @@ pub struct Engine {
     bluetooth: Mutex<Option<Bluetooth>>,
     /// Held while AWDL comes up or goes down; taken before `state`, never after
     life: Mutex<()>,
+    /// Each thread that asks a device for its name has one, also when the device has left the list meanwhile
+    asking: Arc<()>,
     state: Mutex<State>,
     saved: Condvar,
 }
@@ -459,7 +461,8 @@ impl Engine {
         let adapter = options.bluetooth;
         let engine = Arc::new_cyclic(|me| Engine {
             me: me.clone(), tell, link, options, instance, quic_instance, sender_id: own_sender_id(), known, grants: UploadGrants::default(),
-            bluetooth: Mutex::default(), life: Mutex::default(), state: Mutex::new(State { name, ..State::default() }), saved: Condvar::new(),
+            bluetooth: Mutex::default(), life: Mutex::default(), asking: Arc::default(),
+            state: Mutex::new(State { name, ..State::default() }), saved: Condvar::new(),
         });
         if let Some(adapter) = adapter {
             *engine.bluetooth.hold() = Some(Bluetooth::start(adapter, Arc::new(Ears(engine.me.clone())))?);
@@ -1189,14 +1192,14 @@ impl Engine {
                 self.tell_transfer(t);
             }
         }
-        let mut room = MAX_RESOLVING.saturating_sub(s.peers.values().filter(|p| p.resolving).count());
-        for p in s.peers.values_mut().filter(|p| !p.resolved && !p.resolving && now >= p.ask_at) {
-            if room == 0 {
-                break;
-            }
-            room -= 1;
-            let id = p.id.clone();
-            p.resolving = self.spawn("awdl-discover", move |me| me.resolve(&id)).is_ok();
+        let room = (MAX_RESOLVING + 1).saturating_sub(Arc::strong_count(&self.asking));
+        for p in s.peers.values_mut().filter(|p| !p.resolved && !p.resolving && now >= p.ask_at).take(room) {
+            let (id, one) = (p.id.clone(), self.asking.clone());
+            let ask = move |me: &Engine| {
+                me.resolve(&id);
+                drop(one);
+            };
+            p.resolving = self.spawn("awdl-discover", ask).is_ok();
         }
         let browsing = s.browsers > 0;
         let sending = |t: &Transfer| matches!(t.stage, Stage::Sending | Stage::Receiving) && t.accepted.is_none();
