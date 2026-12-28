@@ -20,6 +20,7 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -456,6 +457,10 @@ struct Ours {
     changed: Box<dyn Fn(&Selection) + Send + Sync>,
     lost: Box<dyn Fn() + Send + Sync>,
     line: Mutex<Option<Arc<Line>>>,
+    /// One at a time: a second connection would tell everything twice
+    starting: Mutex<()>,
+    /// So that `start` notices a `stop` that came while it waited for the desktop
+    stops: AtomicU64,
     /// Goes on over all connections, so that a selection of an earlier one is not taken for one of this
     serials: AtomicU64,
 }
@@ -468,15 +473,18 @@ impl Clipboard {
     /// a thread of its own, so it may read the content; what is copied meanwhile waits, and only the last of
     /// it is reported. `lost` is called when the connection breaks, not after `stop`.
     pub fn new(changed: impl Fn(&Selection) + Send + Sync + 'static, lost: impl Fn() + Send + Sync + 'static) -> Clipboard {
-        Clipboard(Arc::new(Ours { changed: Box::new(changed), lost: Box::new(lost), line: Mutex::default(), serials: AtomicU64::new(0) }))
+        Clipboard(Arc::new(Ours { changed: Box::new(changed), lost: Box::new(lost), line: Mutex::default(), starting: Mutex::default(), stops: AtomicU64::new(0), serials: AtomicU64::new(0) }))
     }
 
-    /// Connect to the desktop of this session, if there is no connection. The error is for the user.
+    /// Connect to the desktop of this session, if there is no connection. The error is for the user. It also
+    /// fails if there is a `stop` before it is done.
     pub fn start(&self) -> Result<()> {
         self.start_at(&socket_path())
     }
 
     pub fn start_at(&self, path: &Path) -> Result<()> {
+        let stops = self.0.stops.load(Ordering::Acquire);
+        let _one = self.0.starting.hold();
         if self.connected() {
             return Ok(());
         }
@@ -500,14 +508,25 @@ impl Clipboard {
         let (ours, on) = (self.0.clone(), line.clone());
         let ready = line.set_up().and_then(|()| Ok(thread::Builder::new().name("clip-change".into()).spawn(move || {
             while let Some(selection) = on.next() {
-                (ours.changed)(&selection);
+                // Whatever goes wrong with one, the next one is told again
+                if catch_unwind(AssertUnwindSafe(|| (ours.changed)(&selection))).is_err() {
+                    log::error!("handling what was copied failed");
+                }
             }
         })?));
         if let Err(e) = ready {
             line.end();
             return Err(e);
         }
-        *self.0.line.hold() = Some(line.clone());
+        {
+            let mut now = self.0.line.hold();
+            if self.0.stops.load(Ordering::Acquire) != stops {
+                drop(now);
+                line.end();
+                return Err(gone());
+            }
+            *now = Some(line.clone());
+        }
         if line.state.hold().over {
             self.0.line.hold().take_if(|l| Arc::ptr_eq(l, &line));
             return Err(gone());
@@ -517,7 +536,11 @@ impl Clipboard {
 
     /// Disconnect. What we had put on the clipboard is gone from it then.
     pub fn stop(&self) {
-        let line = self.0.line.hold().take();
+        let line = {
+            let mut now = self.0.line.hold();
+            self.0.stops.fetch_add(1, Ordering::Release);
+            now.take()
+        };
         if let Some(line) = line {
             line.end();
         }
@@ -689,6 +712,89 @@ mod tests {
         c.start_at(&kwin.socket()).unwrap();
         drop(kwin);
         wait_for("end", || lost.load(Ordering::Relaxed) == 1 && !c.connected());
+    }
+
+    /// Just enough of a compositor to connect to: it answers the first `answers` questions at once, and after
+    /// that one for each `more`. After the second it tells of something copied for each `copy`.
+    fn desktop(path: &Path, answers: usize, more: std::sync::mpsc::Receiver<bool>) -> thread::JoinHandle<()> {
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+        thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let say = |id: u32, event: u32, args: Request| {
+                let head = [id, (8 + args.0.len() as u32) << 16 | event].map(u32::to_ne_bytes).concat();
+                let _ = (&sock).write_all(&[head, args.0].concat());
+            };
+            let (mut asked, mut device, mut offer) = (0, 0, 0xff00_0000);
+            let mut head = [0; 8];
+            while (&sock).read_exact(&mut head).is_ok() {
+                let [id, word] = [&head[..4], &head[4..]].map(|n| u32::from_ne_bytes(n.try_into().unwrap()));
+                let mut args = vec![0; (word >> 16) as usize - 8];
+                (&sock).read_exact(&mut args).unwrap();
+                let first = args.first_chunk().map_or(0, |n| u32::from_ne_bytes(*n));
+                match (id, word & 0xffff) {
+                    (DISPLAY, 1) => for (n, name) in [MANAGERS[0], "wl_seat"].iter().enumerate() {
+                        say(first, 0, Request::default().number(n as u32 + 1).text(name).number(1));
+                    },
+                    (DISPLAY, _) => {
+                        asked += 1;
+                        if asked > answers && more.recv().is_err() {
+                            return;
+                        }
+                        say(first, 0, Request::default().number(0));
+                        say(DISPLAY, 1, Request::default().number(first));
+                    }
+                    // The manager gives us the device
+                    (_, 1) if args.len() == 8 => device = first,
+                    _ => {}
+                }
+                while asked == 2 && let Ok(true) = more.recv() {
+                    offer += 1;
+                    say(device, 0, Request::default().number(offer));
+                    say(offer, 0, Request::default().text(&format!("x/{offer}")));
+                    say(device, 1, Request::default().number(offer));
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn stopped_while_it_starts() {
+        let dir = TempDir::new();
+        let path = dir.path().join("desktop");
+        let (go, more) = std::sync::mpsc::channel();
+        let far = desktop(&path, 1, more);
+        let c = Clipboard::new(|_| {}, || panic!("it was us who stopped"));
+        thread::scope(|scope| {
+            let start = scope.spawn(|| c.start_at(&path));
+            thread::sleep(Duration::from_millis(200));
+            assert!(!start.is_finished());
+            c.stop();
+            go.send(true).unwrap();
+            drop(go);
+            assert!(start.join().unwrap().is_err());
+        });
+        assert!(!c.connected());
+        far.join().unwrap();
+    }
+
+    #[test]
+    fn a_change_that_makes_us_stumble() {
+        let dir = TempDir::new();
+        let path = dir.path().join("desktop");
+        let (copy, more) = std::sync::mpsc::channel();
+        let far = desktop(&path, 2, more);
+        let seen = Arc::new(AtomicU32::new(0));
+        let count = seen.clone();
+        let c = Clipboard::new(move |_| assert!(count.fetch_add(1, Ordering::Relaxed) > 0, "as meant"), || {});
+        // Two at once are one connection: the desktop here takes no other
+        thread::scope(|scope| (0..2).for_each(|_| { scope.spawn(|| c.start_at(&path).unwrap()); }));
+        for n in 1..=2 {
+            copy.send(true).unwrap();
+            wait_for("report", || seen.load(Ordering::Relaxed) == n);
+        }
+        drop(copy);
+        c.stop();
+        far.join().unwrap();
     }
 
     #[test]
