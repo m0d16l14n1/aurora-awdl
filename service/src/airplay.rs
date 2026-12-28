@@ -204,6 +204,9 @@ fn unescape(text: &str) -> String {
         } else if let Some(code) = after.get(..3).filter(|d| d.iter().all(u8::is_ascii_digit)) {
             out.push(code.iter().fold(0u32, |n, d| n * 10 + u32::from(d - b'0')) as u8);
             rest = &after[3..];
+        } else if let [special, after @ ..] = after {
+            out.push(*special); // one more backslash, too
+            rest = after;
         }
     }
     String::from_utf8_lossy(&out).into()
@@ -748,13 +751,13 @@ mod tests {
     #[test]
     fn what_avahi_found() {
         let text = "+;wlan0;IPv4;x;_airplay._tcp;local\n\
-                    =;wlan0;IPv4;Caf\\195\\169\\032TV\\.;_airplay._tcp;local;tv.local;192.0.2.7;7000;\"deviceid=AA\" \"model=TV\" \"a;b=c\"\n\
+                    =;wlan0;IPv4;Caf\\195\\169\\032TV\\.\\\\1;_airplay._tcp;local;tv.local;192.0.2.7;7000;\"deviceid=AA\" \"model=TV\" \"a;b=c\"\n\
                     =;eth0;IPv6;x;_airplay._tcp;local;tv.local;fe80::7;7000;\"deviceid=AA\"\n\
                     =;eth0;IPv6;x;_airplay._tcp;local;tv.local;fe80::7;port;\"deviceid=AB\"\n";
         let found = from_avahi(text);
         assert_eq!(found.len(), 1);
         let t = &found[0];
-        assert_eq!((&*t.name, t.ipv4, t.model(), t.id(), &*t.to_string()), ("Café TV.", "192.0.2.7".parse().ok(), "TV", "AA", "[fe80::7%eth0]:7000"));
+        assert_eq!((&*t.name, t.ipv4, t.model(), t.id(), &*t.to_string()), ("Café TV.\\1", "192.0.2.7".parse().ok(), "TV", "AA", "[fe80::7%eth0]:7000"));
         assert!(t.answers_to("café") && t.answers_to("192.0.2.7") && t.answers_to("fe80::7%eth0") && !t.answers_to("192.0.2.70"));
     }
 
