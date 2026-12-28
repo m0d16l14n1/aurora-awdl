@@ -86,7 +86,7 @@ impl Drop for Core {
     }
 }
 
-fn service(kind: &str, options: &Value, to: &To) -> Box<dyn Service> {
+pub(crate) fn service(kind: &str, options: &Value, to: &To) -> Box<dyn Service> {
     match kind {
         "demo" => Box::new(crate::demo::Demo::start(options["scene"].as_str().unwrap_or(""), to.clone())),
         #[cfg(target_os = "linux")]

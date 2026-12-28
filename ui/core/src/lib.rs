@@ -6,8 +6,9 @@
 
 pub mod app;
 #[cfg(target_os = "linux")]
-mod bus;
-mod clock;
+pub mod bus;
+pub mod client;
+pub mod clock;
 mod demo;
 #[cfg(target_os = "linux")]
 mod desk;

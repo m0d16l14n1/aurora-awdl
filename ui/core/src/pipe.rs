@@ -26,9 +26,12 @@ fn connect(path: &str) -> io::Result<Box<dyn Stream>> {
     return Ok(Box::new(std::os::unix::net::UnixStream::connect(path)?));
     #[cfg(not(unix))]
     {
+        use std::os::windows::fs::OpenOptionsExt;
         const BUSY: i32 = 231; // ERROR_PIPE_BUSY: every instance is taken, the next is being made
+        // Reading and writing, without the right to offer the pipe that GENERIC_WRITE asks for: we don't have it
+        const USE: u32 = 0x12019b;
         for _ in 0..40 {
-            match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+            match std::fs::OpenOptions::new().access_mode(USE).open(path) {
                 Err(e) if e.raw_os_error() == Some(BUSY) => std::thread::sleep(Duration::from_millis(50)),
                 other => return Ok(Box::new(other?)),
             }
