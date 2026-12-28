@@ -2,9 +2,12 @@
 # Shows the interface with made-up devices and keeps pictures and numbers in .\out, in about two minutes. Installs
 # nothing. The pictures are of our own windows and a small edge around them, never of the rest of the desktop.
 #   powershell -ExecutionPolicy Bypass -File try.ps1
+# With -Install it tries install.ps1 instead: install, start as Windows does, update, remove, install. It leaves
+# AWDL installed. Where it already is, it first says whether it came up by itself after the login.
+param([switch]$Install, [string]$Results)
 $ErrorActionPreference = 'Continue'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
-$out = Join-Path $here 'out'
+$out = if ($Results) { $Results } else { Join-Path $here 'out' }
 $exe = Join-Path $here 'AWDL.exe'
 New-Item -ItemType Directory -Force $out | Out-Null
 $env:QT_FORCE_STDERR_LOGGING = '1'
@@ -57,6 +60,15 @@ public static class Desk {
     public static bool Close(int pid) { return PostMessage(Find(pid, null), 0x10, IntPtr.Zero, IntPtr.Zero); }
     // What Windows tells the program after a click on its icon
     public static bool ClickIcon(int pid) { return PostMessage(Find(pid, "TrayIconMessageWindow"), 0x8065, IntPtr.Zero, (IntPtr)0x400); }
+    [StructLayout(LayoutKind.Sequential)] struct Id { public int Size; public IntPtr Window; public int Number; public Guid Guid; }
+    [DllImport("shell32.dll")] static extern int Shell_NotifyIconGetRect(ref Id id, out Box box);
+    // Where its icon is, or the arrow that hides it
+    public static Box Icon(int pid) {
+        Box box = new Box(); Id id = new Id();
+        id.Size = Marshal.SizeOf(typeof(Id)); id.Window = Find(pid, "TrayIconMessageWindow");
+        if (id.Window != IntPtr.Zero) Shell_NotifyIconGetRect(ref id, out box);
+        return box;
+    }
     public static int InFront() { int pid; GetWindowThreadProcessId(GetForegroundWindow(), out pid); return pid; }
 }
 '@
@@ -100,6 +112,8 @@ function Picture($name, $p) {
 function Stop-It($name, $p) {
     if ($p.HasExited) { Bad ("${name}: ended by itself, code 0x{0:X8}" -f $p.ExitCode) } else { $p.Kill(); $p.WaitForExit(3000) | Out-Null }
 }
+
+if ($Install) { . (Join-Path $here 'try-install.ps1'); Say "done, $script:bad things failed"; exit $script:bad }
 
 # 0. One whose popup is closed at once: its memory is looked at in the end, after the 45 s it keeps the window
 $closed = Launch 'closed' @('--demo=main', '--popup'); Start-Sleep 3
