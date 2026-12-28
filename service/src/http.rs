@@ -353,6 +353,9 @@ const MAX_ITEMS: usize = 1000;
 /// A preview has some hundred kilobytes. All that wait for an answer have to fit into one message of the bus.
 const MAX_ICON: usize = 1 << 20;
 
+/// Files in a request: more than anybody shares in one go. Each takes memory until there is an answer.
+pub const MAX_FILES: usize = 40_000;
+
 /// Of a file in a request only what somebody asks for, as it is kept until there is an answer
 fn asked_file(file: &Plist) -> Value {
     let kept = ["FileName", "FileType", "FileBomPath", "FileIsDirectory", "FileSize"].into_iter().filter_map(|key| {
@@ -366,7 +369,11 @@ fn asked_file(file: &Plist) -> Value {
     Value::Object(kept.collect())
 }
 
+/// One request at a time is read: a small one can take a hundred times its size until that is done
+static READING: Mutex<()> = Mutex::new(());
+
 fn read_ask(body: &[u8], remote: &str) -> Result<Offer> {
+    let _alone = READING.hold();
     let req = if body.is_empty() { dict([]) } else { Plist::read(body)? };
     let Plist::Dict(entries) = &req else { return Err(bad_request("not a dictionary")) };
     let word = |key: &str| match req.get(key) {
@@ -377,6 +384,9 @@ fn read_ask(body: &[u8], remote: &str) -> Result<Offer> {
     let name = |key: &str| shown(&word(key), "Unknown", MAX_NAME_CHARS);
     let id = |key: &str| Some(word(key)).filter(|id| id.len() <= MAX_WORD).unwrap_or_default();
     let files: Vec<&Plist> = req.get("Files").map_or(&[][..], Plist::array).iter().filter(|f| matches!(f, Plist::Dict(_))).collect();
+    if files.len() > MAX_FILES {
+        return Err(bad_request("too many files"));
+    }
     let sizes = files.iter().filter_map(|f| if let Some(Plist::Int(n)) = f.get("FileSize") { Some((*n).max(0)) } else { None });
     let icon = [&req].into_iter().chain(files.iter().copied()).filter_map(|p| p.get("FileIcon")?.data()).find(|d| !d.is_empty() && d.len() <= MAX_ICON);
     let offer = Offer {

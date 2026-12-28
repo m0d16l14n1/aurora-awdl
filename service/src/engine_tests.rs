@@ -487,6 +487,9 @@ fn a_request_with_very_many_files() {
     let (shown, asking) = ask(plist::dict([("Items", Plist::Array(vec!["text".into(); 300]))]));
     air.say(true);
     assert_eq!((asking.join().unwrap(), &shown["count"], &air.last()["count"]), (200, &300.into(), &300.into()));
+    // So many that they would fill the memory while the question waits
+    let all = plist::dict([("Files", Plist::Array(vec![plist::dict([("FileName", "a".into())]); http::MAX_FILES + 1]))]);
+    assert_eq!(http::respond(&**air, "/Ask", &all.to_binary(), "fe80::1", &mut || false).0, 400);
 }
 
 #[test]
