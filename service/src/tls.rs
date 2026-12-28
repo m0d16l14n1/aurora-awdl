@@ -327,17 +327,19 @@ impl Tls {
         self.queue(parts)?;
         let mut until = Instant::now() + self.patience;
         loop {
+            let before = self.sent; // reading sends as well
             match self.read(heard, Some(Duration::ZERO)) {
                 Got::Data if enough(heard) => return Ok(false),
                 Got::End => return Ok(false),
                 _ => {}
             }
-            let before = self.sent;
             if self.push()? {
                 return Ok(true);
             }
             if self.sent > before {
                 until = Instant::now() + self.patience;
+            } else if Instant::now() >= until {
+                return Err(self.gave_up()); // it may go on sending for ever without reading
             }
             let stop = &self.stop;
             if !sock::ready(&self.sock, until.saturating_duration_since(Instant::now()), &|| stop.is_set())? {
@@ -402,5 +404,52 @@ mod tests {
         let borrowed = Arc::new(borrowed);
         assert_eq!(shown(borrowed.clone(), client_config().unwrap()).unwrap(), theirs.chain[0]);
         assert!(shown(borrowed, own_cert_config().unwrap()).is_err());
+    }
+
+    /// Somebody who sends all the time and reads a little now and then
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_who_talks_and_listens() {
+        let listener = std::net::TcpListener::bind("[::1]:0").unwrap();
+        let to = listener.local_addr().unwrap();
+        let far = std::thread::spawn(move || {
+            let mut tls = Tls::connect(to, client_config().unwrap(), Arc::default(), Duration::from_secs(5)).unwrap();
+            let mut heard = Vec::new();
+            while heard.len() < 24 << 20 && tls.read(&mut heard, None) == Got::Data {
+                for _ in 0..20 {
+                    let _ = tls.write(&[b"more"]);
+                    std::thread::sleep(Duration::from_micros(500));
+                }
+            }
+            heard.len()
+        });
+        let config = server_config(&Cert::make("own").unwrap()).unwrap();
+        let mut tls = Tls::accept(listener.accept().unwrap().0, config, Arc::default(), Duration::from_secs(5)).unwrap();
+        tls.set_write_timeout(Duration::from_millis(60));
+        assert!(tls.write_while(&[&vec![0; 24 << 20]], &mut Vec::new(), &mut |_| false).unwrap());
+        while tls.read(&mut Vec::new(), None) == Got::Data {}
+        assert_eq!(far.join().unwrap(), 24 << 20);
+    }
+
+    /// Somebody who sends all the time and reads nothing
+    #[test]
+    fn one_who_only_talks() {
+        let listener = std::net::TcpListener::bind("[::1]:0").unwrap();
+        let to = listener.local_addr().unwrap();
+        let far = std::thread::spawn(move || {
+            let mut tls = Tls::connect(to, client_config().unwrap(), Arc::default(), Duration::from_secs(5)).unwrap();
+            while tls.write(&[&[0; 1 << 16]]).is_ok() {}
+        });
+        let config = server_config(&Cert::make("own").unwrap()).unwrap();
+        let mut tls = Tls::accept(listener.accept().unwrap().0, config, Arc::default(), Duration::from_secs(5)).unwrap();
+        tls.set_write_timeout(Duration::from_millis(100));
+        let start = Instant::now();
+        let got = tls.write_while(&[&vec![0; 32 << 20]], &mut Vec::new(), &mut |_| {
+            std::thread::sleep(Duration::from_millis(5)); // so that there is always more
+            start.elapsed().as_secs() >= 2
+        });
+        assert_eq!(got.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        drop(tls);
+        far.join().unwrap();
     }
 }

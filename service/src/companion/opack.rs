@@ -151,43 +151,16 @@ impl Value {
     pub fn decode(data: &[u8]) -> Result<Value> {
         Decoder { rest: data, seen: Vec::new(), known: HashSet::new(), values: MAX_VALUES, bytes: MAX_BYTES }.value(0)
     }
-
-    fn weight(&self) -> Weight {
-        let all = |parts: &mut dyn Iterator<Item = &Value>| {
-            let sum = parts.map(Value::weight).fold(Weight::default(), |a, b| Weight {
-                values: a.values + b.values, bytes: a.bytes + b.bytes, levels: a.levels.max(b.levels),
-            });
-            Weight { values: sum.values + 1, levels: sum.levels + 1, ..sum }
-        };
-        match self {
-            Value::Str(s) => Weight { values: 1, bytes: s.len(), levels: 0 },
-            Value::Data(d) => Weight { values: 1, bytes: d.len(), levels: 0 },
-            Value::List(items) => all(&mut items.iter()),
-            Value::Dict(entries) => all(&mut entries.iter().flat_map(|(k, v)| [k, v])),
-            _ => Weight { values: 1, ..Weight::default() },
-        }
-    }
-
-    /// Equal for equal values, and quick to look up
-    fn print(&self) -> Print {
-        Sha256::digest(self.encode()).into()
-    }
 }
 
+/// Equal for equal values, and quick to look up
 type Print = [u8; 32];
-
-#[derive(Clone, Copy, Default)]
-struct Weight {
-    values: usize,
-    bytes: usize,
-    /// How many levels there are below it
-    levels: usize,
-}
 
 struct Decoder<'a> {
     rest: &'a [u8],
-    /// Every value that took more than one byte, once: later ones may just point at it
-    seen: Vec<(Value, Weight)>,
+    /// Every value that took more than one byte, once: later ones may just point at it. Lists and dictionaries
+    /// are not among them.
+    seen: Vec<Value>,
     known: HashSet<Print>,
     /// How much there may still be
     values: usize,
@@ -220,18 +193,23 @@ impl<'a> Decoder<'a> {
         Ok(end)
     }
 
-    /// Before anything is copied: `depth` is where it goes
-    fn pay(&mut self, w: Weight, depth: usize) -> Result<()> {
-        if depth + w.levels > MAX_DEPTH {
-            return Err(Error::bad("a message with too many levels"));
-        }
-        let left = self.values.checked_sub(w.values).zip(self.bytes.checked_sub(w.bytes));
+    fn pay(&mut self, values: usize, bytes: usize) -> Result<()> {
+        let left = self.values.checked_sub(values).zip(self.bytes.checked_sub(bytes));
         (self.values, self.bytes) = left.ok_or_else(|| Error::bad("a message with too much in it"))?;
         Ok(())
     }
 
+    fn print(&mut self, v: &Value) -> Result<Print> {
+        let raw = v.encode();
+        self.pay(0, raw.len())?;
+        Ok(Sha256::digest(raw).into())
+    }
+
     fn value(&mut self, depth: usize) -> Result<Value> {
-        self.pay(Weight { values: 1, ..Weight::default() }, depth)?;
+        if depth > MAX_DEPTH {
+            return Err(Error::bad("a message with too many levels"));
+        }
+        self.pay(1, 0)?;
         let before = self.rest.len();
         let mark = self.take(1)?[0];
         let low = (mark & 0xf) as usize;
@@ -242,6 +220,7 @@ impl<'a> Decoder<'a> {
             0x04 => Value::Null,
             0x05 => Value::Uuid(self.take(16)?.try_into().unwrap_or_default()),
             0x06 => Value::Int(self.number(8)?), // a date
+            0x07 => Value::Int(u64::MAX), // -1
             0x08..=0x2f => Value::Int(mark as u64 - 8),
             0x30..=0x33 => Value::Int(self.number(1 << low)?),
             0x35 => Value::Float(f32::from_bits(self.number(4)? as u32) as f64),
@@ -250,10 +229,10 @@ impl<'a> Decoder<'a> {
             0x61..=0x64 => text(self.sized(low)?),
             0x70..=0x90 => Value::Data(self.take(mark as usize - 0x70)?.into()),
             0x91..=0x94 => Value::Data(self.sized(1 << (low - 1))?.into()),
-            0xa0..=0xc0 => return self.earlier(mark as u64 - 0xa0, depth),
+            0xa0..=0xc0 => return self.earlier(mark as u64 - 0xa0),
             0xc1..=0xc4 => {
                 let index = self.number(low)?;
-                return self.earlier(index, depth);
+                return self.earlier(index);
             }
             0xd0..=0xdf => {
                 let mut items = Vec::new();
@@ -267,7 +246,7 @@ impl<'a> Decoder<'a> {
                 let mut read = 0;
                 while if low == ENDLESS { !self.at_end()? } else { read < low } {
                     let (key, value) = (self.value(depth + 1)?, self.value(depth + 1)?);
-                    match *places.entry(key.print()).or_insert(entries.len()) {
+                    match *places.entry(self.print(&key)?).or_insert(entries.len()) {
                         at if at < entries.len() => entries[at].1 = value, // the last one counts
                         _ => entries.push((key, value)),
                     }
@@ -277,22 +256,21 @@ impl<'a> Decoder<'a> {
             }
             _ => return Err(Error::bad(format!("a message with an unknown type 0x{mark:02x}"))),
         };
-        if before - self.rest.len() > 1 {
-            let weight = value.weight();
-            self.pay(weight, 0)?;
-            if self.known.insert(value.print()) {
-                self.seen.push((value.clone(), weight));
+        if before - self.rest.len() > 1 && !matches!(value, Value::List(_) | Value::Dict(_)) {
+            let print = self.print(&value)?;
+            if self.known.insert(print) {
+                self.seen.push(value.clone());
             }
         }
         Ok(value)
     }
 
     /// A pointer to nothing is no reason to throw away the rest of the message
-    fn earlier(&mut self, index: u64, depth: usize) -> Result<Value> {
-        let at = usize::try_from(index).ok().filter(|i| *i < self.seen.len());
-        let Some(at) = at else { return Ok(Value::Str(format!("<objref {index}>"))) };
-        self.pay(self.seen[at].1, depth)?;
-        Ok(self.seen[at].0.clone())
+    fn earlier(&mut self, index: u64) -> Result<Value> {
+        let found = usize::try_from(index).ok().and_then(|i| self.seen.get(i)).cloned();
+        let Some(v) = found else { return Ok(Value::Str(format!("<objref {index}>"))) };
+        self.pay(0, v.str().map_or(0, str::len) + v.data().map_or(0, <[u8]>::len))?;
+        Ok(v)
     }
 }
 
@@ -345,27 +323,41 @@ mod tests {
 
     #[test]
     fn a_short_message_cannot_become_a_huge_one() {
-        // Every list has the one before it many times
-        let mut raw = vec![0xdf, 0x43, b'a', b'b', b'c'];
-        for n in 0..30 {
-            raw.extend([0xdd].into_iter().chain([0xa0 + n; 13]));
-        }
-        raw.push(END);
-        assert!(is_quick(&raw).is_err());
-        // The same with one long text
+        // One long text, many times
         let mut raw = vec![0xdf, 0x92];
         raw.extend(60_000u16.to_le_bytes());
         raw.extend(vec![7; 60_000]);
         raw.extend(vec![0xa0; 50_000]);
         raw.push(END);
         assert!(is_quick(&raw).is_err());
-        // Levels count where a value ends up, not where it was written
-        let mut raw = vec![0xdf, 0x41, b'a'];
-        for n in 0..=MAX_DEPTH as u8 {
-            raw.extend([0xd1, 0xc1, n]);
+        // Every list with the one before it many times: nothing can point at a list
+        let mut raw = vec![0xdf, 0x43, b'a', b'b', b'c'];
+        for n in 0..30 {
+            raw.extend([0xdd].into_iter().chain([0xa0 + n; 13]));
         }
         raw.push(END);
-        assert!(is_quick(&raw).is_err());
+        assert!(is_quick(&raw).unwrap().encode().len() < 10_000);
+        let deep = |levels: usize| [vec![0xd1; levels], vec![0x01]].concat();
+        assert!(Value::decode(&deep(MAX_DEPTH)).is_ok() && is_quick(&deep(1 << 20)).is_err());
+        // Names that have the ones before them in them
+        let name = [vec![0xe1; MAX_DEPTH - 1], [&[0x93][..], &(8u32 << 20).to_le_bytes(), &vec![7; 8 << 20]].concat(), vec![0x01; MAX_DEPTH - 1]].concat();
+        assert!(is_quick(&name).is_err());
+    }
+
+    /// Lists and dictionaries have no place among the values that can be pointed at
+    #[test]
+    fn what_a_pointer_counts() {
+        let nested = dict([("a", dict([("b", "test".into())])), ("c", Value::List(vec!["more".into()])), ("d", "more".into())]);
+        // Counted: 0 a, 1 b, 2 test, 3 c, 4 more, 5 d
+        assert_eq!(Value::decode(b"\xe3Aa\xe1AbDtestAc\xd1DmoreAd\xa4").unwrap(), nested);
+        let flat = dict([("a", Value::Bool(false)), ("b", "test".into()), ("c", "test".into())]);
+        assert_eq!(Value::decode(b"\xe3Aa\x02AbDtestAc\xa2").unwrap(), flat);
+    }
+
+    #[test]
+    fn minus_one() {
+        let message = dict([("n", u64::MAX.into()), ("_x", 5.into())]);
+        assert_eq!(Value::decode(b"\xe2An\x07B_x\x0d").unwrap(), message);
     }
 
     #[test]
