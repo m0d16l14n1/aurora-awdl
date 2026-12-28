@@ -89,6 +89,10 @@ qt_add_resources(aurora-awdl-ui icon PREFIX / BASE ../packaging/icons FILES ../p
 target_link_libraries(aurora-awdl-ui PRIVATE awdl_ui Qt6::Quick Qt6::Network)
 if(WIN32)
   target_link_libraries(aurora-awdl-ui PRIVATE awdl_uiplugin)
+  # Its picture for Explorer, the Start menu and Settings, and its version
+  enable_language(RC)
+  configure_file(windows/app.rc.in app.rc @ONLY)
+  target_sources(aurora-awdl-ui PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
   set_target_properties(aurora-awdl-ui PROPERTIES WIN32_EXECUTABLE TRUE OUTPUT_NAME "AWDL")
 endif()
 
