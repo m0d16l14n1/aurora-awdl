@@ -404,6 +404,52 @@ fn requests() {
 }
 
 #[test]
+fn a_request_with_very_many_files() {
+    let air = air();
+    air.turn_on();
+    air.set_receive_mode("everyone", 0).unwrap();
+    // The request as it comes from the network
+    let ask = |all: Plist| {
+        let (engine, body) = (air.engine.clone(), all.to_binary());
+        let asking = std::thread::spawn(move || http::respond(&*engine, "/Ask", &body, "fe80::1", &mut || false).0);
+        (wait_for("the request", || air.offers().first().cloned()), asking)
+    };
+    let file = |name: String, kind: &str| {
+        plist::dict([("FileName", name.into()), ("FileType", kind.into()), ("FileSize", Plist::Int(3 << 20)), ("FileIsDirectory", false.into())])
+    };
+    let mut files: Vec<Plist> = (0..2000).map(|i| file(format!("IMG_{i}.heic"), "public.heic")).collect();
+    let (shown, asking) = ask(plist::dict([("SenderComputerName", "Phone".into()), ("Files", Plist::Array(files.clone()))]));
+    assert_eq!((&shown["count"], &shown["total"]), (&2000.into(), &(2000u64 * (3 << 20)).into()));
+    assert_eq!(shown["files"].as_array().unwrap().len(), MAX_SHOWN);
+    air.say(true);
+    assert_eq!(asking.join().unwrap(), 200);
+    assert_eq!((&air.last()["count"], &air.last()["total"]), (&2000.into(), &shown["total"]));
+    assert!(air.grants.take("fe80::1").unwrap().max_bytes > 2000 * (3 << 20)); // there is room for all of them
+    // Something else among the photos is shown, wherever it is
+    files.push(file("tool.exe".into(), "public.data"));
+    let (shown, asking) = ask(plist::dict([("Files", Plist::Array(files))]));
+    assert_eq!(shown["files"].as_array().unwrap().last().unwrap()["name"], "tool.exe");
+    air.say(false);
+    assert_eq!(asking.join().unwrap(), 401);
+}
+
+#[test]
+fn a_request_with_very_long_words() {
+    let air = air();
+    air.turn_on();
+    air.set_receive_mode("everyone", 0).unwrap();
+    let long = || Plist::from("x".repeat(3 << 20));
+    let file = plist::dict([("FileName", long()), ("FileType", long()), ("FileBomPath", long()), ("FileIcon", Plist::Data(vec![1; 3 << 20]))]);
+    let body = plist::dict([("SenderComputerName", long()), ("SenderModelName", long()), ("SenderID", long()), ("Files", Plist::Array(vec![file]))]).to_binary();
+    let engine = air.engine.clone();
+    let asking = std::thread::spawn(move || http::respond(&*engine, "/Ask", &body, "fe80::1", &mut || false).0);
+    let shown = wait_for("the request", || air.offers().first().cloned());
+    assert!(shown.to_string().len() < 5000, "{} bytes", shown.to_string().len()); // the bus closes the connection over a message that is too big
+    air.say(false);
+    assert_eq!(asking.join().unwrap(), 401);
+}
+
+#[test]
 fn a_request_nobody_answers() {
     let air = air_with(|o| o.times.ask = Duration::from_millis(100));
     air.turn_on();
@@ -743,7 +789,7 @@ fn small_things() {
     let items = [json!("https://a"), json!({"url": "b"}), json!({"String": "text"}), json!({"Title": "http://c", "URL": ""}), json!({}), json!(1)];
     let want = [("url", "https://a"), ("url", "b"), ("text", "text"), ("url", "http://c")];
     assert_eq!(handoff_items(&items), want.map(|(kind, text)| (kind, text.to_string())));
-    let shown = shown_offer("o1", &http::Offer { items: vec![json!({"String": "a\nb"})], ..http::Offer::default() }, false);
+    let shown = shown_offer(&http::Offer { items: vec![json!({"String": "a\nb"})], ..http::Offer::default() }, false);
     assert_eq!((&shown["files"][0]["name"], &shown["sender"]), (&"a b".into(), &"Unknown".into()));
     assert_eq!(&shown["files"][0]["size"], NONE);
     assert_ne!(token_hex(4), token_hex(4));

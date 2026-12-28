@@ -90,10 +90,11 @@ fn is_photo(kind: &str) -> bool {
     ["public.jpeg", "public.png", "public.heic", "public.heif", "public.image"].iter().any(|p| kind.starts_with(p))
 }
 
-/// The files of a request: "a photo", "3 photos", "report.pdf", "2 items"
-pub fn describe_files(files: &[Value]) -> String {
+/// The files of a request: "a photo", "3 photos", "report.pdf", "2 items". There are `count`; of very many
+/// `files` has only some, with one of each type among them.
+pub fn describe_files(files: &[Value], count: usize) -> String {
     let kind = |f: &Value| f["type"].as_str().unwrap_or("").to_string();
-    match files.len() {
+    match count.max(files.len()) {
         0 => "something".into(),
         1 if is_photo(&kind(&files[0])) => "a photo".into(),
         1 if kind(&files[0]) == "public.url" => "a link".into(),
@@ -127,12 +128,13 @@ pub fn file_kind(name: &str) -> &'static str {
 }
 
 /// File names, short: "photo.jpg", "3 photos", "4 items"
-pub fn describe_names(names: &[String]) -> String {
+pub fn describe_names(names: &[String], count: usize) -> String {
+    let count = count.max(names.len());
     match names {
         [] => "Nothing".into(),
-        [one] => plain(one),
-        all if all.iter().all(|n| file_kind(n) == "photo") => format!("{} photos", all.len()),
-        all => format!("{} items", all.len()),
+        [one] if count == 1 => plain(one),
+        all if all.iter().all(|n| file_kind(n) == "photo") => format!("{count} photos"),
+        _ => format!("{count} items"),
     }
 }
 
@@ -225,14 +227,15 @@ mod tests {
 
     #[test]
     fn files() {
-        assert_eq!(describe_files(&[json!({"name": "a.heic", "type": "public.heic"})]), "a photo");
+        assert_eq!(describe_files(&[json!({"name": "a.heic", "type": "public.heic"})], 0), "a photo");
         let two = [json!({"name": "a.heic", "type": "public.heic"}), json!({"name": "b", "type": "public.jpeg"})];
-        assert_eq!(describe_files(&two), "2 photos");
-        assert_eq!(describe_files(&[json!({"name": "x\u{202e}gpj.exe", "type": "public.data"})]), "xgpj.exe");
-        assert_eq!(describe_files(&[json!({}), json!({})]), "2 items");
-        assert_eq!(describe_files(&[json!({})]), "a file");
-        assert_eq!(describe_names(&["a.png".into(), "b.JPG".into()]), "2 photos");
-        assert_eq!(describe_names(&["a.png".into(), "b.txt".into()]), "2 items");
+        assert_eq!(describe_files(&two, 0), "2 photos");
+        assert_eq!(describe_files(&two, 2000), "2000 photos");
+        assert_eq!(describe_files(&[json!({"name": "x\u{202e}gpj.exe", "type": "public.data"})], 0), "xgpj.exe");
+        assert_eq!(describe_files(&[json!({}), json!({})], 0), "2 items");
+        assert_eq!(describe_files(&[json!({})], 0), "a file");
+        assert_eq!(describe_names(&["a.png".into(), "b.JPG".into()], 0), "2 photos");
+        assert_eq!(describe_names(&["a.png".into(), "b.txt".into()], 0), "2 items");
     }
 
     #[test]

@@ -52,6 +52,8 @@ const MAX_RESOLVING: usize = 8;
 /// that nobody can bury the desktop in questions.
 const MAX_OFFERS: usize = 8;
 const MAX_OFFERS_PER_PEER: usize = 2;
+/// Files of a request that are shown by name, and as many again that are the first of their type
+const MAX_SHOWN: usize = 100;
 /// Transfers that are over and still in the list
 const KEEP_FINISHED: usize = 50;
 /// A bookmark has a few hundred bytes. Anything big with that ending is something else.
@@ -294,6 +296,8 @@ struct Transfer {
     /// In the list of devices; empty if it was not in there. Two may have the same name.
     peer_id: String,
     files: Vec<String>,
+    /// How many the request said there are: not all of them are in `files`
+    asked: usize,
     stage: Stage,
     done: u64,
     total: u64,
@@ -316,7 +320,7 @@ struct Transfer {
 impl Transfer {
     fn new(id: String, stage: Stage) -> Transfer {
         Transfer {
-            id, incoming: true, peer: String::new(), peer_id: String::new(), files: Vec::new(), stage, done: 0, total: 0,
+            id, incoming: true, peer: String::new(), peer_id: String::new(), files: Vec::new(), asked: 0, stage, done: 0, total: 0,
             error: String::new(), paths: Vec::new(), remote: String::new(), h3: false, trusted: false, stop: None,
             cancelled: Arc::default(), accepted: None, by_hand: false, has_link: false,
         }
@@ -333,8 +337,8 @@ impl Transfer {
     fn json(&self) -> Value {
         json!({
             "id": self.id, "direction": if self.incoming { "in" } else { "out" }, "peer": self.peer, "peer_id": self.peer_id,
-            "files": self.files, "state": self.stage.as_str(), "done": self.done, "total": self.total, "error": self.error,
-            "paths": self.paths, "transport": if self.h3 { "h3" } else { "https" }, "trusted": self.trusted,
+            "files": self.files, "count": self.files.len().max(self.asked), "state": self.stage.as_str(), "done": self.done,
+            "total": self.total, "error": self.error, "paths": self.paths, "transport": if self.h3 { "h3" } else { "https" }, "trusted": self.trusted,
         })
     }
 }
@@ -1421,7 +1425,7 @@ impl Receiver for Engine {
         let t = &mut s.transfers[&id];
         t.stop = None; // from here on it cannot be cancelled
         if !names.is_empty() {
-            t.files = names;
+            (t.files, t.asked) = (names, 0);
         }
         if t.has_link {
             self.tell_handoffs(t, &links_in(files));
@@ -1471,6 +1475,8 @@ impl Host for Engine {
         // By its name alone, or with an ID that is new to us, a device may ask but is not let in
         let may_ask = known || self.known.is_named(&offer.sender);
         let remote = peer_key(&offer.remote);
+        let mut shown = shown_offer(offer, known); // before the lock: there may be very many files
+        shown["new_id"] = json!(may_ask && !known); // worth a word in the question
         let (to_us, answers) = mpsc::channel();
         let (id, shown) = {
             let mut s = self.state.hold();
@@ -1489,8 +1495,7 @@ impl Host for Engine {
                 return false;
             }
             let id = s.new_id('o');
-            let mut shown = shown_offer(&id, offer, known);
-            shown["new_id"] = json!(may_ask && !known); // worth a word in the question
+            shown["id"] = id.as_str().into();
             if !auto {
                 let held = Held { shown: shown.clone(), remote: remote.clone(), until: Instant::now() + self.options.times.ask, answer: to_us };
                 (self.tell)("OfferAdded", vec![held.json()]);
@@ -1517,6 +1522,7 @@ impl Host for Engine {
         t.peer = sender.into();
         t.peer_id = s.sender(&remote).1;
         t.files = shown["files"].as_array().into_iter().flatten().filter_map(|f| f["name"].as_str().map(String::from)).collect();
+        t.asked = offer.files.len();
         (t.total, t.trusted, t.by_hand) = (offer.total, known || answer.trust, !auto);
         t.has_link = offer.files.iter().any(is_link);
         if !only_items {
@@ -1655,26 +1661,36 @@ fn refused(e: &Error) -> bool {
 
 // --------------------------------------------------------------------------------------------- what a request says
 
-/// A request for the desktop. All of it is the sender's word, made fit to be shown.
-fn shown_offer(id: &str, o: &http::Offer, known: bool) -> Value {
+/// A request for the desktop, still without its ID. All of it is the sender's word, made fit to be shown. `count`
+/// is the true number of files; of very many only some are there by name.
+fn shown_offer(o: &http::Offer, known: bool) -> Value {
     let text = |v: &Value| match v {
         Value::Null => String::new(),
         Value::String(t) => t.clone(),
         other => other.to_string(),
     };
-    let mut files: Vec<Value> = o.files.iter().map(|f| json!({
-        "name": shown(&text(&f["FileName"]), "", 255), "type": text(&f["FileType"]), "is_dir": f["FileIsDirectory"] == true,
-    })).collect();
+    let mut types = HashSet::new();
+    let some = o.files.iter().enumerate().filter_map(|(i, f)| {
+        let kind = shown(&text(&f["FileType"]), "", 100);
+        // One of each type is always there: "300 photos" with a program among them are not 300 photos
+        let first = types.insert(kind.clone());
+        (i < MAX_SHOWN || first).then(|| json!({"name": shown(&text(&f["FileName"]), "", 255), "type": kind, "is_dir": f["FileIsDirectory"] == true}))
+    });
+    let mut files: Vec<Value> = some.take(2 * MAX_SHOWN).collect();
+    if let Some(last) = files.get_mut(2 * MAX_SHOWN - 1) {
+        last["type"] = "".into(); // there may be more types than we looked at
+    }
     if files.is_empty() {
-        files.extend(o.items.iter().map(|item| {
+        files.extend(o.items.iter().take(MAX_SHOWN).map(|item| {
             let label = ["URL", "String", "Title"].iter().filter_map(|key| item[key].as_str()).find(|t| !t.is_empty());
             json!({"name": shown(label.or(item.as_str()).unwrap_or("Link"), "Link", 120), "type": "public.url", "is_dir": false})
         }));
     }
     let (sender, model) = (shown(&o.sender, "Unknown", MAX_NAME_CHARS), shown(&o.model, "Unknown", MAX_NAME_CHARS));
     json!({
-        "id": id, "sender": sender, "model": model, "sender_id": o.sender_id, "trusted": known, "kind": device_kind(&model, &sender),
-        "files": files, "icon": base64(&o.icon), "total": o.total, "expires_in": 0,
+        "id": "", "sender": sender, "model": model, "sender_id": o.sender_id, "trusted": known, "kind": device_kind(&model, &sender),
+        "files": files, "count": if o.files.is_empty() { o.items.len() } else { o.files.len() },
+        "icon": base64(&o.icon), "total": o.total, "expires_in": 0,
     })
 }
 
