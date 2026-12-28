@@ -20,6 +20,7 @@
 #include <QSGRendererInterface>
 #include <QStandardPaths>
 #include <QTimer>
+#include <csignal>
 #include <cstdio>
 
 #ifdef Q_OS_WIN
@@ -144,6 +145,10 @@ int main(int argc, char **argv)
 #ifdef __GLIBC__
     // The graphics driver starts a dozen threads, and each would take a heap of its own in 2 MB pages
     mallopt(M_ARENA_MAX, 1);
+#endif
+#ifndef Q_OS_WIN
+    // The helper can end while something is written to it: no reason for the window to go, too
+    std::signal(SIGPIPE, SIG_IGN);
 #endif
     QStringList words;
     for (int i = 1; i < argc; i++)
