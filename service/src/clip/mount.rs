@@ -17,7 +17,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -59,7 +59,8 @@ const MAX_NAME: usize = 1024;
 const FOLDERS: usize = 4;
 const ROOT: u64 = 1;
 
-/// The bytes of a file from some place on. It is closed by dropping it.
+/// The bytes of a file from some place on. It is closed by dropping it. Nothing here may take for ever: a
+/// program that waits for an answer cannot even be killed.
 pub trait Stream: Send {
     /// The next ones, up to `n`. None at all at the end.
     fn read(&mut self, n: usize) -> io::Result<Vec<u8>>;
@@ -126,7 +127,9 @@ impl Reader {
         if let Err(e) = self.fill(at, n) {
             log::debug!("reading {} at {at}: {e}", self.entry.name);
             self.stream = None;
-            let again = if e.kind() == io::ErrorKind::TimedOut { Err(e) } else { self.fill(at, n) };
+            // A socket that has a time limit says WouldBlock
+            let slow = matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock);
+            let again = if slow { Err(e) } else { self.fill(at, n) };
             if let Err(e) = again {
                 log::info!("Reading {} from the other device failed: {e}", self.entry.name);
                 (self.stream, self.lost) = (None, true);
@@ -165,8 +168,8 @@ impl Reader {
     }
 }
 
-/// What a program asks of an open file: the number of the question, where, how much
-type Job = (u64, u64, u32);
+/// What a program asks of an open file: the question, where, how much
+type Job = (Asked, u64, u32);
 
 // ----------------------------------------------------------------------------------------- the file system
 
@@ -200,11 +203,21 @@ impl Tree {
         self.nodes.get_mut(&id).map(|n| &mut n.children).expect("a folder that is there").get_or_insert_default()
     }
 
+    /// Add these. The names of those that can be shown
+    fn add_all(&mut self, parent: u64, entries: Vec<Entry>) -> Vec<String> {
+        let all = entries.len();
+        let names: Vec<String> = entries.into_iter().filter_map(|entry| self.add(parent, entry)).collect();
+        if names.len() < all {
+            log::warn!("{} of {all} files of the other device have names that cannot be shown", all - names.len());
+        }
+        names
+    }
+
     /// Its name, if it can be shown
     fn add(&mut self, parent: u64, entry: Entry) -> Option<String> {
         let name = entry.name.clone();
         if !entry.has_a_name() || self.children(parent).contains_key(&name) {
-            log::warn!("A file named {name:?} cannot be shown");
+            log::debug!("A file named {name:?} cannot be shown");
             return None;
         }
         self.last += 1;
@@ -271,7 +284,45 @@ struct Files {
     line: Mutex<Option<Arc<OwnedFd>>>,
 }
 
+/// A question of the kernel that is answered later. Its program waits until it is, so it always is: with an
+/// error if whoever had it is gone.
+struct Asked {
+    files: Arc<Files>,
+    number: Option<u64>,
+}
+
+impl Asked {
+    fn answer(mut self, answer: io::Result<&[u8]>) {
+        if let Some(number) = self.number.take() {
+            self.files.answer(number, answer);
+        }
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        if let Some(number) = self.number {
+            self.files.answer(number, Err(errno(libc::EIO)));
+        }
+    }
+}
+
+/// Ends it all when the loop is over, in whatever way
+struct Ending(Arc<Files>);
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        *self.0.line.hold() = None;
+        let files = std::mem::take(&mut self.0.tree.hold().files);
+        drop(files);
+    }
+}
+
 impl Files {
+    fn asked(self: &Arc<Self>, number: u64) -> Asked {
+        Asked { files: self.clone(), number: Some(number) }
+    }
+
     fn answer(&self, question: u64, answer: io::Result<&[u8]>) {
         // A copy, so that nobody waits here for another answer
         let Some(line) = self.line.hold().clone() else { return };
@@ -313,18 +364,20 @@ impl Files {
                 FORGET | BATCH_FORGET | INTERRUPT => {}
                 DESTROY => return Ok(()),
                 LOOKUP | READDIR if self.has_to_ask(node) => {
-                    let (files, body) = (self.clone(), body.to_vec());
-                    let run = move || files.answer(question, files.look(what, node, &body).as_deref().map_err(copied));
+                    let (files, asked, body) = (self.clone(), self.asked(question), body.to_vec());
+                    let run = move || asked.answer(files.look(what, node, &body).as_deref().map_err(copied));
                     if let Err(e) = thread::Builder::new().name("clip-list".into()).spawn(run) {
-                        self.answer(question, Err(e));
+                        log::warn!("looking into a folder: {e}");
                     }
                 }
                 LOOKUP | READDIR => self.answer(question, self.look(what, node, body).as_deref().map_err(copied)),
                 READ => {
                     let q = Question(body);
-                    let job = (question, q.u64(8), q.u32(16).min(MAX_READ));
-                    if self.tree.hold().files.get(&q.u64(0)).is_none_or(|file| file.send(job).is_err()) {
-                        self.answer(question, Err(errno(libc::EBADF)));
+                    let file = self.tree.hold().files.get(&q.u64(0)).cloned();
+                    match file {
+                        // If nobody takes it any more, it is answered as it is dropped
+                        Some(file) => drop(file.send((self.asked(question), q.u64(8), q.u32(16).min(MAX_READ)))),
+                        None => self.answer(question, Err(errno(libc::EBADF))),
                     }
                 }
                 _ => self.answer(question, self.simple(what, node, body).as_deref().map_err(copied)),
@@ -333,7 +386,7 @@ impl Files {
     }
 
     /// The questions that are answered at once
-    fn simple(self: &Arc<Self>, what: u32, id: u64, body: &[u8]) -> io::Result<Vec<u8>> {
+    fn simple(&self, what: u32, id: u64, body: &[u8]) -> io::Result<Vec<u8>> {
         let q = Question(body);
         match what {
             INIT => {
@@ -353,8 +406,8 @@ impl Files {
                 let mut tree = self.tree.hold();
                 let entry = tree.node(id)?.entry.clone();
                 let (to, jobs) = channel();
-                let (files, reader) = (self.clone(), Reader { entry, stream: None, buf: Vec::new(), base: 0, lost: false });
-                thread::Builder::new().name("clip-read".into()).spawn(move || files.read(reader, &jobs))?;
+                let reader = Reader { entry, stream: None, buf: Vec::new(), base: 0, lost: false };
+                thread::Builder::new().name("clip-read".into()).spawn(move || Self::read(reader, &jobs))?;
                 tree.last_file += 1;
                 let number = tree.last_file;
                 tree.files.insert(number, to);
@@ -384,17 +437,23 @@ impl Files {
             Node { entry: Entry { kind: Kind::Folder(list), .. }, asking, .. } => (list.clone(), asking.clone()),
             _ => return Err(errno(libc::ENOTDIR)),
         };
-        let _one = asking.hold();
+        let (_one, waited) = match asking.try_lock() {
+            Ok(one) => (one, false),
+            Err(TryLockError::Poisoned(one)) => (one.into_inner(), false),
+            Err(TryLockError::WouldBlock) => (asking.hold(), true),
+        };
         if !self.has_to_ask(id) {
             return Ok(());
+        }
+        if waited {
+            // Whoever asked got nothing. If all who waited asked too, the last one would wait many times as long.
+            return Err(errno(libc::EIO));
         }
         let found = list().inspect_err(|e| log::info!("Looking into a folder of the other device failed: {e}"))?;
         let mut tree = self.tree.hold();
         tree.node(id)?; // it may be gone by now
         tree.children(id);
-        for entry in found {
-            tree.add(id, entry);
-        }
+        tree.add_all(id, found);
         Ok(())
     }
 
@@ -428,9 +487,9 @@ impl Files {
         Ok(out.0)
     }
 
-    fn read(&self, mut reader: Reader, jobs: &Receiver<Job>) {
-        for (question, at, n) in jobs {
-            self.answer(question, reader.read(at, n).map_err(|_| errno(libc::EIO)));
+    fn read(mut reader: Reader, jobs: &Receiver<Job>) {
+        for (asked, at, n) in jobs {
+            asked.answer(reader.read(at, n).map_err(|_| errno(libc::EIO)));
         }
     }
 }
@@ -478,11 +537,10 @@ impl Mount {
         let mut mount = Mount { path: path.into(), files: files.clone(), alarm: Arc::new(Alarm::new()?), thread: None };
         let alarm = mount.alarm.clone();
         mount.thread = Some(thread::Builder::new().name("clip-files".into()).spawn(move || {
+            let _end = Ending(files.clone());
             if let Err(e) = files.serve(&line, &alarm) {
                 log::warn!("The folder with the files of other devices ended: {e}");
             }
-            *files.line.hold() = None;
-            files.tree.hold().files.clear();
         })?);
         Ok(mount)
     }
@@ -509,7 +567,7 @@ impl Mount {
         let id = tree.last;
         tree.children(id);
         let base = self.path.join(folder);
-        entries.into_iter().filter_map(|entry| tree.add(id, entry)).map(|name| base.join(name)).collect()
+        tree.add_all(id, entries).into_iter().map(|name| base.join(name)).collect()
     }
 }
 
@@ -729,6 +787,59 @@ mod tests {
         assert!(fs::copy(&paths[0], dir.path().join("out")).is_err());
         let paths = mount.publish("two", vec![plain("f", b"fine")]);
         assert_eq!(fs::read(&paths[0]).unwrap(), b"fine");
+    }
+
+    #[test]
+    fn a_socket_with_a_time_limit() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let open: Open = Arc::new(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Err(io::ErrorKind::WouldBlock.into())
+        });
+        let entry = Entry { name: "f".into(), size: 9, mtime: 0, kind: Kind::File(open) };
+        let mut reader = Reader { entry, stream: None, buf: Vec::new(), base: 0, lost: false };
+        assert!(reader.read(0, 9).is_err() && reader.read(0, 9).is_err());
+        assert_eq!(asked.load(Ordering::Relaxed), 1, "it is not waited for twice");
+    }
+
+    #[test]
+    fn everybody_gets_an_answer() {
+        let Some((_dir, mount)) = begin() else { return };
+        let open: Open = Arc::new(|_| panic!("as meant"));
+        let bad = Entry { name: "bad".into(), size: 1 << 20, mtime: 0, kind: Kind::File(open) };
+        let paths = mount.publish("one", vec![bad, folder("worse", || panic!("as meant")), plain("good", b"fine")]);
+        let (file, inside) = (paths[0].clone(), paths[1].join("x"));
+        let reading = thread::spawn(move || fs::read(file).is_err());
+        let looking = thread::spawn(move || inside.metadata().is_err());
+        wait_for("answer", || reading.is_finished() && looking.is_finished());
+        assert!(reading.join().unwrap() && looking.join().unwrap());
+        assert_eq!(fs::read(&paths[2]).unwrap(), b"fine");
+    }
+
+    #[test]
+    fn many_look_into_a_folder_that_does_not_answer() {
+        let Some((_dir, mount)) = begin() else { return };
+        let paths = mount.publish("one", vec![folder("far", || {
+            thread::sleep(Duration::from_millis(500));
+            Err(io::ErrorKind::TimedOut.into())
+        })]);
+        let began = Instant::now();
+        let all: Vec<_> = (0..8).map(|i| paths[0].join(i.to_string())).map(|p| thread::spawn(move || p.metadata().is_err())).collect();
+        assert!(all.into_iter().all(|t| t.join().unwrap()));
+        assert!(began.elapsed() < Duration::from_millis(1500), "{:?}", began.elapsed());
+    }
+
+    #[test]
+    fn a_hostile_list() {
+        let Some((_dir, mount)) = begin() else { return };
+        let bad = ["..", ".", "", "a/b", "../../x", "/etc/passwd", "a\0b"].map(str::to_string).into_iter().chain(["x".repeat(MAX_NAME + 1)]);
+        let list = bad.chain((0..49_000).map(|i| format!("n{i}"))).chain((0..1000).map(|_| "n0".into()));
+        let list: Vec<String> = list.collect();
+        let paths = mount.publish("one", vec![folder("f", move || Ok(list.iter().map(|n| plain(n, b"x")).collect()))]);
+        let began = Instant::now();
+        assert_eq!(names(&paths[0]).len(), 49_000);
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
     }
 
     #[test]
