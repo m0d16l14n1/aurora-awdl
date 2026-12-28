@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aurora-awdl"
-version = "0.1.0"
+version = "2.0.0"
 description = "Peer-to-peer file sharing over AWDL and BLE for Aurora Linux"
 requires-python = ">=3.10"
 license = {text = "GPL-2.0-only"}

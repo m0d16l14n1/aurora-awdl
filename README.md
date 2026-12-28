@@ -36,7 +36,8 @@ Wi-Fi link) and Bluetooth Low Energy.
   videos via a built-in HTTP Range server, or run an AirPlay receiver on Linux.
 - **One fast interface for every desktop:** a window, a popup at the panel and an icon, written in Rust and
   Qt Quick. The same popup is a native widget in KDE Plasma 6, opens from the icon in Waybar on Hyprland and
-  Sway, and is built for Windows 11 on ARM too. See [Window, popup and panel icon](#window-popup-and-panel-icon).
+  Sway, and is built for Windows 11 on ARM too, where the service is still missing. See
+  [Window, popup and panel icon](#window-popup-and-panel-icon).
 
 ![The AWDL window: devices nearby with rings around them while files go to and fro, and the recent transfers](docs/ui-window.png)
 
@@ -214,7 +215,7 @@ background it needs about 17 MB.
 | KDE Plasma 6 | A widget in the system tray, next to Wi-Fi and Bluetooth. A middle click turns AWDL on or off |
 | Hyprland, Sway and others with layer-shell | The icon in Waybar opens the popup in its corner (needs `layer-shell-qt`) |
 | GNOME | The icon needs the AppIndicator extension; it opens the window |
-| Windows 11 on ARM | The icon in the notification area opens the popup above the clock. Windows puts a new icon behind the arrow there: drag it out once. `install.cmd` installs it for one user. It needs a service for Windows, which does not exist yet |
+| Windows 11 on ARM | The icon in the notification area opens the popup above the clock. Windows puts a new icon behind the arrow there: drag it out once. There is no service for Windows yet, so it cannot send or receive there; what can be tried is the interface, [built from source](docs/ui.md#windows) |
 
 The icon is two rings that overlap. It shows who may send (grey and not filled, green, blue), a transfer, and an amber dot
 for a request.
