@@ -1268,6 +1268,8 @@ fn view_offer(o: &Value) -> Value {
         "key": s(o, "id"), "sender": sender_of(o), "what": format!("Would like to share {}", offer_what(o)),
         "line": line, "kind": s(o, "kind"), "picture": picture, "trusted": b(o, "trusted"),
         "fileKind": names.first().map_or("file", |n| text::file_kind(n)),
+        // It can be the same phone, which changes its ID at times, or somebody who took the name
+        "note": if b(o, "new_id") { "Has the name of a device you know, but is not recognized yet" } else { "" },
     })
 }
 

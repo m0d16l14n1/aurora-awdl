@@ -1465,10 +1465,11 @@ impl Host for Engine {
     }
 
     fn ask(&self, offer: &mut http::Offer, gone: &mut dyn FnMut() -> bool) -> bool {
-        // Anyone can take any name: by name alone a device is known well enough to ask, not to be let in
-        let by_id = self.known.find(&offer.sender_id, "", "");
-        let known = by_id.is_some() || self.known.find("", "", &offer.sender).is_some();
-        let auto = by_id.is_some_and(|d| d.auto_accept);
+        let device = self.known.find(&offer.sender_id, "", "");
+        let known = device.is_some();
+        let auto = device.is_some_and(|d| d.auto_accept);
+        // By its name alone, or with an ID that is new to us, a device may ask but is not let in
+        let may_ask = known || self.known.is_named(&offer.sender);
         let remote = peer_key(&offer.remote);
         let (to_us, answers) = mpsc::channel();
         let (id, shown) = {
@@ -1476,7 +1477,7 @@ impl Host for Engine {
             let same = s.offers.values().filter(|o| o.remote == remote).count();
             let refused = if s.window.is_none() || s.mode == Mode::Off {
                 Some("we are not receiving".into())
-            } else if s.mode == Mode::Contacts && !known {
+            } else if s.mode == Mode::Contacts && !may_ask {
                 Some("we do not know it".into())
             } else if !auto && (s.offers.len() >= MAX_OFFERS || same >= MAX_OFFERS_PER_PEER) {
                 Some(format!("{} requests are waiting already, {same} of them its own", s.offers.len()))
@@ -1488,7 +1489,8 @@ impl Host for Engine {
                 return false;
             }
             let id = s.new_id('o');
-            let shown = shown_offer(&id, offer, known);
+            let mut shown = shown_offer(&id, offer, known);
+            shown["new_id"] = json!(may_ask && !known); // worth a word in the question
             if !auto {
                 let held = Held { shown: shown.clone(), remote: remote.clone(), until: Instant::now() + self.options.times.ask, answer: to_us };
                 (self.tell)("OfferAdded", vec![held.json()]);

@@ -299,7 +299,7 @@ For the window: `ui/core/tests` has what it shows and does, `test_desk.py` the i
 nothing here), and `ui/tests` the clicks:
 
 ```bash
-QT_QPA_PLATFORM=offscreen AURORA_AWDL_BACKEND=demo AURORA_AWDL_SCENE=offer qmltestrunner -import build/qml -input ui/tests
+QT_QPA_PLATFORM=offscreen qmltestrunner -import build/qml -input ui/tests
 ```
 
 `tests/bench/bench_transfer.py` measures transfer speed over a link with a chosen delay, loss or

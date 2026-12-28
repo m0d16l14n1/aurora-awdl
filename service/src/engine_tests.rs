@@ -429,7 +429,13 @@ fn who_is_let_in_without_asking() {
     let tablet = ask("Tablet", "", "https://b.example");
     air.say(true);
     assert!(tablet.join().unwrap());
-    assert!(!ask("Phone", "other", "https://c.example").join().unwrap()); // somebody who took the name
+    let renewed = ask("Phone", "other", "https://c.example"); // the phone with a new ID, or somebody who took the name
+    let shown = wait_for("the request", || air.offers().first().cloned());
+    assert_eq!((&shown["trusted"], &shown["new_id"]), (&false.into(), &true.into()));
+    air.say(false);
+    assert!(!renewed.join().unwrap());
+    assert!(!ask("Stranger", "other", "https://d.example").join().unwrap());
+    assert_eq!(air.told("OfferAdded").len(), 2); // nobody was asked about the stranger
     // A page opens only where the user said yes
     assert_eq!(air.links(), [("https://a.example".into(), false), ("https://b.example".into(), true)]);
     assert!(air.transfers().iter().all(|t| t["state"] == "done"));
@@ -448,6 +454,24 @@ fn yes_and_from_now_on() {
     assert_eq!(air.known_devices()[0]["name"], "Phone");
     assert_eq!(air.last()["trusted"], true);
     assert!(air.asked(|o| o.sender_id = "abc".into()).join().unwrap());
+}
+
+#[test]
+fn a_known_phone_with_a_new_id() {
+    let air = air();
+    air.turn_on();
+    air.set_receive_mode("contacts", 0).unwrap();
+    air.trust(&Trust { name: "Phone", model: "iPhone", sender_id: "abc", auto_accept: true, ..Trust::default() });
+    let ask = |id: &'static str| air.asked(move |o| o.sender_id = id.into());
+    let asking = ask("def");
+    let id = wait_for("the request", || Some(air.offers().first()?["id"].as_str()?.to_string()));
+    assert!(air.answer(&id, true, true));
+    assert!(asking.join().unwrap());
+    assert_eq!(air.known_devices().len(), 1); // still one device, and known by both
+    for id in ["def", "ABC"] {
+        assert!(ask(id).join().unwrap());
+    }
+    assert_eq!(air.told("OfferAdded").len(), 1);
 }
 
 // ------------------------------------------------------------------------------------------------ taking files

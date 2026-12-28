@@ -55,15 +55,18 @@ Core::Core(const QJsonObject &options)
     , m_display{{"state"_L1, "off"_L1}}
     , m_contacts{{"list"_L1, QVariantList()}}
     , m_peers(new RowModel({"name", "kind", "line", "tone", "out", "in", "ready"}, this))
-    , m_offers(new RowModel({"sender", "what", "line", "kind", "picture", "trusted", "fileKind"}, this))
+    , m_offers(new RowModel({"sender", "what", "line", "kind", "picture", "trusted", "fileKind", "note"}, this))
     , m_transfers(new RowModel({"title", "line", "tone", "incoming", "active", "part", "kind", "picture", "saved", "again"}, this))
     , m_trusted(new RowModel({"name", "kind", "line"}, this))
 {
     QJsonObject o = options;
-    // For trying it out, in the widget too: "demo", "session", or the path of a socket
-    if (const QString backend = qEnvironmentVariable("AURORA_AWDL_BACKEND"); !backend.isEmpty() && !o.contains("backend"_L1)) {
+    // For trying it out, in the widget too: "demo", "session", or the path of a socket. The tests press every
+    // button, so they never get the service of this computer
+    const bool testing = QCoreApplication::applicationName() == "qmltestrunner"_L1;
+    const QString backend = qEnvironmentVariable("AURORA_AWDL_BACKEND", testing ? u"demo"_s : QString());
+    if (!backend.isEmpty() && !o.contains("backend"_L1)) {
         o.insert("backend"_L1, backend);
-        o.insert("scene"_L1, qEnvironmentVariable("AURORA_AWDL_SCENE"));
+        o.insert("scene"_L1, qEnvironmentVariable("AURORA_AWDL_SCENE", testing ? u"offer"_s : QString()));
     }
     o.insert("portal"_L1, QGuiApplication::platformName() != "offscreen"_L1); // pictures and tests are on no desktop
     o.insert("clock12"_L1, QLocale().timeFormat(QLocale::ShortFormat).contains("AP"_L1, Qt::CaseInsensitive));
