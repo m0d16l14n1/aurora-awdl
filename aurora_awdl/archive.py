@@ -529,15 +529,15 @@ def _cpio_entries(stream: io.BytesIO):
         magic = _read_exact(stream, 6)
         if magic == CPIO_ODC_MAGIC:
             hdr = magic + _read_exact(stream, CPIO_ODC_HEADER_LEN - 6)
-            mode = int(hdr[18:24].decode("ascii"), 8)
-            namesize = int(hdr[59:65].decode("ascii"), 8)
-            filesize = int(hdr[65:76].decode("ascii"), 8)
+            mode = _number(hdr[18:24], 8)
+            namesize = _number(hdr[59:65], 8)
+            filesize = _number(hdr[65:76], 8)
             pad_name = pad_data = 0
         elif magic in CPIO_NEWC_MAGICS:
             hdr = magic + _read_exact(stream, CPIO_NEWC_HEADER_LEN - 6)
-            mode = int(hdr[14:22].decode("ascii"), 16)
-            filesize = int(hdr[54:62].decode("ascii"), 16)
-            namesize = int(hdr[94:102].decode("ascii"), 16)
+            mode = _number(hdr[14:22], 16)
+            filesize = _number(hdr[54:62], 16)
+            namesize = _number(hdr[94:102], 16)
             pad_name = (4 - (CPIO_NEWC_HEADER_LEN + namesize) % 4) % 4
             pad_data = (4 - filesize % 4) % 4
         else:
@@ -582,6 +582,13 @@ def extract_share_archive(
     except Exception:
         ext.abort()
         raise
+
+
+def _number(field: bytes, base: int) -> int:
+    """A number in a header. int() alone would take "1_0", "+1" and " 1" as well: signs of damage."""
+    if not field.isalnum():
+        raise ValueError(f"not a number in the archive: {field!r}")
+    return int(field, base)
 
 
 class StreamingArchiveExtractor:
@@ -861,17 +868,17 @@ class StreamingArchiveExtractor:
                 hdr = self._cpio_magic + bytes(self._cpio_buf)
                 self._cpio_buf.clear()
                 if self._cpio_magic == CPIO_ODC_MAGIC:
-                    self._cpio_mode = int(hdr[18:24].decode("ascii"), 8)
-                    self._cpio_mtime = int(hdr[48:59].decode("ascii"), 8)
-                    self._cpio_namesize = int(hdr[59:65].decode("ascii"), 8)
-                    self._cpio_filesize = int(hdr[65:76].decode("ascii"), 8)
+                    self._cpio_mode = _number(hdr[18:24], 8)
+                    self._cpio_mtime = _number(hdr[48:59], 8)
+                    self._cpio_namesize = _number(hdr[59:65], 8)
+                    self._cpio_filesize = _number(hdr[65:76], 8)
                     self._cpio_pad_name = 0
                     self._cpio_pad_data = 0
                 else:
-                    self._cpio_mode = int(hdr[14:22].decode("ascii"), 16)
-                    self._cpio_mtime = int(hdr[46:54].decode("ascii"), 16)
-                    self._cpio_filesize = int(hdr[54:62].decode("ascii"), 16)
-                    self._cpio_namesize = int(hdr[94:102].decode("ascii"), 16)
+                    self._cpio_mode = _number(hdr[14:22], 16)
+                    self._cpio_mtime = _number(hdr[46:54], 16)
+                    self._cpio_filesize = _number(hdr[54:62], 16)
+                    self._cpio_namesize = _number(hdr[94:102], 16)
                     self._cpio_pad_name = (4 - (CPIO_NEWC_HEADER_LEN + self._cpio_namesize) % 4) % 4
                     self._cpio_pad_data = (4 - self._cpio_filesize % 4) % 4
                 if self._cpio_namesize == 0 or self._cpio_namesize > 4096:
