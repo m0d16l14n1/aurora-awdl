@@ -73,6 +73,8 @@ $picture = [System.Drawing.Icon]::ExtractAssociatedIcon($installed)
 if ($picture) { $picture.ToBitmap().Save((Join-Path $out 'exe-icon.png'), [System.Drawing.Imaging.ImageFormat]::Png) } else { Bad 'AWDL.exe has no icon' }
 Check 'the Start menu lists it' (Wait-For { Get-StartApps | Where-Object Name -EQ 'AWDL' } 15)
 
+Say ("  the first start: {0:N1} s of processor time so far" -f (@(Ours) | Select-Object -First 1).TotalProcessorTime.TotalSeconds)
+
 # 2. Without a service: it says so, and costs nothing while it waits for one
 $p = @(Ours) | Select-Object -First 1
 if ($p) {

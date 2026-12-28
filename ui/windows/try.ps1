@@ -115,6 +115,11 @@ function Stop-It($name, $p) {
 
 if ($Install) { . (Join-Path $here 'try-install.ps1'); Say "done, $script:bad things failed"; exit $script:bad }
 
+# The first start after a login reads everything from the disk, and Defender looks at it: up to 16 s
+$time = [Diagnostics.Stopwatch]::StartNew()
+$p = Launch 'cold' @('--demo=main', "--shot=`"$(Join-Path $out 'cold.png')`"")
+if ($p.WaitForExit(60000)) { Say ("the first start: {0:N1} s" -f $time.Elapsed.TotalSeconds) } else { Bad 'the first start: hangs'; $p.Kill() }
+
 # 0. One whose popup is closed at once: its memory is looked at in the end, after the 45 s it keeps the window
 $closed = Launch 'closed' @('--demo=main', '--popup'); Start-Sleep 3
 Numbers 'closed, before' $closed; [Desk]::Close($closed.Id) | Out-Null; $since = [Diagnostics.Stopwatch]::StartNew()
@@ -134,22 +139,18 @@ foreach ($one in @(@('popup-dark', '--demo=main', '--popup', '--dark'), @('popup
     $p = Launch $one[0] @($one[1..9] | Where-Object { $_ }); Start-Sleep 3
     Numbers $one[0] $p; Picture $one[0] $p; Stop-It $one[0] $p
 }
-# The same popup without the graphics driver, with Windows' glass and with corners of its own: look, start, memory
-$env:QT_QUICK_BACKEND = 'software'
-foreach ($glass in '1', '0') {
-    $name = if ($glass -eq '1') { 'software-dark' } else { 'software-plain-dark' }
-    $env:AURORA_AWDL_GLASS = $glass; $p = Launch $name @('--demo=main', '--popup', '--dark'); Start-Sleep 3
-    Numbers $name $p; Picture $name $p; Stop-It $name $p
-}
-$env:AURORA_AWDL_GLASS = $null; $env:QT_QUICK_BACKEND = $null
+# The same popup with Direct3D, and with corners of its own instead of Windows' glass: look, start, memory
+$env:QSG_RHI_BACKEND = 'd3d11'
+$p = Launch 'direct3d-dark' @('--demo=main', '--popup', '--dark'); Start-Sleep 3
+Numbers 'direct3d-dark' $p; Picture 'direct3d-dark' $p; Stop-It 'direct3d-dark' $p
+$env:QSG_RHI_BACKEND = $null
+$env:AURORA_AWDL_GLASS = '0'
+$p = Launch 'plain-dark' @('--demo=main', '--popup', '--dark'); Start-Sleep 3
+Numbers 'plain-dark' $p; Picture 'plain-dark' $p; Stop-It 'plain-dark' $p
+$env:AURORA_AWDL_GLASS = $null
 # What moving things cost: the processor time of five seconds with transfers running
-foreach ($way in 'software', '') {
-    $env:QT_QUICK_BACKEND = if ($way) { $way } else { $null }
-    $name = if ($way) { 'moving, without the graphics driver' } else { 'moving, with it' }
-    $p = Launch "moving$way" @('--demo=busy', '--popup', '--dark'); Start-Sleep 3; $p.Refresh(); $before = $p.TotalProcessorTime.TotalMilliseconds
-    Start-Sleep 5; $p.Refresh(); Say ("{0}: cpu {1:N0} ms in 5 s" -f $name, ($p.TotalProcessorTime.TotalMilliseconds - $before)); Stop-It "moving$way" $p
-}
-$env:QT_QUICK_BACKEND = $null
+$p = Launch 'moving' @('--demo=busy', '--popup', '--dark'); Start-Sleep 3; $p.Refresh(); $before = $p.TotalProcessorTime.TotalMilliseconds
+Start-Sleep 5; $p.Refresh(); Say ("moving: cpu {0:N0} ms in 5 s" -f ($p.TotalProcessorTime.TotalMilliseconds - $before)); Stop-It 'moving' $p
 
 # 3. The icon by the clock: a click opens the popup, the next one closes it
 $p = Launch 'icon' @('--demo=main', '--background'); Start-Sleep 3
