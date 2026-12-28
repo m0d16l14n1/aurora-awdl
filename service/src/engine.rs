@@ -1485,7 +1485,7 @@ impl Host for Engine {
                 None
             };
             if let Some(why) = refused {
-                log::info!("Request from {}: declined, {why}", offer.sender);
+                log::info!("Request from {}: declined, {why}", shown_name(&offer.sender));
                 return false;
             }
             let id = s.new_id('o');
@@ -1500,7 +1500,7 @@ impl Host for Engine {
         };
         let sender = shown["sender"].as_str().unwrap_or_default();
         log::info!("Request {id} from {sender} ({}, known: {known}, let in without asking: {auto}): {} file(s), {} item(s), {} bytes",
-                   offer.model, offer.files.len(), offer.items.len(), offer.total);
+                   shown_name(&offer.model), offer.files.len(), offer.items.len(), offer.total);
         let answer = if auto { Answer { accept: true, trust: false } } else { self.wait_for_answer(&id, &answers, gone) };
         if !answer.accept {
             return false;
@@ -1663,7 +1663,7 @@ fn shown_offer(id: &str, o: &http::Offer, known: bool) -> Value {
         other => other.to_string(),
     };
     let mut files: Vec<Value> = o.files.iter().map(|f| json!({
-        "name": shown(&text(&f["FileName"]), "", 255), "type": text(&f["FileType"]), "is_dir": f["FileIsDirectory"] == true,
+        "name": shown(&text(&f["FileName"]), "", 255), "type": shown(&text(&f["FileType"]), "", 255), "is_dir": f["FileIsDirectory"] == true,
     })).collect();
     if files.is_empty() {
         files.extend(o.items.iter().map(|item| {
@@ -1673,7 +1673,7 @@ fn shown_offer(id: &str, o: &http::Offer, known: bool) -> Value {
     }
     let (sender, model) = (shown(&o.sender, "Unknown", MAX_NAME_CHARS), shown(&o.model, "Unknown", MAX_NAME_CHARS));
     json!({
-        "id": id, "sender": sender, "model": model, "sender_id": o.sender_id, "trusted": known, "kind": device_kind(&model, &sender),
+        "id": id, "sender": sender, "model": model, "sender_id": shown(&o.sender_id, "", 255), "trusted": known, "kind": device_kind(&model, &sender),
         "files": files, "icon": base64(&o.icon), "total": o.total, "expires_in": 0,
     })
 }

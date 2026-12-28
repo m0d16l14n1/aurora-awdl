@@ -587,6 +587,16 @@ fn files_of_an_earlier_run() {
 }
 
 #[test]
+fn a_request_that_is_too_long() {
+    let long = "x".repeat(1 << 20);
+    let offer = http::Offer {
+        sender: long.clone(), model: long.clone(), sender_id: long.clone(), files: vec![json!({"FileName": long, "FileType": long})],
+        ..http::Offer::default()
+    };
+    assert!(shown_offer("o1", &offer, false).to_string().len() < 2000);
+}
+
+#[test]
 fn the_list_has_an_end() {
     let air = air();
     let mut s = air.engine.state.hold();

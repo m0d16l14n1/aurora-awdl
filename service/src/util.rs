@@ -60,6 +60,28 @@ pub fn unbase64(text: &str) -> Option<Vec<u8>> {
     (bits != 6 && chars.all(|c| c == b'=')).then_some(out)
 }
 
+/// The start of what this says, for the log: another device may have sent it, and megabytes of it
+pub fn brief(what: std::fmt::Arguments, bytes: usize) -> String {
+    struct Brief(String, usize);
+    impl std::fmt::Write for Brief {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            let room = self.1 - self.0.len();
+            if text.len() <= room {
+                self.0.push_str(text);
+                return Ok(());
+            }
+            self.0.push_str(&text[..text.floor_char_boundary(room)]);
+            self.1 = self.0.len();
+            Err(std::fmt::Error) // the rest is not even made
+        }
+    }
+    let mut brief = Brief(String::new(), bytes);
+    if std::fmt::write(&mut brief, what).is_err() {
+        brief.0.push('…');
+    }
+    brief.0
+}
+
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
@@ -233,5 +255,19 @@ mod clock {
         // SAFETY: the pointer leads to a u64
         unsafe { QueryUnbiasedInterruptTime(&mut t) };
         Duration::from_nanos(t.saturating_mul(100))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_start_of_it() {
+        assert_eq!(brief(format_args!("{:?}", ["a", "b"]), 10), r#"["a", "b"]"#);
+        assert_eq!(brief(format_args!("{:?}", ["a", "b"]), 9), r#"["a", "b"…"#);
+        assert_eq!(brief(format_args!("яяя"), 3), "я…");
+        let long = serde_json::json!({"FileName": "x".repeat(1 << 24)});
+        assert_eq!(brief(format_args!("{long}"), 20), r#"{"FileName":"xxxxxxx…"#);
     }
 }
