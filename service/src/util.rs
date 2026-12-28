@@ -121,16 +121,34 @@ pub fn boot_id() -> &'static str {
     })
 }
 
-/// For tests: a folder that is gone with this
-#[cfg(test)]
+/// The name in the settings of the desktop, else the one on the network
+#[cfg(target_os = "linux")]
+pub fn computer_name() -> String {
+    let pretty = std::fs::read_to_string("/etc/machine-info").ok().and_then(|text| {
+        let set = text.lines().find_map(|l| l.strip_prefix("PRETTY_HOSTNAME="))?.trim().trim_matches(['"', '\'']).to_string();
+        (!set.is_empty()).then_some(set)
+    });
+    let host = || std::fs::read_to_string("/proc/sys/kernel/hostname").map(|h| h.trim().to_string()).unwrap_or_default();
+    pretty.unwrap_or_else(host)
+}
+
+/// A folder that is gone with this, and that no other user can look into
 pub struct TempDir(std::path::PathBuf);
 
-#[cfg(test)]
 impl TempDir {
+    pub fn make() -> std::io::Result<TempDir> {
+        let path = std::env::temp_dir().join(format!("aurora-awdl-{}", token_hex(8)));
+        #[allow(unused_mut)]
+        let mut how = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut how, 0o700);
+        how.create(&path)?;
+        Ok(TempDir(path))
+    }
+
+    #[cfg(test)]
     pub fn new() -> TempDir {
-        let path = std::env::temp_dir().join(format!("awdl-test-{}", token_hex(8)));
-        std::fs::create_dir(&path).unwrap();
-        TempDir(path)
+        Self::make().unwrap()
     }
 
     pub fn path(&self) -> &std::path::Path {
@@ -138,7 +156,6 @@ impl TempDir {
     }
 }
 
-#[cfg(test)]
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);

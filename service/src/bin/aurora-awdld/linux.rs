@@ -53,15 +53,7 @@ pub fn other_job(args: &[String]) -> Option<ExitCode> {
     })
 }
 
-/// The name in the settings of the desktop, else the one on the network
-pub fn computer_name() -> String {
-    let pretty = std::fs::read_to_string("/etc/machine-info").ok().and_then(|text| {
-        let set = text.lines().find_map(|l| l.strip_prefix("PRETTY_HOSTNAME="))?.trim().trim_matches(['"', '\'']).to_string();
-        (!set.is_empty()).then_some(set)
-    });
-    let host = || std::fs::read_to_string("/proc/sys/kernel/hostname").map(|h| h.trim().to_string()).unwrap_or_default();
-    pretty.unwrap_or_else(host)
-}
+pub use awdl::util::computer_name;
 
 pub fn run(setup: super::Setup) -> ExitCode {
     logger::start(setup.verbose, None);

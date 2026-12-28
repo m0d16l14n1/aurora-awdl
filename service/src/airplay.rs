@@ -155,7 +155,8 @@ fn on_awdl(ifname: &str, time: Duration) -> Result<Vec<Target>> {
     if link.find().is_none() {
         return Ok(Vec::new());
     }
-    Ok(look(&link.ready()?, &[AIRPLAY_SERVICE, RAOP_SERVICE], time)?.into_iter().map(Target::from).collect())
+    let found = look(&link.ready()?, &[AIRPLAY_SERVICE, RAOP_SERVICE], time)?;
+    Ok(found.into_iter().filter(|s| s.service_type == AIRPLAY_SERVICE).map(Target::from).collect())
 }
 
 /// What avahi knows of the other networks. One receiver that does not answer must not hide the others: what

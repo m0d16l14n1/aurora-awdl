@@ -70,16 +70,25 @@ fn slice(left: Option<Duration>) -> Option<Duration> {
 
 /// Wait until there is something to read (or the end, or an error). False: not in this time, or `stop`.
 pub fn readable<S: Pollable>(sock: &S, timeout: Option<Duration>, stop: &dyn Fn() -> bool) -> io::Result<bool> {
+    wait(sock, false, timeout, stop)
+}
+
+fn wait<S: Pollable>(sock: &S, write: bool, timeout: Option<Duration>, stop: &dyn Fn() -> bool) -> io::Result<bool> {
     let end = timeout.map(|t| Instant::now() + t);
     loop {
         let left = end.map(|e| e.saturating_duration_since(Instant::now()));
-        if poll(sock, false, slice(left))? {
+        if poll(sock, write, slice(left))? {
             return Ok(true);
         }
         if left.is_some_and(|l| l.is_zero()) || stop() {
             return Ok(false);
         }
     }
+}
+
+/// Wait until there is room to write something. False: not in this time, or `stop`.
+pub fn writable<S: Pollable>(sock: &S, timeout: Duration, stop: &dyn Fn() -> bool) -> io::Result<bool> {
+    wait(sock, true, Some(timeout), stop)
 }
 
 /// Connect within `timeout`. The buffers are in place before, as the window's scale is settled then.

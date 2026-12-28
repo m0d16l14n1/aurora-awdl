@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Aurora Display</title>
+<style>
+  html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;
+            touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;
+            font-family:-apple-system,system-ui,sans-serif;}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000;}
+  #screen{max-width:100%;max-height:100%;width:100%;height:100%;object-fit:contain;display:block;
+          pointer-events:none;-webkit-user-drag:none;-webkit-touch-callout:none;}
+  #touchpad{position:fixed;inset:0;z-index:5;touch-action:none;-webkit-touch-callout:none;
+            -webkit-user-select:none;user-select:none;}
+  #hud{position:fixed;top:12px;right:12px;display:flex;gap:8px;z-index:10;opacity:.9;transition:opacity .3s;}
+  #hud.dim{opacity:.16;}
+  .btn{background:rgba(28,28,32,.86);color:#fff;border:1px solid rgba(255,255,255,.24);
+       border-radius:10px;padding:8px 12px;font-size:13px;backdrop-filter:blur(12px);}
+</style>
+</head>
+<body>
+<div id="wrap"><img id="screen" src="/stream.mjpg" draggable="false" alt="Aurora Display"></div>
+<div id="touchpad"></div>
+<div id="hud">
+  <span id="status" class="btn">Extended Display</span>
+  <button id="mode" class="btn">Touch: Direct</button>
+  <button id="rclick" class="btn">Right Click</button>
+  <button id="fs" class="btn">Full Screen</button>
+</div>
+<script>
+const img = document.getElementById('screen');
+const pad = document.getElementById('touchpad');
+const hud = document.getElementById('hud');
+const st = document.getElementById('status');
+const modeBtn = document.getElementById('mode');
+let hudTimer = null;
+let trackpadMode = false;
+function wakeHud(){
+  hud.classList.remove('dim');
+  clearTimeout(hudTimer);
+  hudTimer = setTimeout(()=>hud.classList.add('dim'), 3500);
+}
+wakeHud();
+modeBtn.addEventListener('click', e=>{
+  e.stopPropagation();
+  trackpadMode = !trackpadMode;
+  modeBtn.textContent = trackpadMode ? 'Touch: Trackpad' : 'Touch: Direct';
+  wakeHud();
+});
+document.getElementById('rclick').addEventListener('click', e=>{
+  e.stopPropagation();
+  enqueue({type:'btn', button:2, state:1});
+  enqueue({type:'btn', button:2, state:0});
+  wakeHud();
+});
+document.getElementById('fs').addEventListener('click', e=>{
+  e.stopPropagation();
+  if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+    document.documentElement.requestFullscreen().catch(()=>{});
+  } else if (document.exitFullscreen) {
+    document.exitFullscreen().catch(()=>{});
+  }
+});
+
+// Compute exact rendered content rectangle inside object-fit:contain <img>.
+function contentRect(){
+  const r = img.getBoundingClientRect();
+  const nw = img.naturalWidth || 1600, nh = img.naturalHeight || 1000;
+  const scale = Math.min(r.width / nw, r.height / nh);
+  const w = nw * scale, h = nh * scale;
+  return {left: r.left + (r.width - w) / 2, top: r.top + (r.height - h) / 2, width: Math.max(1, w), height: Math.max(1, h)};
+}
+function normPos(cx, cy){
+  const r = contentRect();
+  return {x: Math.max(0, Math.min(1, (cx - r.left) / r.width)),
+          y: Math.max(0, Math.min(1, (cy - r.top) / r.height))};
+}
+
+// Strictly ordered async queue so down/move/up never reorder or drop on iPadOS Safari.
+// What piles up during one round trip goes out together in the next one.
+const queue = [];
+let flushing = false;
+function enqueue(payload){
+  if (payload.type === 'move' && queue.length && queue[queue.length - 1].type === 'move') {
+    queue[queue.length - 1] = payload;
+  } else if (payload.type === 'rel' && queue.length && queue[queue.length - 1].type === 'rel') {
+    queue[queue.length - 1].dx += payload.dx;
+    queue[queue.length - 1].dy += payload.dy;
+  } else {
+    queue.push(payload);
+  }
+  if (!flushing) flushQueue();
+}
+async function flushQueue(){
+  flushing = true;
+  while (queue.length) {
+    const events = queue.splice(0, 256);
+    try {
+      await fetch('/input', {method:'POST', headers:{'Content-Type':'application/json'},
+                             body: JSON.stringify(events), credentials:'same-origin'});
+    } catch (_) {}
+  }
+  flushing = false;
+}
+
+// Prevent iPadOS Safari image-drag / rubber-band scroll on the touch surface.
+pad.addEventListener('touchstart', e=>{ e.preventDefault(); }, {passive:false});
+pad.addEventListener('touchmove', e=>{ e.preventDefault(); }, {passive:false});
+pad.addEventListener('contextmenu', e=>{ e.preventDefault(); });
+
+const activePts = new Map();
+let primaryId = null;
+let dragDown = false;
+let tpLast = null;
+let tpMoved = false;
+let twoFingerY = null;
+
+pad.addEventListener('pointerdown', e=>{
+  e.preventDefault();
+  wakeHud();
+  try { pad.setPointerCapture(e.pointerId); } catch (_) {}
+  activePts.set(e.pointerId, {x: e.clientX, y: e.clientY});
+  if (activePts.size === 2) {
+    // Two-finger gesture: release any single-finger drag and track vertical scroll.
+    if (dragDown) {
+      // Where the first finger is, not the second one
+      const first = activePts.get(primaryId) || {x: e.clientX, y: e.clientY};
+      const p = normPos(first.x, first.y);
+      enqueue(trackpadMode ? {type:'btn', button:0, state:0} : {type:'up', x:p.x, y:p.y, button:0});
+      dragDown = false;
+    }
+    const pts = Array.from(activePts.values());
+    twoFingerY = (pts[0].y + pts[1].y) / 2;
+    return;
+  }
+  if (primaryId !== null) return;
+  primaryId = e.pointerId;
+  if (trackpadMode) {
+    tpLast = {x: e.clientX, y: e.clientY};
+    tpMoved = false;
+  } else {
+    const p = normPos(e.clientX, e.clientY);
+    dragDown = true;
+    enqueue({type:'down', x:p.x, y:p.y, pressure:e.pressure||0.5, button:e.button||0, pointerType:e.pointerType});
+  }
+});
+
+pad.addEventListener('pointermove', e=>{
+  e.preventDefault();
+  if (activePts.has(e.pointerId)) activePts.set(e.pointerId, {x: e.clientX, y: e.clientY});
+  if (activePts.size === 2 && twoFingerY !== null) {
+    const pts = Array.from(activePts.values());
+    const avgY = (pts[0].y + pts[1].y) / 2;
+    const dy = avgY - twoFingerY;
+    if (Math.abs(dy) >= 18) {
+      enqueue({type:'wheel', deltaY: dy > 0 ? -1 : 1});
+      twoFingerY = avgY;
+    }
+    return;
+  }
+  if (e.pointerId !== primaryId && e.pointerType !== 'pen') return;
+  if (trackpadMode) {
+    if (!tpLast) return;
+    const dx = (e.clientX - tpLast.x) * 1.6;
+    const dy = (e.clientY - tpLast.y) * 1.6;
+    if (Math.abs(dx) + Math.abs(dy) > 1.5) tpMoved = true;
+    tpLast = {x: e.clientX, y: e.clientY};
+    enqueue({type:'rel', dx, dy});
+  } else {
+    if (!dragDown && e.pointerType !== 'pen') return;
+    const p = normPos(e.clientX, e.clientY);
+    enqueue({type:'move', x:p.x, y:p.y, pressure:e.pressure||0.5, button:e.button||0, pointerType:e.pointerType});
+  }
+});
+
+function endPointer(e){
+  activePts.delete(e.pointerId);
+  if (activePts.size < 2) twoFingerY = null;
+  if (e.pointerId !== primaryId) return;
+  primaryId = null;
+  if (trackpadMode) {
+    if (!tpMoved) {
+      enqueue({type:'btn', button:0, state:1});
+      enqueue({type:'btn', button:0, state:0});
+    }
+    tpLast = null;
+  } else if (dragDown) {
+    dragDown = false;
+    const p = normPos(e.clientX, e.clientY);
+    enqueue({type:'up', x:p.x, y:p.y, pressure:0, button:e.button||0, pointerType:e.pointerType});
+  }
+}
+pad.addEventListener('pointerup', endPointer);
+pad.addEventListener('pointercancel', endPointer);
+pad.addEventListener('wheel', e=>{
+  e.preventDefault();
+  enqueue({type:'wheel', deltaY:e.deltaY});
+}, {passive:false});
+// Browsers do not say when a picture stream stopped, so ask the server now and then.
+let lost = false;
+let checking = false;
+function restream(){ img.src = '/stream.mjpg?t=' + Date.now(); }
+async function check(){
+  if (checking || document.hidden) return;
+  checking = true;
+  const ctl = new AbortController();
+  const timer = setTimeout(()=>ctl.abort(), 6000);
+  try {
+    const r = await fetch('/info', {credentials:'same-origin', cache:'no-store', signal: ctl.signal});
+    const info = r.ok ? await r.json() : {over: true};
+    if (info.over) {
+      lost = true;
+      st.textContent = 'Display ended';
+    } else {
+      if (lost) restream();
+      lost = false;
+      st.textContent = 'Extended Display';
+    }
+  } catch (_) {
+    lost = true;
+    st.textContent = 'Reconnecting…';
+  }
+  clearTimeout(timer);
+  checking = false;
+}
+setInterval(check, 4000);
+img.addEventListener('error', ()=>{ lost = true; setTimeout(check, 1000); });
+document.addEventListener('visibilitychange', ()=>{ if (!document.hidden) { lost = true; check(); } });
+</script>
+</body>
+</html>

@@ -33,6 +33,8 @@ pub mod program;
 pub mod quic;
 pub mod serve;
 pub mod service;
+#[cfg(target_os = "linux")]
+pub mod sidecar;
 pub mod sock;
 pub mod tls;
 pub mod tlv;

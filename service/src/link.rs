@@ -322,8 +322,8 @@ impl mdns::Listener for Neighbors {
     }
 }
 
-/// Look for services of these types on this interface, for so long. What was found of the first one, with
-/// its devices entered as neighbours: the next thing is a connection to one of them.
+/// Look for services of these types on this interface, for so long. The devices found are
+/// entered as neighbours: the next thing is a connection to one of them.
 pub fn look(on: &Interface, types: &[&str], time: Duration) -> Result<Vec<ServiceRecord>> {
     let neighbors = Arc::new(Neighbors::start(on));
     let mdns = Mdns::start(mdns::Core::new(&on.name, types, Duration::ZERO), on.index, neighbors.clone())?;
@@ -336,7 +336,7 @@ pub fn look(on: &Interface, types: &[&str], time: Duration) -> Result<Vec<Servic
             break;
         }
     }
-    let found = types.first().map(|t| mdns.services(t)).unwrap_or_default();
+    let found: Vec<_> = types.iter().flat_map(|t| mdns.services(t)).collect();
     found.iter().filter_map(|s| s.ipv6).for_each(|ip| neighbors.know(ip));
     Ok(found)
 }
