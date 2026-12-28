@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::http::{Conn, Head, Http, Next, chunked, closed, headers, reason, stays_open};
-use crate::serve::{self, Place, Places};
+use crate::serve::{self, Busy, Place, Places};
 use crate::sock::{self, Stop};
 use crate::tls::Got;
 use crate::upload::Headers;
@@ -105,6 +105,9 @@ pub struct Request<'a> {
     pub headers: Headers,
     pub remote: &'a str,
     http: &'a mut Http<Plain>,
+    place: &'a Place,
+    /// Keeps the connection open while somebody answers
+    busy: Option<Busy>,
     /// Somebody looked at the body, or at least at how long it is
     looked: bool,
     /// The connection stays open for another one
@@ -132,15 +135,18 @@ impl Request<'_> {
 
     /// Hand over the body piece by piece, once `expect` allowed it.
     pub fn each(&mut self, mut take: impl FnMut(&[u8]) -> io::Result<()>) -> Answered {
+        self.busy = None; // a stranger may take for ever to send it
         loop {
             match self.http.next(Some(PATIENCE)) {
                 Ok(Next::Data(piece)) => take(piece)?,
-                Ok(Next::End) => return Ok(()),
+                Ok(Next::End) => break,
                 Ok(Next::Eof) => return Err(io::Error::new(io::ErrorKind::ConnectionReset, "it ended in the middle of a request").into()),
                 Ok(Next::Idle) => return Err(crate::http::timed_out(PATIENCE).into()),
                 Err(_) => return Err(Fault::Status(400)), // the chunks make no sense, or are too many
             }
         }
+        self.busy = Some(self.place.busy());
+        Ok(())
     }
 
     /// All of the body, if it is not longer than this
@@ -238,8 +244,7 @@ impl Server {
             sock.set_write_timeout(Some(PATIENCE))?;
             let mut http = Http::new(Plain { sock, stop: place.stop.clone() });
             while http.wait(PATIENCE) == Got::Data && let Head::Lines(lines) = http.head(PATIENCE)? {
-                let _busy = place.busy();
-                let Some(mut request) = read(&lines, &place.remote, &mut http) else {
+                let Some(mut request) = read(&lines, place, &mut http) else {
                     http.conn.write(&[b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"])?;
                     http.conn.sock.shutdown(Shutdown::Write)?;
                     while http.conn.read(&mut Vec::new(), Some(Duration::from_secs(1))) == Got::Data {}
@@ -265,14 +270,14 @@ impl Server {
     }
 }
 
-fn read<'a>(lines: &[String], remote: &'a str, http: &'a mut Http<Plain>) -> Option<Request<'a>> {
+fn read<'a>(lines: &[String], place: &'a Place, http: &'a mut Http<Plain>) -> Option<Request<'a>> {
     let mut first = lines.first()?.split_whitespace();
     let (Some(method), Some(target), Some(version), None) = (first.next(), first.next(), first.next(), first.next()) else { return None };
     let headers = headers(&lines[1..]).ok().filter(|_| version.starts_with("HTTP/1."))?;
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     Some(Request {
-        method: method.into(), path: path.into(), query: query.into(), remote, http, keep: stays_open(version, &headers), headers,
-        looked: false, answered: false,
+        method: method.into(), path: path.into(), query: query.into(), remote: &place.remote, http, keep: stays_open(version, &headers), headers,
+        place, busy: Some(place.busy()), looked: false, answered: false,
     })
 }
 
@@ -452,6 +457,23 @@ mod tests {
         assert_eq!(raw(addr, "POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nabc"), "", "half a request");
         let asks = "POST / HTTP/1.1\r\nExpect: 100-continue\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx";
         assert!(raw(addr, asks).starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n"));
+    }
+
+    /// All the connections one device may have promise a body and send none. It gets another one.
+    #[test]
+    fn half_a_request_makes_room() {
+        let (_server, addr) = server(|r| {
+            let body = r.body(10)?;
+            r.answer(200, &[], &body)
+        });
+        let half = || {
+            let mut sock = TcpStream::connect(addr).unwrap();
+            sock.write_all(b"POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nabc").unwrap();
+            sock
+        };
+        let _open: Vec<TcpStream> = (0..12).map(|_| half()).collect();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(raw(addr, "GET / HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 200 "));
     }
 
     #[test]

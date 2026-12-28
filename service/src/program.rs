@@ -19,11 +19,34 @@ pub fn on_path(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?).map(|dir| dir.join(name)).find(runs)
 }
 
+/// What we start is a program of its own. The signals that we hold back come to it: a browser that cannot be told
+/// to end holds up the end of the session. And Ctrl-C is meant for us, not for the browser.
+pub fn free(command: &mut Command) -> &mut Command {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let all_come = || {
+            // SAFETY: the set lives until after the calls, and both may be made between fork and exec
+            match unsafe {
+                let mut none: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut none);
+                libc::pthread_sigmask(libc::SIG_SETMASK, &none, std::ptr::null_mut())
+            } {
+                0 => Ok(()),
+                e => Err(io::Error::from_raw_os_error(e)),
+            }
+        };
+        // SAFETY: that is all it does
+        unsafe { command.process_group(0).pre_exec(all_come) };
+    }
+    command
+}
+
 /// Run it and take what it writes. If it is not done by then it is ended: what it wrote so far counts, but
 /// it did not work.
 pub fn ask(command: &mut Command, time: Duration) -> io::Result<(Vec<u8>, bool)> {
     let end = Instant::now() + time;
-    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut child = free(command).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
     let mut from = child.stdout.take().unwrap();
     let (tx, rx) = channel();
     // A program it started may keep the pipe open for longer than we want to wait
@@ -50,7 +73,7 @@ pub fn ask(command: &mut Command, time: Duration) -> io::Result<(Vec<u8>, bool)>
 pub fn tell(command: &mut Command, input: &[u8], time: Duration) -> io::Result<bool> {
     let end = Instant::now() + time;
     // Not a pipe for what it writes: one that stays to serve the clipboard would hold it open
-    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    let mut child = free(command).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
     let (mut to, input) = (child.stdin.take().unwrap(), input.to_vec());
     thread::spawn(move || to.write_all(&input));
     Ok(ended(child, end))
@@ -93,5 +116,25 @@ mod tests {
         assert!(began.elapsed() < Duration::from_secs(3));
         assert!(ask(&mut Command::new("/no/such/program"), long).is_err());
         assert!(on_path("sh").is_some() && on_path("no such program").is_none());
+    }
+
+    /// As `aurora-awdl` does it, which waits for its signals
+    #[test]
+    fn signals_reach_what_we_start() {
+        let mut out = Vec::new();
+        // SAFETY: the sets live here, and the mask is only the one of this thread
+        unsafe {
+            let (mut held, mut before): (libc::sigset_t, libc::sigset_t) = std::mem::zeroed();
+            libc::sigemptyset(&mut held);
+            libc::sigaddset(&mut held, libc::SIGTERM);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &held, &mut before);
+            out.extend(ask(Command::new("sh").args(["-c", "grep SigBlk: /proc/$$/status; cut -d' ' -f5 /proc/$$/stat; echo $$"]), Duration::from_secs(10)));
+            libc::pthread_sigmask(libc::SIG_SETMASK, &before, std::ptr::null_mut());
+        }
+        let text = String::from_utf8(out.remove(0).0).unwrap();
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let blocked = u64::from_str_radix(words[1], 16).unwrap(); // the shell holds back a signal of its own for a moment
+        assert_eq!(blocked & 1 << (libc::SIGTERM - 1), 0, "{text}");
+        assert_eq!(words[2], words[3], "a group of its own: {text}");
     }
 }

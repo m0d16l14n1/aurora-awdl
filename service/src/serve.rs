@@ -220,6 +220,13 @@ impl Place {
         Some(Place { places: places.clone(), number, remote: remote.into(), stop })
     }
 
+    /// The other side has just said something
+    pub fn heard(&self) {
+        if let Some(t) = self.places.open.hold().taken.get_mut(&self.number) {
+            t.since = Instant::now();
+        }
+    }
+
     /// The connection is needed for as long as this is there
     pub fn busy(&self) -> Busy {
         if let Some(t) = self.places.open.hold().taken.get_mut(&self.number) {
@@ -268,7 +275,7 @@ mod tests {
         drop(working);
         assert!(!third.stop.is_set());
         let (b, c, d) = (take("b").unwrap(), take("c").unwrap(), take("d").unwrap());
-        drop(b.busy()); // it has just said something
+        b.heard();
         let e = take("e").unwrap();
         assert_eq!([&third, &b, &c, &d, &e].map(|p| p.stop.is_set()), [false, false, true, false, false]);
         drop(more);

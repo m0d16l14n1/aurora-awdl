@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 use std::str::FromStr;
+use std::sync::mpsc::{TryRecvError, channel};
 use std::time::Duration;
 
 use awdl::airplay::{self, Client, Receiver, Target};
@@ -270,7 +271,18 @@ fn display(typed: &Typed) -> Done {
                 node: typed.text("--pipewire-node").map(String::from), input: !typed.has("--view-only"), ..usual
             };
             let end = Signals::hold(&[libc::SIGINT, libc::SIGTERM]);
-            DisplayServer::start(options).and_then(|display| {
+            // The desktop asks the user first, and Ctrl-C must not wait for the answer. The question goes away with us.
+            let (tell, started) = channel();
+            std::thread::spawn(move || tell.send(DisplayServer::start(options)));
+            let display = loop {
+                match started.try_recv() {
+                    Ok(display) => break display,
+                    Err(TryRecvError::Empty) if end.wait_for(Duration::from_millis(50)) => return Ok(Ok(130)),
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => break Err(Error::bad("the display did not start")),
+                }
+            };
+            display.and_then(|display| {
                 say("Open one of these on the other device. The first device that does has the display for itself:");
                 display.urls().iter().for_each(|url| say(format!("  {url}")));
                 while !end.wait_for(Duration::from_millis(500)) {

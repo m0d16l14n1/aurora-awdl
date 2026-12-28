@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::Source;
-use crate::program::{ask, on_path};
+use crate::program::{ask, free, on_path};
 use crate::util::{Event, Lock, TempDir};
 use crate::Error;
 
@@ -288,7 +288,7 @@ impl Hub {
             if self.stop.is_set() {
                 return false; // stop() has already looked for a program to end
             }
-            match command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
+            match free(&mut command).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
                 Ok(new) => child.insert(new).stdout.take().unwrap(),
                 Err(e) => {
                     log::warn!("The capture did not start: {}", Error::from(e));
@@ -320,9 +320,9 @@ impl Hub {
         let (mut worked, mut failed) = (false, 0);
         while !self.stop.is_set() && failed < RETRIES {
             let next = Instant::now() + every;
-            let taken = ask(Command::new(program).args(["-b", "-n", "-f", "-o"]).arg(&file), Duration::from_secs(3));
+            let taken = self.run(Command::new(program).args(["-b", "-n", "-f", "-o"]).arg(&file), Duration::from_secs(3));
             match std::fs::read(&file) {
-                Ok(picture) if picture.starts_with(START) && matches!(taken, Ok((_, true))) => {
+                Ok(picture) if picture.starts_with(START) && taken => {
                     self.publish(picture);
                     (worked, failed) = (true, 0);
                 }
@@ -331,6 +331,23 @@ impl Hub {
             self.stop.wait(next.saturating_duration_since(Instant::now()));
         }
         worked
+    }
+
+    /// Run it for at most this long, and not for longer than we are wanted. True if it worked.
+    fn run(&self, command: &mut Command, time: Duration) -> bool {
+        let end = Instant::now() + time;
+        let nothing = free(command).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let Ok(mut child) = nothing.spawn() else { return false };
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) if Instant::now() < end && !self.stop.wait(Duration::from_millis(5)) => {}
+                _ => break,
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        false
     }
 
     /// One picture, again and again, so that whoever looks sees that the connection is alive
@@ -444,16 +461,22 @@ mod tests {
     fn screenshots() {
         let folder = TempDir::new();
         let program = folder.path().join("shoot");
-        // Works the second time
-        let script = format!("#!/bin/sh\n[ \"$1 $2 $3 $4\" = '-b -n -f -o' ] || exit 9\n{ONE} >\"$5\"\ncd \"${{0%/*}}\"; [ -e again ] || {{ touch again; exit 1; }}\n");
+        // Works the second time, and hangs once it is told to
+        let script = format!("#!/bin/sh\n[ \"$1 $2 $3 $4\" = '-b -n -f -o' ] || exit 9\n{ONE} >\"$5\"\ncd \"${{0%/*}}\"; [ -e hang ] && {{ touch hangs; exec sleep 30; }}; [ -e again ] || {{ touch again; exit 1; }}\n");
         std::fs::write(&program, script).unwrap();
         std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let hub = Arc::new(Hub::default());
         let (runs, mut plans) = (hub.clone(), vec![Plan { name: "shoot", how: How::Screenshots(program, Duration::from_millis(10)) }]);
         let thread = std::thread::spawn(move || runs.capture(&wanted(Source::Auto), false, || plans.pop()));
         assert_eq!(hub.latest(2, Duration::from_secs(10)).unwrap().1, picture(b"x").into());
+        std::fs::write(folder.path().join("hang"), "").unwrap();
+        while !folder.path().join("hangs").exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let began = Instant::now();
         hub.stop();
         thread.join().unwrap();
+        assert!(began.elapsed() < Duration::from_secs(1));
     }
 
     /// The command for the portal, with a test source in place of the screen

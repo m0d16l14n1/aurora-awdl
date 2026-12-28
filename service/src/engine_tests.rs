@@ -1100,7 +1100,7 @@ fn many_shares<L: http::Link>(port: fn(&On) -> u16, link: impl Fn(SocketAddrV6) 
     assert_eq!((air.ended(&d)["state"].clone(), state(&c)), ("done".into(), "failed".into()));
     assert!(next.upload(&files, &mut |_, _| {}).is_err());
 
-    // The sender leaves with a yes: another connection may still use it, but not for long
+    // The sender leaves with a yes: another connection may still use it
     let (mut left, files, e, _) = accepted("e");
     left.link.close();
     left.upload(&files, &mut |_, _| {}).unwrap();
@@ -1110,6 +1110,16 @@ fn many_shares<L: http::Link>(port: fn(&On) -> u16, link: impl Fn(SocketAddrV6) 
     assert!(air.busy());
     assert_eq!((air.ended(&f)["state"].clone(), air.transfer(&f)["error"].clone()), ("failed".into(), "The sender never sent the files".into()));
     assert!(!air.busy());
+    // Also when nobody waits for it any more: a phone had to fetch the originals from its cloud first
+    gone.upload(&files, &mut |_, _| {}).unwrap();
+    assert_eq!(air.ended(&f)["state"], "done");
+    // But not once it asks for something else
+    let (mut gone, files, g, _) = accepted("g");
+    gone.link.close();
+    assert_eq!(air.ended(&g)["state"], "failed");
+    let (mut next, others, h, _) = accepted("h");
+    next.upload(&others, &mut |_, _| {}).unwrap();
+    assert_eq!(air.ended(&h)["state"], "done");
     assert!(gone.upload(&files, &mut |_, _| {}).is_err());
 }
 

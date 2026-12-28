@@ -361,6 +361,7 @@ async fn request(caller: Arc<Caller>, mut send: SendStream, mut r: Reader) {
         return;
     };
     let (post, path) = (headers.text(":method") == "POST", headers.text(":path").to_string());
+    caller.granted.place.heard();
     if post {
         caller.host.peer(remote);
     }
@@ -390,7 +391,7 @@ async fn request(caller: Arc<Caller>, mut send: SendStream, mut r: Reader) {
         return;
     }
     // On a thread of its own: an /Ask waits for the user, and the network must go on meanwhile
-    let _busy = caller.granted.place.busy();
+    let busy = caller.granted.place.busy();
     let gone = Arc::new(AtomicBool::new(false));
     let mut work = spawn_blocking({
         let (caller, gone, path) = (caller.clone(), gone.clone(), path.clone());
@@ -407,6 +408,7 @@ async fn request(caller: Arc<Caller>, mut send: SendStream, mut r: Reader) {
     if path == "/Ask" && status == 200 {
         caller.widen();
     }
+    drop(busy); // a stranger may never take the answer
     answer(&mut send, &path, status, payload.as_ref()).await;
 }
 
@@ -784,6 +786,72 @@ impl Drop for H3 {
         thread::spawn(move || {
             wait(&rt, 2 * GOODBYE);
             rt.shutdown_background();
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::http::Offer;
+    use crate::upload::UploadGrants;
+
+    struct Nobody(UploadGrants);
+
+    impl Receiver for Nobody {
+        fn dir(&self) -> PathBuf {
+            std::env::temp_dir()
+        }
+
+        fn grants(&self) -> &UploadGrants {
+            &self.0
+        }
+
+        fn received(&self, _: &str, _: &[PathBuf], _: &str) -> bool {
+            false
+        }
+    }
+
+    impl Host for Nobody {
+        fn names(&self) -> (String, String) {
+            Default::default()
+        }
+
+        fn ask(&self, _: &mut Offer, _: &mut dyn FnMut() -> bool) -> bool {
+            false
+        }
+    }
+
+    /// All the connections one device may have wait for it to take our answer. It gets another one.
+    #[test]
+    fn nobody_takes_the_answers() {
+        let here = |port| SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0);
+        let server = Server::start(here(0), &Cert::make("test").unwrap(), Arc::new(Nobody(UploadGrants::new(Duration::ZERO)))).unwrap();
+        let mut tls = (*tls::client_config().unwrap()).clone();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut nothing = TransportConfig::default();
+        nothing.stream_receive_window(0u32.into());
+        let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+        config.transport_config(Arc::new(nothing));
+        let rt = runtime().unwrap();
+        let endpoint = endpoint(&rt, here(0), None).unwrap();
+        let connect = || endpoint.connect_with(config.clone(), here(server.port()).into(), "aurora").unwrap();
+        let mut request = Vec::new();
+        h3::put_frame(&mut request, h3::HEADERS, &h3::encode(&[(":method", "POST"), (":scheme", "https"), (":authority", "x"), (":path", "/Discover")]));
+        rt.block_on(async {
+            let mut open = Vec::new();
+            for _ in 0..12 {
+                let conn = connect().await.unwrap();
+                let (mut send, recv) = conn.open_bi().await.unwrap();
+                send.write_all(&request).await.unwrap();
+                send.finish().unwrap();
+                open.push((conn, send, recv));
+            }
+            sleep(Duration::from_millis(500)).await;
+            assert!(open.iter().all(|(conn, ..)| conn.close_reason().is_none()));
+            connect().await.expect("a place");
         });
     }
 }

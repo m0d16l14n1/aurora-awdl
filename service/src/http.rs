@@ -655,6 +655,7 @@ fn connection(host: &Arc<dyn Host>, config: &Arc<ServerConfig>, sock: TcpStream,
     let mut c = Conversation { host, http: Http::new(tls), remote, granted: Granted::new(host.clone(), place.clone()), room: Arc::default(), keep: true };
     let mut idle = FIRST_REQUEST;
     while c.keep && c.http.wait(idle) == Got::Data {
+        place.heard();
         let Head::Lines(lines) = c.http.head(STALL)? else { break };
         match c.request(&lines) {
             Ok(next) => idle = next,
@@ -730,8 +731,9 @@ impl Conversation<'_> {
             self.refuse(status);
             return Ok(REQUEST_IDLE);
         }
-        let (http, _busy) = (&mut self.http, self.granted.place.busy());
+        let (http, busy) = (&mut self.http, self.granted.place.busy());
         let (status, payload) = respond(&**self.host, path, &body.data, &self.granted, &mut || http.hung_up());
+        drop(busy); // a stranger may never take the answer
         self.answer(status, payload.as_ref(), false);
         Ok(REQUEST_IDLE)
     }
