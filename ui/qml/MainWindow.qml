@@ -59,7 +59,7 @@ Window {
                 }
                 // Closing the window keeps this page, but then nobody is looking at it
                 readonly property bool looked: window.seen && window.page === "settings"
-                function look(on: bool) { Awdl.call("view", {name: "settings", on: on, quiet: true}); }
+                function look(on: bool) { Awdl.call("view", {name: "settings", on: on}); }
                 onLookedChanged: look(looked)
                 Component.onCompleted: if (looked) look(true)
                 Component.onDestruction: look(false)

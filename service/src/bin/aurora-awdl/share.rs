@@ -165,8 +165,8 @@ pub fn discover(c: &mut Client, time: Option<Duration>) -> Result<u8> {
 }
 
 fn unanswered(count: usize) -> String {
-    let who = if count == 1 { "One Apple device is near but doesn’t".into() } else { format!("{count} Apple devices are near but don’t") };
-    format!("{who} answer. Unlock it, and in AirDrop let everyone send.")
+    let (who, it) = if count == 1 { ("One Apple device is near but doesn’t".into(), "it") } else { (format!("{count} Apple devices are near but don’t"), "them") };
+    format!("{who} answer. Unlock {it}, and in AirDrop let everyone send.")
 }
 
 /// The devices `want` may mean: those of exactly that name or ID, else those it is a part of
@@ -371,7 +371,8 @@ mod tests {
         assert_eq!(nobody(&[device("Anna", "", "phone"), busy], "Otto"), "No device called “Otto” nearby. There is: Anna, Busy (takes no files now)");
         let mut mute = device("", "", "phone");
         (mute["resolved"], mute["silent"]) = (false.into(), true.into());
-        assert_eq!(nobody(&[mute], ""), "No device nearby. One Apple device is near but doesn’t answer. Unlock it, and in AirDrop let everyone send.");
+        assert_eq!(nobody(&[mute.clone()], ""), "No device nearby. One Apple device is near but doesn’t answer. Unlock it, and in AirDrop let everyone send.");
+        assert!(nobody(&[mute.clone(), mute], "").ends_with("2 Apple devices are near but don’t answer. Unlock them, and in AirDrop let everyone send."));
     }
 
     #[test]

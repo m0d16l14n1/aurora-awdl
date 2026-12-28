@@ -190,7 +190,8 @@ int main(int argc, char **argv)
     if (demo.isNull() && !words.contains("--alone"_L1)) {
         if (handOver(args))
             return 0;
-        if (words.contains("--quit"_L1))
+        // Nothing to end; and "--failed ID FILES…" (docs/ui.md) is only for one that saw that transfer
+        if (words.contains("--quit"_L1) || words.value(0) == "--failed"_L1)
             return 0;
         server.setSocketOptions(QLocalServer::UserAccessOption);
         if (!server.listen(serverName())) {
