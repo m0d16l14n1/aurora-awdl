@@ -23,8 +23,10 @@ struct Radio {
     looks: Option<LinkState>,
     /// It fails to turn on so many times
     refuse: u32,
-    /// The next look at it panics
+    /// The next look at it panics, or turning it on
     broken: bool,
+    /// So does the next news of this name, or of a transfer in this state
+    broken_news: Option<&'static str>,
     services: Vec<u8>,
     /// It does not take so many of them
     refuse_services: u32,
@@ -49,6 +51,7 @@ impl System for Fake {
     fn set_up(&self, on: bool) -> io::Result<()> {
         let mut r = self.0.hold();
         r.turned_off += usize::from(!on);
+        assert!(!(on && std::mem::take(&mut r.broken)), "this is part of a test");
         if on && r.refuse > 0 {
             r.refuse -= 1;
             return Err(io::Error::other("no luck"));
@@ -121,11 +124,16 @@ fn air_with(change: impl FnOnce(&mut Options)) -> Air {
         },
     };
     change(&mut options);
-    let radio = Radio { there: true, index: 1, up: false, looks: None, refuse: 0, broken: false, services: vec![], refuse_services: 0, turned_off: 0 };
+    let radio = Radio { there: true, index: 1, up: false, looks: None, refuse: 0, broken: false, broken_news: None, services: vec![], refuse_services: 0, turned_off: 0 };
     let radio = Arc::new(Mutex::new(radio));
     let told = Told::default();
     let to = told.clone();
-    let tell: Tell = Box::new(move |signal, args| to.hold().push((signal, args)));
+    let of = radio.clone();
+    let tell: Tell = Box::new(move |signal, args| {
+        let broken = of.hold().broken_news.take_if(|what| signal == *what || signal == "TransferChanged" && args[0]["state"] == **what);
+        assert!(broken.is_none(), "this is part of a test");
+        to.hold().push((signal, args));
+    });
     let engine = Engine::new(Link::on("lo", Box::new(Fake(radio.clone()))), options, tell).unwrap();
     Air { engine, radio, told, _dir: dir }
 }
@@ -321,6 +329,14 @@ fn a_failed_start_is_tried_again() {
     air.set_enabled(false);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!((air.state()["status"].clone(), air.state()["wanted"].clone()), ("off".into(), false.into()));
+}
+
+#[test]
+fn a_start_with_a_bug_in_it_is_tried_again() {
+    let air = air();
+    air.radio.hold().broken = true;
+    air.turn_on();
+    assert_eq!(air.statuses(), ["starting", "error", "starting", "on"]);
 }
 
 #[test]
@@ -815,6 +831,9 @@ fn files_of_an_earlier_run() {
     let bad = air.recover(None, vec!["b".into()], || Moved::failed("the disk is full"));
     assert_eq!(air.ended(&good)["paths"], json!(["/there/a"]));
     assert_eq!(air.ended(&bad)["error"], "could not save the files: the disk is full");
+    let bug = air.recover(None, vec!["c".into()], || panic!("this is part of a test"));
+    assert_eq!(air.ended(&bug)["error"], "could not save the files: AWDL sharing has a bug here (its log says where)");
+    assert_eq!(air.engine.state.hold().saving, 0);
 }
 
 #[test]
@@ -1169,6 +1188,39 @@ fn a_device_that_does_not_answer() {
         silent(&air)
     });
     assert!(air.told("PeersChanged").pop().unwrap()[0][0]["silent"] == true); // the programs know it too
+}
+
+#[test]
+fn a_bug_while_it_sends() {
+    let ((phone, port), air) = (receiver(), air());
+    air.turn_on();
+    let answer = answers_with(&phone, true);
+    air.radio.hold().broken_news = Some("sending");
+    let id = air.send_to(port);
+    let t = air.ended(&id);
+    assert_eq!((&t["state"], &t["error"]), (&"failed".into(), &"AWDL sharing has a bug here (its log says where)".into()));
+    wait_until("the search to end", || air.state()["browsing"] == false);
+    assert!(air.engine.state.hold().transfers[&id].stop.is_none());
+    answer.join().unwrap();
+    // The next one goes as always
+    let answer = answers_with(&phone, true);
+    assert_eq!(air.ended(&air.send_to(port))["state"], "done");
+    answer.join().unwrap();
+}
+
+#[test]
+fn a_bug_once_all_is_here() {
+    let ((other, port), air) = (receiver(), air());
+    air.turn_on();
+    Listener::peer(&**air, &phone("abc", "::1", port));
+    other.radio.hold().broken_news = Some("HandoffReceived");
+    let answer = answers_with(&other, true);
+    assert_eq!(air.ended(&air.send_text("abc", "https://example.org/", "A").unwrap())["state"], "done");
+    answer.join().unwrap();
+    let got = other.ended(other.last()["id"].as_str().unwrap());
+    assert_eq!((&got["state"], &got["error"]), (&"failed".into(), &"could not hand over the files".into()));
+    assert!(other.links().is_empty());
+    assert!(other.options.staging.join("A.webloc").is_file()); // the next start finds it there
 }
 
 #[test]

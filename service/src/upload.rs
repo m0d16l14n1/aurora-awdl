@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::archive::{self, Extractor, MAX_EXTRACT};
 use crate::serve::{Busy, Place};
-use crate::util::{Lock, hex, token_hex};
+use crate::util::{Lock, hex, token_hex, unless_it_panics};
 use crate::{Error, Result};
 
 /// No byte of an upload for this long: the sender is gone. AWDL goes silent for many seconds at a time
@@ -349,7 +349,8 @@ impl IncomingUpload {
         log::info!("Received {} file(s) into {}", self.files.len(), self.to.dir().display());
         self.total = self.total.max(done);
         self.tell_progress(self.total, true);
-        let ok = self.to.received(&self.id, &self.files, &self.remote);
+        // It reads links, which are the sender's bytes
+        let ok = unless_it_panics(|| Ok(self.to.received(&self.id, &self.files, &self.remote))).unwrap_or(false);
         self.to.ended(&self.id, &self.remote, ok, if ok { "" } else { "could not hand over the files" });
     }
 
