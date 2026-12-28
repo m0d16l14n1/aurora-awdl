@@ -7,6 +7,7 @@ to a server that records it, and must take the same answers.
 
 import datetime
 import gzip
+import itertools
 import json
 import os
 from pathlib import Path
@@ -121,8 +122,9 @@ class Recorder:
         self.sock.close()
 
     def run(self, answers):
-        """answers: per request (bytes, how): keep, close or early (in the middle of the body)"""
-        self.got, self.error = [], None
+        """answers: per request (bytes, how): keep, close, early (in the middle of the body) or hold (the
+        same, but it neither reads on nor hangs up until `let_go`)"""
+        self.got, self.error, self.let_go = [], None, threading.Event()
         self.thread = threading.Thread(target=self.serve, args=(list(answers),), daemon=True)
         self.thread.start()
 
@@ -145,10 +147,12 @@ class Recorder:
                     if not head:
                         break
                     data, how = answers.pop(0)
-                    body = f.read(100) if how == "early" else self.body(head, f)
+                    body = f.read(100) if how in ("early", "hold") else self.body(head, f)
                     self.got.append((number, head, body))
                     for i in range(0, len(data), 7 if len(data) < 300 else 1000):  # in pieces
                         conn.sendall(data[i:i + (7 if len(data) < 300 else 1000)])
+                    if how == "hold":
+                        self.let_go.wait(30)
                 f.close()
                 conn.close()
         except Exception as exc:
@@ -428,7 +432,7 @@ class SameHttp(unittest.TestCase):
         python_dir = self.folder("python")
         python = self.closing(Python(python_dir, self.tmp / "tls"))
         statuses = {}
-        for i in range(15 * ROUNDS):
+        for i in self.rounds(15, {200, 400, 401}, statuses):
             data, pieces = self.script()
             seed = self.rnd.random()
             want, got = [], []
@@ -445,7 +449,14 @@ class SameHttp(unittest.TestCase):
             self.assertEqual([(k, v[:2]) for k, v in tree(rust_dir).items()], [(k, v[:2]) for k, v in tree(python_dir).items()])
             for s, *_ in want:
                 statuses[s] = statuses.get(s, 0) + 1
-        self.assertLessEqual({200, 400, 401}, set(statuses), "the scripts were too tame")
+
+    def rounds(self, n, wanted, seen):
+        """So many times, and on until all that is wanted was seen"""
+        for i in itertools.count():
+            if i >= n * ROUNDS and wanted <= set(seen):
+                return
+            self.assertLess(i, 10 * n * ROUNDS, "the scripts are too tame")
+            yield i
 
     # ------------------------------------------------------------------------------------ clients
 
@@ -529,6 +540,41 @@ class SameHttp(unittest.TestCase):
             # On one computer the answer can be lost with the connection; that must be all that can happen
             self.assertIn(run(rec.port, [big]), ("The other device has not enough free space", "ConnectionReset"))
             rec.thread.join(10)
+
+    def test_refused_and_left_standing(self):
+        """It says no in the middle, and then neither reads what we send nor hangs up."""
+        rec = self.closing(Recorder(self.tmp / "tls"))
+        info = answer(200, plistlib.dumps({}, fmt=plistlib.FMT_BINARY))
+        big = self.tmp / "big.bin"
+        big.write_bytes(os.urandom(1 << 20) * 60)
+        rec.run([(info, "keep"), (info, "keep"), (b"HTTP/1.1 100 Continue\r\n\r\n" + answer(507), "hold")])
+        began = time.monotonic()
+        self.assertEqual(self.run_rust(rec.port, [big]), "The other device has not enough free space")
+        self.assertLess(time.monotonic() - began, 5)
+        rec.let_go.set()
+        rec.thread.join(10)
+        self.assertIsNone(rec.error)
+
+    def test_an_answer_that_never_comes(self):
+        """Every "go on" is something, but the time is for the answer."""
+        rec = self.closing(Recorder(self.tmp / "tls"))
+        go_on = b"HTTP/1.1 100 Continue\r\n\r\n"
+
+        def drip():
+            conn = rec.ctx.wrap_socket(rec.sock.accept()[0], server_side=True)
+            try:
+                for _ in range(100):
+                    conn.sendall(go_on)
+                    time.sleep(0.1)
+            except OSError:
+                pass
+            conn.close()
+        t = threading.Thread(target=drip)
+        t.start()
+        began = time.monotonic()
+        self.assertEqual(self.run_rust(rec.port, self.files(), 1.0), "TimedOut")
+        self.assertLess(time.monotonic() - began, 4)
+        t.join(12)
 
     # --------------------------------------------------------------------------------- both ways
 
