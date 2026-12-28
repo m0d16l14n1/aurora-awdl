@@ -62,7 +62,8 @@ impl Cert {
         Self::parse(cert.as_bytes(), key.as_bytes())
     }
 
-    fn parse(cert: &[u8], key: &[u8]) -> Result<Cert> {
+    /// Both as PEM
+    pub fn parse(cert: &[u8], key: &[u8]) -> Result<Cert> {
         let chain = CertificateDer::pem_slice_iter(cert).collect::<Result<Vec<_>, _>>().map_err(unusable)?;
         let key = PrivateKeyDer::from_pem_slice(key).map_err(unusable)?;
         let signer = rustls::crypto::ring::sign::any_supported_type(&key).map_err(unusable)?;

@@ -36,9 +36,17 @@ pub struct Pasteboard {
     pub elsewhere: bool,
 }
 
-struct Archive<'a>(&'a [Plist]);
+pub(super) struct Archive<'a>(&'a [Plist]);
 
 impl<'a> Archive<'a> {
+    /// The archive, and the object that everything else hangs on
+    pub(super) fn open(archive: &'a Plist) -> Result<(Archive<'a>, &'a Plist)> {
+        let bad = || Error::bad("an archive in a form we do not know");
+        let objects = Archive(archive.get("$objects").ok_or_else(bad)?.array());
+        let root = objects.at(archive.get("$top").and_then(|t| t.get("root")).ok_or_else(bad)?);
+        Ok((objects, root))
+    }
+
     /// The object itself, where this only points at it
     fn at(&self, mut v: &'a Plist) -> &'a Plist {
         for _ in 0..8 {
@@ -61,7 +69,7 @@ impl<'a> Archive<'a> {
     }
 
     /// A dictionary, or the object that stands for one
-    fn entries(&self, v: &'a Plist) -> Vec<(&'a str, &'a Plist)> {
+    pub(super) fn entries(&self, v: &'a Plist) -> Vec<(&'a str, &'a Plist)> {
         if v.get("NS.keys").is_some() {
             let keys = self.list(self.get(v, "NS.keys"));
             return keys.iter().map(|k| k.text().unwrap_or_default()).zip(self.list(v)).collect();
@@ -83,15 +91,13 @@ impl<'a> Archive<'a> {
 impl Pasteboard {
     pub fn read(data: &[u8]) -> Result<Pasteboard> {
         let archive = Plist::read(data)?;
-        let bad = || Error::bad("a clipboard in a form we do not know");
-        let objects = Archive(archive.get("$objects").ok_or_else(bad)?.array());
-        let root = objects.at(archive.get("$top").and_then(|t| t.get("root")).ok_or_else(bad)?);
+        let (objects, root) = Archive::open(&archive)?;
         if !matches!(root, Plist::Dict(_)) {
             return Ok(Pasteboard::default()); // nothing was copied
         }
         let info = objects.get(root, "UASharedPasteboardInfoWrapperPBInfoKey");
         let extra = objects.get(root, "UASharedPasteboardInfoWrapperExtraDataKey").data();
-        let size = objects.number(info, "UASharedPasteboardInfoDataSizeKey").ok_or_else(bad)?;
+        let size = objects.number(info, "UASharedPasteboardInfoDataSizeKey").ok_or_else(|| Error::bad("a clipboard of no size"))?;
         let mut left = MAX_KINDS;
         let mut items = Vec::new();
         for item in objects.list(objects.get(info, "UASharedPasteboardInfoItemsKey")) {
@@ -124,7 +130,10 @@ impl Pasteboard {
         }
         let mut all = Sha256::new();
         all.update([self.elsewhere as u8]);
-        // Several types are often the same bytes: each part is looked at once
+        // Several types are often the same bytes: each part is looked at once. Nor does it take long if they
+        // overlap: past this much, where a part is and all of the contents stand for it.
+        let mut left = 4 * self.contents.len();
+        let mut whole = false;
         let mut parts: HashMap<(usize, usize), [u8; 32]> = HashMap::new();
         for item in &self.items {
             let mut kinds: Vec<(&str, &Kind)> = item.iter().map(|k| (k.uti.as_str(), k)).collect();
@@ -142,13 +151,25 @@ impl Pasteboard {
                 } else {
                     all.update(first.get(uti).and_then(|k| {
                         let part = self.contents.get(k.offset..k.offset.checked_add(k.size)?)?;
-                        Some(*parts.entry((k.offset, k.size)).or_insert_with(|| Sha256::digest(part).into()))
+                        Some(*parts.entry((k.offset, k.size)).or_insert_with(|| match left.checked_sub(part.len()) {
+                            Some(less) => {
+                                left = less;
+                                Sha256::digest(part).into()
+                            }
+                            None => {
+                                whole = true;
+                                Sha256::digest([k.offset.to_le_bytes(), k.size.to_le_bytes()].concat()).into()
+                            }
+                        }))
                     }).unwrap_or([0; 32]));
                 }
             }
         }
         if self.elsewhere {
             all.update((self.size as u64).to_le_bytes());
+        }
+        if whole {
+            all.update(Sha256::digest(&self.contents));
         }
         Some(all.finalize().into())
     }
@@ -179,6 +200,13 @@ mod tests {
         let pb = Pasteboard::read(&archive(4, 1000)).unwrap();
         assert!(pb.items.iter().all(|i| i.len() == 1000) && pb.generation().is_some());
         assert!(Pasteboard::read(&archive(1000, 1000)).is_err());
+        // Each type a part of its own, and nearly all of the contents
+        let kinds = (0..4000).map(|n| Kind { uti: format!("type.{n}"), offset: n, size: 4_000_000 - n, ..Kind::default() }).collect();
+        let mut pb = Pasteboard { items: vec![kinds], contents: vec![1; 4_000_000], size: 4_000_000, elsewhere: false };
+        let before = pb.generation();
+        assert_eq!(pb.generation(), before);
+        pb.contents[3_999_999] = 2;
+        assert_ne!(pb.generation(), before);
         assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 }

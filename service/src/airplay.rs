@@ -113,7 +113,7 @@ impl Target {
     }
 
     /// Every way to it, the best one first
-    fn addresses(&self) -> Result<Vec<SocketAddr>> {
+    pub fn addresses(&self) -> Result<Vec<SocketAddr>> {
         let mut out = Vec::new();
         if let Some(ip) = self.ipv6 {
             let scope = if ip.is_unicast_link_local() { index_of(&self.ifname) } else { 0 };
@@ -136,7 +136,7 @@ fn index_of(ifname: &str) -> u32 {
 /// The receivers on the AWDL interface and, with `lan`, on the other networks. The first word on one that is
 /// on both has the AWDL interface.
 pub fn discover(ifname: &str, time: Duration, lan: bool) -> Vec<Target> {
-    let others = lan.then(|| thread::spawn(move || on_lan(time.min(Duration::from_secs(3)))));
+    let others = lan.then(|| thread::spawn(move || on_lan("_airplay._tcp", time.min(Duration::from_secs(3)))));
     let mut found = on_awdl(ifname, time).unwrap_or_else(|e| {
         log::debug!("No AirPlay receivers on {ifname}: {e}");
         Vec::new()
@@ -161,9 +161,9 @@ fn on_awdl(ifname: &str, time: Duration) -> Result<Vec<Target>> {
 
 /// What avahi knows of the other networks. One receiver that does not answer must not hide the others: what
 /// was found by the end of the time counts.
-fn on_lan(time: Duration) -> Vec<Target> {
+pub fn on_lan(service: &str, time: Duration) -> Vec<Target> {
     let Some(avahi) = program::on_path("avahi-browse") else { return Vec::new() };
-    let found = program::ask(Command::new(avahi).args(["-rtpk", "_airplay._tcp"]), time.max(Duration::from_secs(1)));
+    let found = program::ask(Command::new(avahi).args(["-rtpk", service]), time.max(Duration::from_secs(1)));
     found.map(|(out, _)| from_avahi(&String::from_utf8_lossy(&out))).unwrap_or_default()
 }
 

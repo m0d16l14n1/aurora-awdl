@@ -4,7 +4,11 @@
 //! After omclip (https://github.com/bydash-xyz/omclip), Copyright (c) 2026 Dash Shi, MIT License; its text is
 //! in companion/LICENSE.
 
+#[cfg(target_os = "linux")]
+pub mod bulk;
 pub mod crypto;
+#[cfg(target_os = "linux")]
+pub mod find;
 pub mod identity;
 pub mod opack;
 pub mod pasteboard;

@@ -6,10 +6,11 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustls::client::WantsClientCert;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, ring, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, ClientConnection, Connection, DigitallySignedStruct, ServerConfig, ServerConnection, SignatureScheme};
+use rustls::{ClientConfig, ClientConnection, ConfigBuilder, Connection, DigitallySignedStruct, ServerConfig, ServerConnection, SignatureScheme};
 
 use crate::cert::Cert;
 use crate::sock::{self, Stop};
@@ -92,13 +93,26 @@ pub fn own_cert_config() -> io::Result<Arc<ClientConfig>> {
     client_config_with(Arc::new(OwnCert(provider())))
 }
 
+/// For a server that wants to see this certificate. Its own is not looked at.
+pub fn client_config_showing(cert: &Cert) -> io::Result<Arc<ClientConfig>> {
+    let builder = client_builder(Arc::new(AnyCert))?;
+    Ok(finished(builder.with_client_auth_cert(cert.chain.clone(), cert.key.clone_key()).map_err(unusable)?))
+}
+
 fn client_config_with(verifier: Arc<dyn ServerCertVerifier>) -> io::Result<Arc<ClientConfig>> {
-    let mut config = ClientConfig::builder_with_provider(provider()).with_safe_default_protocol_versions().map_err(unusable)?
-        .dangerous().with_custom_certificate_verifier(verifier).with_no_client_auth();
+    Ok(finished(client_builder(verifier)?.with_no_client_auth()))
+}
+
+fn client_builder(verifier: Arc<dyn ServerCertVerifier>) -> io::Result<ConfigBuilder<ClientConfig, WantsClientCert>> {
+    let builder = ClientConfig::builder_with_provider(provider()).with_safe_default_protocol_versions().map_err(unusable)?;
+    Ok(builder.dangerous().with_custom_certificate_verifier(verifier))
+}
+
+fn finished(mut config: ClientConfig) -> Arc<ClientConfig> {
     config.enable_sni = false;
     // An iPhone shows its prompt only for a request on a connection of its own: do not tie two together
     config.resumption = rustls::client::Resumption::disabled();
-    Ok(Arc::new(config))
+    Arc::new(config)
 }
 
 /// What came of waiting for the other side

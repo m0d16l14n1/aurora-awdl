@@ -20,6 +20,8 @@ pub struct Identity {
     pub public: Vec<u8>,
     /// Without it every request for the clipboard is refused
     pub ids_id: String,
+    /// The public keys of the account's other devices, as far as they are in the files
+    pub others: Vec<Vec<u8>>,
 }
 
 impl Identity {
@@ -28,16 +30,17 @@ impl Identity {
             serde_json::from_slice(&std::fs::read(folder.join(name))?).map_err(|e| Error::bad(format!("cannot read {name}: {e}")))
         };
         let items = read(IDENTITY_FILE)?;
-        let keys = items.as_array().into_iter().flatten().find_map(|item| {
-            let entry = Value::decode(&unbase64(item["data"].as_str()?)?).ok()?;
-            Some((entry.get("edSK")?.data()?.to_vec(), entry.get("edPK")?.data()?.to_vec()))
-        });
+        let entries: Vec<Value> = items.as_array().into_iter().flatten()
+            .filter_map(|item| Value::decode(&unbase64(item["data"].as_str()?)?).ok()).collect();
+        let key = |entry: &Value, name| Some(entry.get(name)?.data()?.to_vec());
+        let keys = entries.iter().find_map(|entry| Some((key(entry, "edSK")?, key(entry, "edPK")?)));
         let (seed, public) = keys.ok_or_else(|| Error::bad(format!("no key in {IDENTITY_FILE}")))?;
         let ids_id = read(IDS_FILE)?["idsDeviceID"].as_str().unwrap_or_default().to_string();
         if ids_id.is_empty() {
             return Err(Error::bad(format!("no idsDeviceID in {IDS_FILE}")));
         }
-        Ok(Identity { seed, public, ids_id })
+        let others = entries.iter().filter_map(|entry| key(entry, "edPK")).filter(|k| *k != public).collect();
+        Ok(Identity { seed, public, ids_id, others })
     }
 
     /// Our name for ourselves on a connection: always the same for one identity

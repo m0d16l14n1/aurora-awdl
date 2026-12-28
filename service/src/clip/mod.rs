@@ -7,6 +7,9 @@
 //! - `mount`: files that are still on the other device, as files here
 //! - `pair`: which devices may take part, and how one becomes one of them
 //! - `share`: the clipboard shared with them
+//! - `apple`: what is copied on the user's Apple devices, with nothing installed there
+//! - `hub`: all of it for one desktop session, with its switch
+//! - `screen`: whether the screen is locked, while which nobody pastes
 //!
 //! ```no_run
 //! # use std::{path::Path, sync::Arc};
@@ -31,13 +34,18 @@
 //! # Ok(()) }
 //! ```
 
+pub mod apple;
 pub mod copy;
 pub mod data;
 mod fd;
+pub mod hub;
 pub mod lan;
 pub mod mount;
 pub mod pair;
+pub mod screen;
 pub mod share;
+#[cfg(test)]
+pub(crate) mod testing;
 mod told;
 mod tree;
 mod want;
@@ -51,6 +59,7 @@ use crate::util::{Lock, since_boot};
 use crate::Result;
 
 pub use copy::{Content, Copy, Data};
+pub use hub::Hub;
 pub use pair::Device;
 pub use share::Share;
 pub use told::Told;
@@ -113,7 +122,7 @@ pub fn private_dir(path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 #[track_caller]
-fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+pub(crate) fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !done() {
         assert!(std::time::Instant::now() < end, "no {what}");

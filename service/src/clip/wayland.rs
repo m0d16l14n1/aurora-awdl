@@ -35,7 +35,7 @@ use crate::{Error, Result, sock};
 
 const MANAGERS: [&str; 2] = ["ext_data_control_manager_v1", "zwlr_data_control_manager_v1"];
 /// On everything we put on the clipboard, so that we know it again when the compositor reports it
-const OWN_MIME: &str = "application/x-aurora-clip;id=";
+pub(super) const OWN_MIME: &str = "application/x-aurora-clip;id=";
 /// Of one offer; a program that offers more is broken
 const MAX_MIMES: usize = 64;
 /// Longer than that they do not fit into a message
@@ -78,6 +78,9 @@ impl Selection {
 
 /// A clipboard that can be read and set
 pub trait Board: Send + Sync {
+    /// What is there now; empty also without a desktop
+    fn selection(&self) -> Selection;
+
     /// The content in one of its types. None if something else was copied since, the program that owns it is
     /// silent for this time, or there are more than `limit` bytes.
     fn read(&self, selection: &Selection, mime: &str, limit: usize, silence: Duration) -> Option<Vec<u8>>;
@@ -561,6 +564,10 @@ impl Clipboard {
 }
 
 impl Board for Clipboard {
+    fn selection(&self) -> Selection {
+        Clipboard::selection(self)
+    }
+
     fn read(&self, selection: &Selection, mime: &str, limit: usize, silence: Duration) -> Option<Vec<u8>> {
         self.line()?.read(selection, mime, limit, silence).inspect_err(|e| log::debug!("reading the {mime} on the clipboard: {e}")).ok()
     }

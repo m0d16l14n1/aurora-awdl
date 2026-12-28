@@ -35,6 +35,10 @@ mod linux {
     }
 
     impl Board for Desk {
+        fn selection(&self) -> Selection {
+            self.0.hold().0.clone()
+        }
+
         fn read(&self, sel: &Selection, mime: &str, limit: usize, _: Duration) -> Option<Vec<u8>> {
             let data = {
                 let desk = self.0.hold();

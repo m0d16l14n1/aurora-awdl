@@ -338,20 +338,28 @@ impl mdns::Listener for Neighbors {
 /// Look for services of these types on this interface, for so long. The devices found are
 /// entered as neighbours: the next thing is a connection to one of them.
 pub fn look(on: &Interface, types: &[&str], time: Duration) -> Result<Vec<ServiceRecord>> {
+    look_for(on, types, time, &|_| false)
+}
+
+/// The same, but only until this one is there.
+pub fn look_for(on: &Interface, types: &[&str], time: Duration, wanted: &dyn Fn(&ServiceRecord) -> bool) -> Result<Vec<ServiceRecord>> {
+    const AGAIN: Duration = Duration::from_millis(800);
     let neighbors = Arc::new(Neighbors::start(on));
     let mdns = Mdns::start(mdns::Core::new(&on.name, types, Duration::ZERO), on.index, neighbors.clone())?;
-    let end = Instant::now() + time;
+    let (start, mut asked) = (Instant::now(), 0);
     loop {
-        types.iter().for_each(|t| mdns.ask(t));
-        let left = end.saturating_duration_since(Instant::now());
-        std::thread::sleep(left.min(Duration::from_millis(800)));
-        if left <= Duration::from_millis(800) {
-            break;
+        if start.elapsed() >= AGAIN * asked {
+            types.iter().for_each(|t| mdns.ask(t));
+            asked += 1;
         }
+        let found: Vec<_> = types.iter().flat_map(|t| mdns.services(t)).collect();
+        let left = time.saturating_sub(start.elapsed());
+        if left.is_zero() || found.iter().any(wanted) {
+            found.iter().filter_map(|s| s.ipv6).for_each(|ip| neighbors.know(ip));
+            return Ok(found);
+        }
+        std::thread::sleep(left.min(Duration::from_millis(100)));
     }
-    let found: Vec<_> = types.iter().flat_map(|t| mdns.services(t)).collect();
-    found.iter().filter_map(|s| s.ipv6).for_each(|ip| neighbors.know(ip));
-    Ok(found)
 }
 
 fn enter(on: &Interface, ip: Ipv6Addr, mac: Mac) {

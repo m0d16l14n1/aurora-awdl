@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only AND MIT
 //! The keys and the sealing of a connection. The primitives are ring's.
 
-use ring::{aead, agreement, hkdf, rand::SystemRandom, signature::Ed25519KeyPair};
+use ring::{aead, agreement, hkdf, rand::SystemRandom, signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey}};
 
 use crate::{Error, Result};
 
@@ -42,6 +42,17 @@ pub fn derive(secret: &[u8], salt: &[u8], info: &[u8]) -> Key {
 pub fn sign(seed: &[u8], message: &[u8]) -> Result<Vec<u8>> {
     let pair = Ed25519KeyPair::from_seed_unchecked(seed).map_err(failed("the key in the identity files is not usable"))?;
     Ok(pair.sign(message).as_ref().to_vec())
+}
+
+#[cfg(test)]
+pub fn public_of(seed: &[u8]) -> Vec<u8> {
+    use ring::signature::KeyPair;
+    Ed25519KeyPair::from_seed_unchecked(seed).unwrap().public_key().as_ref().to_vec()
+}
+
+/// Whether the holder of this public key signed that
+pub fn signed_by(public: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    UnparsedPublicKey::new(&ED25519, public).verify(message, signature).is_ok()
 }
 
 /// ChaCha20-Poly1305: `data` with its tag behind it

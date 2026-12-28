@@ -227,7 +227,7 @@ fn call(v: &Value) -> Result<Value> {
             json!([p.items.iter().map(kinds).collect::<Vec<_>>(), p.elsewhere, p.generation().map(|g| hex(&g))])
         }
         "companion" => {
-            let me = Identity { seed: vec![0x11; 32], public: vec![0xab; 32], ids_id: "IDS-TEST".into() };
+            let me = Identity { seed: vec![0x11; 32], public: vec![0xab; 32], ids_id: "IDS-TEST".into(), others: Vec::new() };
             let stop = Default::default();
             let port = v["port"].as_u64().unwrap() as u16;
             let run = || -> std::result::Result<Value, awdl::companion::session::Fault> {

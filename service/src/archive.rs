@@ -531,7 +531,7 @@ fn safe_parts(raw: &str) -> Result<Option<Vec<&str>>> {
 
 /// Shorten a name Linux cannot store. A Mac or iPhone counts 255 characters, Linux 255 bytes, so a long
 /// Cyrillic, Chinese or emoji name does not fit; the ending stays.
-fn fit_name(name: &str) -> String {
+pub fn fit_name(name: &str) -> String {
     if name.len() <= MAX_NAME_BYTES {
         return name.into();
     }

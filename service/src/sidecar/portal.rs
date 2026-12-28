@@ -264,41 +264,15 @@ impl Pointer for Portal {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader};
     use std::os::fd::AsFd;
-    use std::process::{Child, Command, Stdio};
     use std::sync::Mutex;
 
     use super::*;
-    use crate::program::on_path;
-    use crate::util::{Lock, TempDir};
+    use crate::testing::Bus;
+    use crate::util::Lock;
 
     const REQUEST: &str = "/org/freedesktop/portal/desktop/request/1_2/";
     const SESSION: &str = "/org/freedesktop/portal/desktop/session/1_2/aurora";
-
-    /// A bus of our own, that starts nothing by itself
-    struct Bus(Child, String, #[expect(dead_code, reason = "it is there for as long as the bus")] TempDir);
-
-    impl Bus {
-        fn start() -> Option<Bus> {
-            let folder = TempDir::new();
-            let conf = folder.path().join("bus.conf");
-            std::fs::write(&conf, format!(r#"<busconfig><type>session</type><listen>unix:dir={}</listen><policy context="default"><allow send_destination="*"
-                eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy></busconfig>"#, folder.path().display())).unwrap();
-            let mut child = Command::new(on_path("dbus-daemon")?).arg("--config-file").arg(conf).args(["--nofork", "--print-address=1"])
-                .stdout(Stdio::piped()).spawn().unwrap();
-            let mut address = String::new();
-            BufReader::new(child.stdout.take().unwrap()).read_line(&mut address).unwrap();
-            Some(Bus(child, address.trim().into(), folder))
-        }
-    }
-
-    impl Drop for Bus {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
 
     /// What the desktop makes of a request: the code and the size and node of a monitor, or no answer
     type Plan = fn(&str) -> Option<(u32, Option<(u32, Option<(i32, i32)>)>)>;
@@ -313,7 +287,7 @@ mod tests {
 
     impl Desktop {
         fn start(bus: &Bus, kinds: u32, plan: Plan) -> Desktop {
-            let conn = block_on(Builder::address(bus.1.as_str()).build()).unwrap();
+            let conn = block_on(Builder::address(bus.address()).build()).unwrap();
             let mut stream = MessageStream::from(&conn);
             block_on(conn.call_method(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", Some("org.freedesktop.DBus"), "RequestName", &(PORTAL, 4u32))).unwrap();
             let desktop = Desktop { conn: conn.clone(), calls: Arc::default(), me: Arc::default() };
@@ -388,7 +362,7 @@ mod tests {
     }
 
     fn open(bus: &Bus, pointer: bool, on_close: impl Fn() + Send + 'static) -> Result<Option<Portal>> {
-        Portal::open(&Ask { bus: Some(&bus.1), pointer, size: (1600, 1000), patience: Duration::from_millis(500) }, on_close)
+        Portal::open(&Ask { bus: Some(bus.address()), pointer, size: (1600, 1000), patience: Duration::from_millis(500) }, on_close)
     }
 
     fn fine(method: &str) -> Option<(u32, Option<(u32, Option<(i32, i32)>)>)> {

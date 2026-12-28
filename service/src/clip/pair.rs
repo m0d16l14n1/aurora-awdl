@@ -60,7 +60,7 @@ fn claim(folder: &Path) -> io::Result<File> {
 // ------------------------------------------------------------------------------------------- certificates
 
 /// The next value of a certificate: its kind, what is in it, all of it, and what follows
-fn der(input: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
+pub(crate) fn der(input: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
     let (&[kind, short], rest) = input.split_first_chunk()?;
     let (size, rest) = match short {
         0..=0x7f => (short.into(), rest),

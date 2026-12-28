@@ -12,4 +12,6 @@ pub trait Told: Send + Sync {
     fn pair(&self, _name: &str, _digits: &str) {}
     /// Paired with this device, or why not
     fn pair_end(&self, _name: Option<&str>, _why: &str) {}
+    /// This device says that it is one of the user's, and cannot prove it: call `Apple::allow` with their answer
+    fn allow(&self, _id: &str, _name: &str) {}
 }

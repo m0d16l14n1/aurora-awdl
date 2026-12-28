@@ -39,6 +39,8 @@ pub mod service;
 #[cfg(target_os = "linux")]
 pub mod sidecar;
 pub mod sock;
+#[cfg(all(test, target_os = "linux"))]
+mod testing;
 pub mod tls;
 pub mod tlv;
 pub mod trust;

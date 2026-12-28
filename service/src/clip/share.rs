@@ -1019,69 +1019,11 @@ impl Drop for Share {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clip::testing::{Desk, Ear};
     use crate::clip::wait_for;
     use crate::sock::Stop;
     use crate::util::{TempDir, base64};
-    use std::sync::mpsc::{Receiver, Sender, channel};
-
-    /// A desktop's clipboard, without the desktop
-    #[derive(Default)]
-    struct Desk(Mutex<(f64, Content)>);
-
-    impl Desk {
-        fn copy(&self, content: Content) -> Selection {
-            let mut sel = Selection::default();
-            (sel.mimes, sel.at) = (content.keys().cloned().collect(), now());
-            *self.0.hold() = (sel.at, content);
-            sel
-        }
-
-        fn get(&self, mime: &str) -> Option<Data> {
-            self.0.hold().1.get(mime).cloned()
-        }
-
-        fn text(&self) -> String {
-            self.get(TEXT).map(|t| String::from_utf8(t.get().unwrap().to_vec()).unwrap()).unwrap_or_default()
-        }
-    }
-
-    impl Board for Desk {
-        fn read(&self, sel: &Selection, mime: &str, limit: usize, _: Duration) -> Option<Vec<u8>> {
-            if self.0.hold().0 != sel.at {
-                return None;
-            }
-            self.get(mime)?.get().ok().map(|raw| raw.to_vec()).filter(|raw| raw.len() <= limit)
-        }
-
-        fn offer(&self, content: Content) -> Result<String> {
-            self.copy(content);
-            Ok("t".into())
-        }
-    }
-
-    struct Ear(Mutex<Sender<String>>);
-
-    impl Ear {
-        fn say(&self, what: String) {
-            let _ = self.0.hold().send(what);
-        }
-    }
-
-    impl Told for Ear {
-        fn copied(&self, who: &str, what: &str) {
-            self.say(format!("{what} from {who}"));
-        }
-        fn notice(&self, text: &str) {
-            self.say(text.into());
-        }
-        fn pair(&self, name: &str, digits: &str) {
-            self.say(format!("{name} {}", digits.len()));
-        }
-        fn pair_end(&self, name: Option<&str>, why: &str) {
-            self.say(format!("{name:?} {why}"));
-        }
-        fn state(&self) {}
-    }
+    use std::sync::mpsc::{Receiver, channel};
 
     struct Rig {
         dir: TempDir,
@@ -1095,7 +1037,7 @@ mod tests {
     fn rig() -> Rig {
         let (dir, desk, latest, (say, said)) = (TempDir::new(), Arc::new(Desk::default()), Arc::new(Latest::default()), channel());
         let net = Network { port: 0, name: Box::new(|| "desk".into()), lan: Box::new(|| None) };
-        let share = Share::with(&dir.path().join("linux"), desk.clone(), latest.clone(), &dir.path().join("mount"), Arc::new(Ear(Mutex::new(say))), net);
+        let share = Share::with(&dir.path().join("linux"), desk.clone(), latest.clone(), &dir.path().join("mount"), Arc::new(Ear::new(say)), net);
         Rig { dir, desk, latest, share, said }
     }
 
