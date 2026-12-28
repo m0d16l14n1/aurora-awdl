@@ -128,13 +128,14 @@ mod tests {
             libc::sigemptyset(&mut held);
             libc::sigaddset(&mut held, libc::SIGTERM);
             libc::pthread_sigmask(libc::SIG_BLOCK, &held, &mut before);
-            out.extend(ask(Command::new("sh").args(["-c", "grep SigBlk: /proc/$$/status; cut -d' ' -f5 /proc/$$/stat; echo $$"]), Duration::from_secs(10)));
+            out.extend(ask(Command::new("sh").args(["-c", "cut -d' ' -f5 /proc/$$/stat; echo $$; exec grep SigBlk: /proc/self/status"]), Duration::from_secs(10)));
             libc::pthread_sigmask(libc::SIG_SETMASK, &before, std::ptr::null_mut());
         }
         let text = String::from_utf8(out.remove(0).0).unwrap();
         let words: Vec<&str> = text.split_whitespace().collect();
-        let blocked = u64::from_str_radix(words[1], 16).unwrap(); // the shell holds back a signal of its own for a moment
+        assert_eq!(words[0], words[1], "a group of its own: {text}");
+        // Not of the shell: that one holds back all signals for the moment in which it starts a program
+        let blocked = u64::from_str_radix(words[3], 16).unwrap();
         assert_eq!(blocked & 1 << (libc::SIGTERM - 1), 0, "{text}");
-        assert_eq!(words[2], words[3], "a group of its own: {text}");
     }
 }
