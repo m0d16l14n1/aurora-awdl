@@ -111,6 +111,8 @@ pub struct Times {
     pub retry: Vec<Duration>,
     /// Between two looks at the interface
     pub link_check: Duration,
+    /// How long a yes holds after the connection it was given on has ended
+    pub unused: Duration,
 }
 
 impl Default for Times {
@@ -118,6 +120,7 @@ impl Default for Times {
         Times {
             ask: Duration::from_secs(110), refused_for: Duration::from_secs(12), refused_again: Duration::from_millis(1200),
             retry: [10, 30, 60, 120, 300].map(Duration::from_secs).into(), link_check: Duration::from_secs(2),
+            unused: Duration::from_secs(30),
         }
     }
 }
@@ -305,8 +308,8 @@ struct Transfer {
     /// Ends the connection it goes over
     stop: Option<Cancel>,
     cancelled: Arc<Event>,
-    /// Accepted then, and the sender has not begun to send
-    accepted: Option<Instant>,
+    /// Accepted, and the sender has not begun to send
+    accepted: bool,
     /// The user said yes to this very request: a known device is let in without
     by_hand: bool,
     /// The request had a link among its files
@@ -318,7 +321,7 @@ impl Transfer {
         Transfer {
             id, incoming: true, peer: String::new(), peer_id: String::new(), files: Vec::new(), stage, done: 0, total: 0,
             error: String::new(), paths: Vec::new(), remote: String::new(), h3: false, trusted: false, stop: None,
-            cancelled: Arc::default(), accepted: None, by_hand: false, has_link: false,
+            cancelled: Arc::default(), accepted: false, by_hand: false, has_link: false,
         }
     }
 
@@ -452,9 +455,9 @@ impl Engine {
         let id = |what: &str| format!("aurora-awdl{what}\0{}\0{}", boot_id(), dns_label(&name));
         let (instance, quic_instance) = (sha256_hex(id("").as_bytes())[..12].into(), uuid(id("-quic").as_bytes()));
         let known = TrustStore::new(options.known.clone());
-        let adapter = options.bluetooth;
+        let (adapter, grants) = (options.bluetooth, UploadGrants::new(options.times.unused));
         let engine = Arc::new_cyclic(|me| Engine {
-            me: me.clone(), tell, link, options, instance, quic_instance, sender_id: own_sender_id(), known, grants: UploadGrants::default(),
+            me: me.clone(), tell, link, options, instance, quic_instance, sender_id: own_sender_id(), known, grants,
             bluetooth: Mutex::default(), life: Mutex::default(), state: Mutex::new(State { name, ..State::default() }), saved: Condvar::new(),
         });
         if let Some(adapter) = adapter {
@@ -1144,13 +1147,13 @@ impl Engine {
     }
 
     fn cancel_transfer(&self, t: &mut Transfer) -> bool {
-        if t.over() || (t.incoming && t.stop.is_none() && t.accepted.is_none()) {
+        if t.over() || (t.incoming && t.stop.is_none() && !t.accepted) {
             return false; // or all here, and on its way to Downloads
         }
         t.cancelled.set();
         if let Some(stop) = &t.stop {
             stop();
-        } else if t.accepted.is_some() {
+        } else if t.accepted {
             // Nothing was sent yet: take the yes back
             self.grants.revoke(&t.remote, &t.id);
             t.now(Stage::Cancelled, "");
@@ -1179,8 +1182,8 @@ impl Engine {
         if s.peers.len() != before {
             self.tell_peers(&s);
         }
-        for t in s.transfers.values_mut() {
-            if t.stage == Stage::Receiving && t.accepted.is_some_and(|t| now.saturating_duration_since(t) > UploadGrants::TTL) {
+        for id in self.grants.sweep() {
+            if let Some(t) = s.transfers.get_mut(&id).filter(|t| t.stage == Stage::Receiving && t.accepted) {
                 t.now(Stage::Failed, "The sender never sent the files");
                 self.tell_transfer(t);
             }
@@ -1195,7 +1198,7 @@ impl Engine {
             p.resolving = self.spawn("awdl-discover", move |me| me.resolve(&id)).is_ok();
         }
         let browsing = s.browsers > 0;
-        let sending = |t: &Transfer| matches!(t.stage, Stage::Sending | Stage::Receiving) && t.accepted.is_none();
+        let sending = |t: &Transfer| matches!(t.stage, Stage::Sending | Stage::Receiving) && !t.accepted;
         // The driver reads out what it heard under the same lock it moves our frames with: not often while it has to
         let pause = Duration::from_secs(if s.transfers.values().any(sending) { 3 } else { 1 });
         drop(s);
@@ -1392,7 +1395,7 @@ impl Receiver for Engine {
         s.uploads.insert(up.id.into(), id.clone());
         let t = &mut s.transfers[&id];
         t.now(Stage::Receiving, "");
-        (t.done, t.accepted, t.h3, t.stop) = (0, None, up.id.starts_with("h3-"), Some(up.cancel.clone()));
+        (t.done, t.accepted, t.h3, t.stop) = (0, false, up.id.starts_with("h3-"), Some(up.cancel.clone()));
         t.total = t.total.max(up.total);
         self.tell_transfer(t);
     }
@@ -1520,9 +1523,8 @@ impl Host for Engine {
         (t.total, t.trusted, t.by_hand) = (offer.total, known || answer.trust, !auto);
         t.has_link = offer.files.iter().any(is_link);
         if !only_items {
-            t.accepted = Some(Instant::now());
-            self.grants.grant(&remote, &offer.files, &t.id);
-            offer.granted = true;
+            t.accepted = true;
+            offer.grant = Some(self.grants.grant(&remote, &offer.files, &t.id));
         }
         t.remote = remote;
         let id = t.id.clone();

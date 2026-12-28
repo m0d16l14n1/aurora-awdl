@@ -32,7 +32,7 @@ use crate::plist::Plist;
 use crate::serve::{Place, Places};
 use crate::sock::{self, Stop};
 use crate::tls;
-use crate::upload::{Headers, IDLE_TIMEOUT, IncomingUpload, Receiver};
+use crate::upload::{Granted, Headers, IDLE_TIMEOUT, IncomingUpload, Receiver};
 use crate::{Error, Result};
 
 const IDLE: Duration = Duration::from_secs(300);
@@ -308,6 +308,7 @@ async fn accept(endpoint: Endpoint, host: Arc<dyn Host>) {
 struct Caller {
     host: Arc<dyn Host>,
     place: Place,
+    granted: Granted,
     /// Bytes of requests we hold for it
     held: AtomicUsize,
 }
@@ -320,7 +321,7 @@ async fn connection(new: Incoming, place: Place, host: Arc<dyn Host>) {
     };
     log::info!("HTTP/3 connection from {}", place.remote);
     greet(&conn);
-    let caller = Arc::new(Caller { host, place, held: AtomicUsize::new(0) });
+    let caller = Arc::new(Caller { granted: Granted::new(host.clone(), &place.remote), host, place, held: AtomicUsize::new(0) });
     loop {
         match conn.accept_bi().await {
             Ok((send, recv)) => tokio::spawn(request(caller.clone(), send, Reader::new(recv))),
@@ -389,7 +390,7 @@ async fn request(caller: Arc<Caller>, mut send: SendStream, mut r: Reader) {
     let gone = Arc::new(AtomicBool::new(false));
     let mut work = spawn_blocking({
         let (caller, gone, path) = (caller.clone(), gone.clone(), path.clone());
-        move || respond(&*caller.host, &path, &body.data, &caller.place.remote, &mut || gone.load(Ordering::Acquire))
+        move || respond(&*caller.host, &path, &body.data, &caller.granted, &mut || gone.load(Ordering::Acquire))
     });
     let done = match first(&mut work, send.stopped()).await {
         Either::Left(done) => done,
@@ -443,8 +444,8 @@ async fn upload(caller: Arc<Caller>, mut send: SendStream, mut r: Reader, header
 }
 
 fn take_upload(rt: &Handle, caller: &Caller, mut send: SendStream, mut r: Reader, headers: Headers) {
-    let (remote, grants) = (&*caller.place.remote, caller.host.grants());
-    let Some(grant) = grants.take(remote) else {
+    let remote = &*caller.place.remote;
+    let Some(grant) = caller.granted.take() else {
         log::warn!("HTTP/3 upload from {remote} refused: it has no accepted request");
         return rt.block_on(refuse(send, r, "/Upload", 401));
     };
@@ -455,7 +456,7 @@ fn take_upload(rt: &Handle, caller: &Caller, mut send: SendStream, mut r: Reader
         Ok(up) => up,
         Err(e) => {
             log::warn!("HTTP/3 upload from {remote}: no place for it: {e}");
-            grants.put_back(remote, grant);
+            caller.host.grants().put_back(remote, grant);
             return rt.block_on(refuse(send, r, "/Upload", if matches!(e, Error::Io(_)) { 507 } else { 400 }));
         }
     };

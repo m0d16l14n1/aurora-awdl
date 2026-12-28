@@ -16,7 +16,7 @@ use crate::plist::{Plist, dict};
 use crate::serve::{self, Places};
 use crate::sock::{self, Stop};
 use crate::tls::{self, Got, Tls};
-use crate::upload::{Headers, IDLE_TIMEOUT, IncomingUpload, Receiver};
+use crate::upload::{Granted, Headers, IDLE_TIMEOUT, IncomingUpload, Receiver};
 use crate::{Error, Result};
 
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -342,8 +342,8 @@ pub struct Offer {
     /// The preview the sender attached: a JPEG or JPEG 2000 picture, or nothing
     pub icon: Vec<u8>,
     pub total: u64,
-    /// Set by a host that opened the door for the upload itself
-    pub granted: bool,
+    /// The number of the grant, from a host that opened the door for the upload itself
+    pub grant: Option<u64>,
 }
 
 /// The receiver, as the servers see it (HTTPS and HTTP/3)
@@ -357,8 +357,10 @@ pub trait Host: Receiver {
     fn ask(&self, offer: &mut Offer, gone: &mut dyn FnMut() -> bool) -> bool;
 }
 
-/// The answer to /Discover and /Ask, whatever carried it: the status and what goes with it.
-pub fn respond(host: &dyn Host, path: &str, body: &[u8], remote: &str, gone: &mut dyn FnMut() -> bool) -> (u16, Option<Plist>) {
+/// The answer to /Discover and /Ask, whatever carried it: the status and what goes with it. What is granted
+/// is `granted` from then on.
+pub fn respond(host: &dyn Host, path: &str, body: &[u8], granted: &Granted, gone: &mut dyn FnMut() -> bool) -> (u16, Option<Plist>) {
+    let remote = granted.remote();
     let ours = || {
         let (name, model) = host.names();
         [("ReceiverComputerName", name.into()), ("ReceiverModelName", model.into())]
@@ -381,8 +383,11 @@ pub fn respond(host: &dyn Host, path: &str, body: &[u8], remote: &str, gone: &mu
                 return (401, None);
             }
             // A yes to a link is not a yes to files
-            if !offer.granted && (!offer.files.is_empty() || offer.items.is_empty()) {
-                host.grants().grant(remote, &offer.files, "");
+            if offer.grant.is_none() && (!offer.files.is_empty() || offer.items.is_empty()) {
+                offer.grant = Some(host.grants().grant(remote, &offer.files, ""));
+            }
+            if let Some(number) = offer.grant {
+                granted.add(number);
             }
             (200, Some(dict(ours())))
         }
@@ -409,7 +414,7 @@ fn read_ask(body: &[u8], remote: &str) -> Result<Offer> {
         icon: icon.map(<[u8]>::to_vec).unwrap_or_default(),
         files: files.iter().map(|f| f.to_json()).collect(),
         items: req.get("Items").map_or(&[][..], Plist::array).iter().map(Plist::to_json).collect(),
-        granted: false,
+        grant: None,
     };
     if log::log_enabled!(log::Level::Info) {
         let mut keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_str()).collect();
@@ -470,7 +475,7 @@ impl Server {
 fn connection(host: &Arc<dyn Host>, config: &Arc<ServerConfig>, sock: TcpStream, stop: Arc<Stop>, remote: &str) -> Result<()> {
     let tls = Tls::accept(sock, config.clone(), stop.clone(), HANDSHAKE_TIMEOUT)?;
     tls.set_write_timeout(STALL)?;
-    let mut c = Conversation { host, http: Http::new(tls), remote, stop, keep: true };
+    let mut c = Conversation { host, http: Http::new(tls), remote, granted: Granted::new(host.clone(), remote), stop, keep: true };
     let mut idle = REQUEST_IDLE;
     while c.keep {
         let Head::Lines(lines) = c.http.head(idle)? else { break };
@@ -490,6 +495,7 @@ struct Conversation<'a> {
     host: &'a Arc<dyn Host>,
     http: Http<Tls>,
     remote: &'a str,
+    granted: Granted,
     stop: Arc<Stop>,
     /// The connection stays open for another request
     keep: bool,
@@ -542,7 +548,7 @@ impl Conversation<'_> {
         self.http.expect_body(&headers, MAX_META)?;
         let body = self.http.body(STALL, false)?;
         let http = &mut self.http;
-        let (status, payload) = respond(&**self.host, path, &body, self.remote, &mut || http.hung_up());
+        let (status, payload) = respond(&**self.host, path, &body, &self.granted, &mut || http.hung_up());
         self.answer(status, payload.as_ref(), false);
         Ok(REQUEST_IDLE)
     }
@@ -557,8 +563,7 @@ impl Conversation<'_> {
             return Ok(REQUEST_IDLE);
         }
         let host = self.host;
-        let grants = host.grants();
-        let Some(grant) = grants.take(remote) else {
+        let Some(grant) = self.granted.take() else {
             log::warn!("Upload from {remote} refused: it has no accepted request");
             self.refuse(401);
             return Ok(REQUEST_IDLE);
@@ -569,7 +574,7 @@ impl Conversation<'_> {
             Ok(up) => up,
             Err(e) => {
                 log::warn!("Upload from {remote}: no place for it: {e}");
-                grants.put_back(remote, grant);
+                host.grants().put_back(remote, grant);
                 self.refuse(if matches!(e, Error::Io(_)) { 507 } else { 400 });
                 return Ok(REQUEST_IDLE);
             }
