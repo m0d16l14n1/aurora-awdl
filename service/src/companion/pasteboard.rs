@@ -4,10 +4,15 @@
 //! It comes as an archive of objects that point at each other. Up to some 10 KB the contents are in it. For
 //! more there is only a note where to fetch them (`elsewhere`), in the place where the contents would be.
 
+use std::collections::{BTreeMap, HashMap};
+
 use sha2::{Digest, Sha256};
 
 use crate::plist::Plist;
 use crate::{Error, Result};
+
+/// All types of all things together. What people copy has some tens; the archive can point many times at one list.
+const MAX_KINDS: usize = 4096;
 
 /// One type a thing can be had in
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -87,16 +92,20 @@ impl Pasteboard {
         let info = objects.get(root, "UASharedPasteboardInfoWrapperPBInfoKey");
         let extra = objects.get(root, "UASharedPasteboardInfoWrapperExtraDataKey").data();
         let size = objects.number(info, "UASharedPasteboardInfoDataSizeKey").ok_or_else(bad)?;
-        let items = objects.list(objects.get(info, "UASharedPasteboardInfoItemsKey")).into_iter().map(|item| {
-            objects.entries(objects.get(item, "UASharedPasteboardItemInfoTypesKey")).into_iter().filter_map(|(uti, kind)| Some(Kind {
+        let mut left = MAX_KINDS;
+        let mut items = Vec::new();
+        for item in objects.list(objects.get(info, "UASharedPasteboardInfoItemsKey")) {
+            let kinds = objects.entries(objects.get(item, "UASharedPasteboardItemInfoTypesKey"));
+            left = left.checked_sub(kinds.len().max(1)).ok_or_else(|| Error::bad("a clipboard with too many types"))?;
+            items.push(kinds.into_iter().filter_map(|(uti, kind)| Some(Kind {
                 uti: uti.into(),
                 offset: objects.number(kind, "UASharedPasteboardTypeInfoOffsetKey")?,
                 size: objects.number(kind, "UASharedPasteboardTypeInfoSizeKey")?,
                 preferred: objects.number(kind, "UASharedPasteboardTypeInfoPrefRepKey") != Some(0),
                 file: *objects.get(kind, "UASharedPasteboardTypeInfoDataFileKey") != Plist::Null,
                 uuid: objects.get(objects.get(kind, "UASharedPasteboardTypeInfoUUIDKey"), "NS.uuidbytes").data().unwrap_or_default().into(),
-            })).collect()
-        }).collect();
+            })).collect());
+        }
         Ok(Pasteboard { items, elsewhere: extra.is_some_and(|e| size > e.len()), contents: extra.unwrap_or_default().into(), size })
     }
 
@@ -115,17 +124,26 @@ impl Pasteboard {
         }
         let mut all = Sha256::new();
         all.update([self.elsewhere as u8]);
+        // Several types are often the same bytes: each part is looked at once
+        let mut parts: HashMap<(usize, usize), [u8; 32]> = HashMap::new();
         for item in &self.items {
-            let mut kinds: Vec<&Kind> = item.iter().collect();
-            kinds.sort_by(|a, b| a.uti.cmp(&b.uti));
+            let mut kinds: Vec<(&str, &Kind)> = item.iter().map(|k| (k.uti.as_str(), k)).collect();
+            kinds.sort_by_key(|(uti, _)| *uti);
+            let mut first: BTreeMap<&str, &Kind> = BTreeMap::new();
+            for k in item.iter().filter(|k| !k.file) {
+                first.entry(&k.uti).or_insert(k);
+            }
             all.update((kinds.len() as u64).to_le_bytes());
-            for k in kinds {
+            for (uti, k) in kinds {
                 all.update((k.uti.len() as u64).to_le_bytes());
                 all.update(&k.uti);
                 if self.elsewhere {
                     all.update(Sha256::digest([&k.offset.to_le_bytes()[..], &k.size.to_le_bytes(), &k.uuid].concat()));
                 } else {
-                    all.update(self.part(item, &k.uti).map_or([0; 32], |p| Sha256::digest(p).into()));
+                    all.update(first.get(uti).and_then(|k| {
+                        let part = self.contents.get(k.offset..k.offset.checked_add(k.size)?)?;
+                        Some(*parts.entry((k.offset, k.size)).or_insert_with(|| Sha256::digest(part).into()))
+                    }).unwrap_or([0; 32]));
                 }
             }
         }
@@ -133,5 +151,34 @@ impl Pasteboard {
             all.update((self.size as u64).to_le_bytes());
         }
         Some(all.finalize().into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plist::dict;
+    use std::time::Instant;
+
+    /// `things` that all point at the same list of `kinds` types
+    fn archive(things: usize, kinds: usize) -> Vec<u8> {
+        let kind = dict([("UASharedPasteboardTypeInfoOffsetKey", Plist::Int(0)), ("UASharedPasteboardTypeInfoSizeKey", Plist::Int(100_000))]);
+        let types = Plist::Dict((0..kinds).map(|n| (format!("type.{n}"), Plist::Uid(3))).collect());
+        let info = dict([("UASharedPasteboardInfoItemsKey", Plist::Array(vec![Plist::Uid(2); things])),
+                         ("UASharedPasteboardInfoDataSizeKey", Plist::Int(100_000))]);
+        let root = dict([("UASharedPasteboardInfoWrapperPBInfoKey", info),
+                         ("UASharedPasteboardInfoWrapperExtraDataKey", Plist::Data(vec![1; 100_000]))]);
+        let item = dict([("UASharedPasteboardItemInfoTypesKey", types)]);
+        dict([("$objects", Plist::Array(vec![Plist::Text("$null".into()), root, item, kind])), ("$top", dict([("root", Plist::Uid(1))]))])
+            .to_binary()
+    }
+
+    #[test]
+    fn many_types_stay_quick() {
+        let start = Instant::now();
+        let pb = Pasteboard::read(&archive(4, 1000)).unwrap();
+        assert!(pb.items.iter().all(|i| i.len() == 1000) && pb.generation().is_some());
+        assert!(Pasteboard::read(&archive(1000, 1000)).is_err());
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 }

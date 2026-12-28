@@ -3,6 +3,10 @@
 //!
 //! After omclip and pyatv's support/opack.py, Copyright (c) 2026 Dash Shi, Copyright (c) Pierre Ståhl (MIT License).
 
+use std::collections::{HashMap, HashSet};
+
+use sha2::{Digest, Sha256};
+
 use crate::{Error, Result};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -20,6 +24,10 @@ pub enum Value {
 
 /// Deeper than any message is
 const MAX_DEPTH: usize = 32;
+/// A value can point at an earlier one, so a short message could stand for a huge one: with everything copied,
+/// no more than this many values and bytes of text and data
+const MAX_VALUES: usize = 100_000;
+const MAX_BYTES: usize = 64 << 20;
 /// The number of entries in the marker; this one stands for "until the end mark"
 const ENDLESS: usize = 0xf;
 const END: u8 = 0x03;
@@ -141,14 +149,49 @@ impl Value {
 
     /// The value at the start of `data`. What follows it is not looked at.
     pub fn decode(data: &[u8]) -> Result<Value> {
-        Decoder { rest: data, seen: Vec::new() }.value(0)
+        Decoder { rest: data, seen: Vec::new(), known: HashSet::new(), values: MAX_VALUES, bytes: MAX_BYTES }.value(0)
     }
+
+    fn weight(&self) -> Weight {
+        let all = |parts: &mut dyn Iterator<Item = &Value>| {
+            let sum = parts.map(Value::weight).fold(Weight::default(), |a, b| Weight {
+                values: a.values + b.values, bytes: a.bytes + b.bytes, levels: a.levels.max(b.levels),
+            });
+            Weight { values: sum.values + 1, levels: sum.levels + 1, ..sum }
+        };
+        match self {
+            Value::Str(s) => Weight { values: 1, bytes: s.len(), levels: 0 },
+            Value::Data(d) => Weight { values: 1, bytes: d.len(), levels: 0 },
+            Value::List(items) => all(&mut items.iter()),
+            Value::Dict(entries) => all(&mut entries.iter().flat_map(|(k, v)| [k, v])),
+            _ => Weight { values: 1, ..Weight::default() },
+        }
+    }
+
+    /// Equal for equal values, and quick to look up
+    fn print(&self) -> Print {
+        Sha256::digest(self.encode()).into()
+    }
+}
+
+type Print = [u8; 32];
+
+#[derive(Clone, Copy, Default)]
+struct Weight {
+    values: usize,
+    bytes: usize,
+    /// How many levels there are below it
+    levels: usize,
 }
 
 struct Decoder<'a> {
     rest: &'a [u8],
     /// Every value that took more than one byte, once: later ones may just point at it
-    seen: Vec<Value>,
+    seen: Vec<(Value, Weight)>,
+    known: HashSet<Print>,
+    /// How much there may still be
+    values: usize,
+    bytes: usize,
 }
 
 impl<'a> Decoder<'a> {
@@ -177,10 +220,18 @@ impl<'a> Decoder<'a> {
         Ok(end)
     }
 
-    fn value(&mut self, depth: usize) -> Result<Value> {
-        if depth > MAX_DEPTH {
+    /// Before anything is copied: `depth` is where it goes
+    fn pay(&mut self, w: Weight, depth: usize) -> Result<()> {
+        if depth + w.levels > MAX_DEPTH {
             return Err(Error::bad("a message with too many levels"));
         }
+        let left = self.values.checked_sub(w.values).zip(self.bytes.checked_sub(w.bytes));
+        (self.values, self.bytes) = left.ok_or_else(|| Error::bad("a message with too much in it"))?;
+        Ok(())
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Value> {
+        self.pay(Weight { values: 1, ..Weight::default() }, depth)?;
         let before = self.rest.len();
         let mark = self.take(1)?[0];
         let low = (mark & 0xf) as usize;
@@ -199,10 +250,10 @@ impl<'a> Decoder<'a> {
             0x61..=0x64 => text(self.sized(low)?),
             0x70..=0x90 => Value::Data(self.take(mark as usize - 0x70)?.into()),
             0x91..=0x94 => Value::Data(self.sized(1 << (low - 1))?.into()),
-            0xa0..=0xc0 => return Ok(self.earlier(mark as u64 - 0xa0)),
+            0xa0..=0xc0 => return self.earlier(mark as u64 - 0xa0, depth),
             0xc1..=0xc4 => {
                 let index = self.number(low)?;
-                return Ok(self.earlier(index));
+                return self.earlier(index, depth);
             }
             0xd0..=0xdf => {
                 let mut items = Vec::new();
@@ -212,13 +263,13 @@ impl<'a> Decoder<'a> {
                 Value::List(items)
             }
             0xe0..=0xef => {
-                let mut entries: Vec<(Value, Value)> = Vec::new();
+                let (mut entries, mut places) = (Vec::<(Value, Value)>::new(), HashMap::new());
                 let mut read = 0;
                 while if low == ENDLESS { !self.at_end()? } else { read < low } {
                     let (key, value) = (self.value(depth + 1)?, self.value(depth + 1)?);
-                    match entries.iter_mut().find(|(k, _)| *k == key) {
-                        Some((_, old)) => *old = value,
-                        None => entries.push((key, value)),
+                    match *places.entry(key.print()).or_insert(entries.len()) {
+                        at if at < entries.len() => entries[at].1 = value, // the last one counts
+                        _ => entries.push((key, value)),
                     }
                     read += 1;
                 }
@@ -226,16 +277,22 @@ impl<'a> Decoder<'a> {
             }
             _ => return Err(Error::bad(format!("a message with an unknown type 0x{mark:02x}"))),
         };
-        if before - self.rest.len() > 1 && !self.seen.contains(&value) {
-            self.seen.push(value.clone());
+        if before - self.rest.len() > 1 {
+            let weight = value.weight();
+            self.pay(weight, 0)?;
+            if self.known.insert(value.print()) {
+                self.seen.push((value.clone(), weight));
+            }
         }
         Ok(value)
     }
 
     /// A pointer to nothing is no reason to throw away the rest of the message
-    fn earlier(&self, index: u64) -> Value {
-        usize::try_from(index).ok().and_then(|i| self.seen.get(i)).cloned()
-            .unwrap_or_else(|| Value::Str(format!("<objref {index}>")))
+    fn earlier(&mut self, index: u64, depth: usize) -> Result<Value> {
+        let at = usize::try_from(index).ok().filter(|i| *i < self.seen.len());
+        let Some(at) = at else { return Ok(Value::Str(format!("<objref {index}>"))) };
+        self.pay(self.seen[at].1, depth)?;
+        Ok(self.seen[at].0.clone())
     }
 }
 
@@ -270,4 +327,62 @@ pub fn tlv8_get(mut data: &[u8], wanted: u8) -> Option<Vec<u8>> {
         data = more;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// A short message must stay cheap, whatever it says it stands for
+    #[track_caller]
+    fn is_quick(data: &[u8]) -> Result<Value> {
+        let start = Instant::now();
+        let out = Value::decode(data);
+        assert!(start.elapsed().as_secs() < 5, "{:?} for {} bytes", start.elapsed(), data.len());
+        out
+    }
+
+    #[test]
+    fn a_short_message_cannot_become_a_huge_one() {
+        // Every list has the one before it many times
+        let mut raw = vec![0xdf, 0x43, b'a', b'b', b'c'];
+        for n in 0..30 {
+            raw.extend([0xdd].into_iter().chain([0xa0 + n; 13]));
+        }
+        raw.push(END);
+        assert!(is_quick(&raw).is_err());
+        // The same with one long text
+        let mut raw = vec![0xdf, 0x92];
+        raw.extend(60_000u16.to_le_bytes());
+        raw.extend(vec![7; 60_000]);
+        raw.extend(vec![0xa0; 50_000]);
+        raw.push(END);
+        assert!(is_quick(&raw).is_err());
+        // Levels count where a value ends up, not where it was written
+        let mut raw = vec![0xdf, 0x41, b'a'];
+        for n in 0..=MAX_DEPTH as u8 {
+            raw.extend([0xd1, 0xc1, n]);
+        }
+        raw.push(END);
+        assert!(is_quick(&raw).is_err());
+    }
+
+    #[test]
+    fn many_different_values() {
+        let texts = |n: u32| (0..n).flat_map(|n| format!("E{n:05}").into_bytes()); // 0x45, a text of five
+        let list: Vec<u8> = [0xdf].into_iter().chain(texts(20_000)).chain([END]).collect();
+        assert!(matches!(is_quick(&list), Ok(Value::List(l)) if l.len() == 20_000));
+        let names: Vec<u8> = [0xef].into_iter().chain(texts(20_000)).chain([END]).collect();
+        assert!(matches!(is_quick(&names), Ok(Value::Dict(d)) if d.len() == 10_000));
+        let ones: Vec<u8> = [0xdf].into_iter().chain(std::iter::repeat_n(0x01, 1 << 24)).chain([END]).collect();
+        assert!(is_quick(&ones).is_err());
+    }
+
+    #[test]
+    fn a_large_picture_fits() {
+        let picture = vec![9; 10 << 20];
+        let message = dict([("_c", dict([("rActPayload", picture[..].into())])), ("_t", 3.into())]);
+        assert_eq!(Value::decode(&message.encode()).unwrap(), message);
+    }
 }

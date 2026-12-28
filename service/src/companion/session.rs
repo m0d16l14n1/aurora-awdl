@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use super::crypto::{self, Ephemeral, Key, TAG};
 use super::identity::Identity;
 use super::opack::{Value, dict, tlv8, tlv8_get};
+use crate::names::{shown, shown_name};
 use crate::sock::{self, Stop};
 use crate::{Error, Result};
 
@@ -21,6 +22,8 @@ const FRAME_SEALED: u8 = 8;
 /// Before we know who it is
 const MAX_HANDSHAKE: usize = 64 << 10;
 const CONNECT_TIME: Duration = Duration::from_secs(5);
+/// The one error of the handshake that another try does not cure: it does not know our keys
+const UNKNOWN_TO_IT: u8 = 2;
 const ANSWER_TIME: Duration = Duration::from_secs(6);
 /// Any value is taken once our ID is known to the device
 const ADVERTISED: [u8; 9] = [0xa1, 0x07, 0x2c, 0xb8, 0xbf, 0x1d, 0x98, 0x18, 0xac];
@@ -77,6 +80,15 @@ struct Wire<'a> {
     held: Vec<u8>,
 }
 
+impl Drop for Wire<'_> {
+    fn drop(&mut self) {
+        // `Stop` has a second handle to the socket: without this the connection would stay, and the device
+        // would not see us go
+        self.stop.forget();
+        let _ = self.sock.shutdown(std::net::Shutdown::Both);
+    }
+}
+
 impl Wire<'_> {
     fn send(&mut self, kind: u8, body: &[u8]) -> Result<(), Fault> {
         let mut out = header(kind, body.len()).to_vec();
@@ -89,7 +101,12 @@ impl Wire<'_> {
     }
 
     fn receive(&mut self, until: Instant, most: usize) -> Result<(u8, Vec<u8>), Fault> {
+        let late = || io::Error::new(io::ErrorKind::TimedOut, "no answer in time").into();
         loop {
+            // Also where it keeps us busy with other things
+            if Instant::now() >= until {
+                return Err(late());
+            }
             if let [kind, a, b, c, ..] = self.held[..] {
                 let len = u32::from_be_bytes([0, a, b, c]) as usize;
                 if len > most {
@@ -104,7 +121,7 @@ impl Wire<'_> {
             }
             let left = until.saturating_duration_since(Instant::now());
             if !sock::readable(&self.sock, Some(left), &|| self.stop.is_set()).map_err(|e| self.why(e))? {
-                return Err(if self.stop.is_set() { Fault::Stopped } else { io::Error::new(io::ErrorKind::TimedOut, "no answer in time").into() });
+                return Err(if self.stop.is_set() { Fault::Stopped } else { late() });
             }
             let mut piece = [0; 16 << 10];
             match self.sock.read(&mut piece) {
@@ -183,13 +200,13 @@ impl<'a> Session<'a> {
             if number("_t") == Some(3) && number("_x") == Some(question) {
                 if let Some(why) = message.get("_em") {
                     let code = number("_ec").map(|c| format!(" ({c})")).unwrap_or_default();
-                    return Err(Error::bad(format!("{what}: {}{code}", why.str().unwrap_or("refused"))).into());
+                    return Err(Error::bad(format!("{what}: {}{code}", shown(why.str().unwrap_or_default(), "refused", 200))).into());
                 }
                 self.answered = Instant::now();
                 return Ok(message);
             }
-            if let Some(name) = message.get("_c").and_then(|c| c.get("name")?.str()).filter(|n| !n.is_empty()) {
-                self.peer_name = Some(name.into());
+            if let Some(name) = message.get("_c").and_then(|c| c.get("name")?.str()).map(shown_name).filter(|n| !n.is_empty()) {
+                self.peer_name = Some(name);
             }
         }
     }
@@ -218,23 +235,31 @@ fn verify(wire: &mut Wire, seed: &[u8]) -> Result<Vec<u8>, Fault> {
     // 0x19 says that we have the keys of the account: no other identifier is asked for then
     wire.send(FRAME_FIRST, &pairing(&tlv8(&[(0x03, &public), (0x06, &[1]), (0x19, &[1])])))?;
     let second = answer(wire)?;
+    refusal(&second)?;
     let (Some(theirs), Some(proof)) = (tlv8_get(&second, 0x03), tlv8_get(&second, 0x05)) else {
-        return Err(Fault::Refused("the other device does not take part in the handshake".into()));
+        return Err(Error::bad("the other device does not take part in the handshake").into());
     };
     let secret = mine.agree(&theirs)?;
     let key = crypto::derive(&secret, b"Pair-Verify-Encrypt-Salt", b"Pair-Verify-Encrypt-Info");
     if tlv8_get(&crypto::open(&key, named(b"PV-Msg02"), b"", proof)?, 0x0a).is_none() {
-        return Err(Fault::Refused("the other device did not sign".into()));
+        return Err(Error::bad("the other device did not sign").into());
     }
     let signature = crypto::sign(seed, &[&public[..], &theirs].concat())?;
     let sealed = crypto::seal(&key, named(b"PV-Msg03"), b"", &tlv8(&[(0x0a, &signature)]));
     wire.send(FRAME_VERIFY, &pairing(&tlv8(&[(0x06, &[3]), (0x05, &sealed)])))?;
     let last = answer(wire)?;
-    if let Some(code) = tlv8_get(&last, 0x07) {
-        return Err(Fault::Refused(format!("the other device does not know this identity ({})", code.first().unwrap_or(&0))));
-    }
+    refusal(&last)?;
     if !tlv8_get(&last, 0x06).is_some_and(|state| state.contains(&4)) {
-        return Err(Fault::Refused("the other device broke off the handshake".into()));
+        return Err(Error::bad("the other device broke off the handshake").into());
     }
     Ok(secret)
+}
+
+/// Busy, or asked too often, are no reason never to try again
+fn refusal(tlv: &[u8]) -> Result<(), Fault> {
+    match tlv8_get(tlv, 0x07).map(|code| code.first().copied().unwrap_or(0)) {
+        None => Ok(()),
+        Some(UNKNOWN_TO_IT) => Err(Fault::Refused("the other device does not know this identity".into())),
+        Some(code) => Err(Error::bad(format!("the other device refused the handshake ({code})")).into()),
+    }
 }
