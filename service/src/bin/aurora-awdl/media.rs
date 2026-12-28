@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! AirPlay, and links and texts for other computers: the commands that do most of their work themselves,
+//! AirPlay, a second display, and links and texts for other computers: the commands that do most of their work themselves,
 //! without the service.
 
 use std::ffi::OsString;
@@ -11,7 +11,10 @@ use std::time::Duration;
 use awdl::airplay::{self, Client, Receiver, Target};
 use awdl::handoff;
 use awdl::link::{INTERFACE, Link};
+use awdl::mdns::ServiceRecord;
 use awdl::plist::Plist;
+use awdl::sidecar::{self, DisplayServer};
+use awdl::util::computer_name;
 use awdl::{Error, Result, names};
 use awdl_ui_core::client::Stop;
 
@@ -37,6 +40,25 @@ aurora-awdl airplay: photos and videos on a TV, or from others
       --no-ble           receive: do not tell devices nearby over Bluetooth
 ";
 
+const DISPLAY: &str = "\
+aurora-awdl display: an iPad, or anything with a browser, as a second display
+
+  aurora-awdl display serve            Show a second monitor to the device that opens the link, until Ctrl-C
+  aurora-awdl display discover         List your devices and other displays on AWDL
+
+      --view-only        serve: the other device only looks, and moves nothing here
+      --source SOURCE    serve: portal: a second monitor from the desktop. pipewire: the stream --pipewire-node.
+                         x11: the screen itself. test: a test picture. Without, the first of them that works
+      --pipewire-node ID serve: which stream
+      --width PIXELS     serve: the size of the picture, unless the desktop decides (1600)
+      --height PIXELS    serve: the same (1000)
+      --fps NUMBER       serve: up to so many pictures in a second (30)
+      --quality NUMBER   serve: of the pictures, from 20 to 95 (80)
+      --name NAME        serve: what others see (the name of this computer)
+  -p, --port PORT        serve: 8775, or another one if that is taken
+  -t, --timeout SECONDS  discover: how long to look (5)
+";
+
 const HANDOFF: &str = "\
 aurora-awdl handoff: links and texts for your other devices
 
@@ -55,10 +77,12 @@ aurora-awdl handoff: links and texts for your other devices
 ";
 
 /// Every option there is: long, short, and whether it takes a value
-const OPTIONS: [(&str, &str, bool); 16] = [
+const OPTIONS: [(&str, &str, bool); 23] = [
     ("--interface", "-i", true), ("--verbose", "-v", false), ("--help", "-h", false), ("--timeout", "-t", true), ("--awdl-only", "", false),
     ("--target", "", true), ("--wait", "", true), ("--dir", "-d", true), ("--name", "", true), ("--port", "-p", true), ("--hci", "", true),
     ("--no-ble", "", false), ("--to", "--to-model", true), ("--title", "", true), ("--passphrase", "", true), ("--no-clipboard", "", false),
+    ("--view-only", "", false), ("--source", "", true), ("--pipewire-node", "", true), ("--width", "", true), ("--height", "", true),
+    ("--fps", "", true), ("--quality", "", true),
 ];
 
 /// What somebody typed, taken apart
@@ -146,6 +170,7 @@ pub fn run(args: &[OsString]) -> ExitCode {
     };
     let (help, command): (_, fn(&Typed) -> Done) = match typed.words.first().map(String::as_str) {
         Some("handoff") => (HANDOFF, handoff),
+        Some("display") => (DISPLAY, display),
         _ => (AIRPLAY, airplay),
     };
     if typed.has("--help") || typed.words.len() < 2 {
@@ -221,6 +246,56 @@ fn airplay(typed: &Typed) -> Done {
     })
 }
 
+// ------------------------------------------------------------------------------------------------ display
+
+fn display(typed: &Typed) -> Done {
+    Ok(match &*typed.words[1] {
+        "discover" => {
+            typed.only([], &["--timeout"])?;
+            let time = typed.time("--timeout")?.unwrap_or(Duration::from_secs(5));
+            sidecar::discover(typed.interface(), time).map(|found| {
+                say(displays(&found, typed.interface()));
+                0
+            })
+        }
+        "serve" => {
+            typed.only([], &["--view-only", "--source", "--pipewire-node", "--width", "--height", "--fps", "--quality", "--name", "--port"])?;
+            let usual = sidecar::Options::default();
+            let options = sidecar::Options {
+                ifname: typed.interface().into(), name: typed.text("--name").unwrap_or_default().into(), port: typed.number("--port", usual.port)?,
+                source: typed.text("--source").map_or(Ok(usual.source), str::parse)?, width: typed.number("--width", usual.width)?,
+                height: typed.number("--height", usual.height)?, fps: typed.number("--fps", usual.fps)?, quality: typed.number("--quality", usual.quality)?,
+                node: typed.text("--pipewire-node").map(String::from), input: !typed.has("--view-only"), ..usual
+            };
+            let end = Signals::hold(&[libc::SIGINT, libc::SIGTERM]);
+            DisplayServer::start(options).and_then(|display| {
+                say("Open one of these on the other device. The first device that does has the display for itself:");
+                display.urls().iter().for_each(|url| say(format!("  {url}")));
+                while !end.wait_for(Duration::from_millis(500)) {
+                    if display.over() {
+                        return Err(Error::bad("the desktop ended the second display"));
+                    }
+                }
+                Ok(0)
+            })
+        }
+        other => return Err(Error::bad(format!("display has no command {other}"))),
+    })
+}
+
+fn displays(found: &[ServiceRecord], ifname: &str) -> String {
+    if found.is_empty() {
+        return "No devices of yours and no displays were found on AWDL.".into();
+    }
+    let lines = found.iter().enumerate().map(|(i, s)| {
+        let kind = if s.service_type == awdl::dns::DISPLAY_SERVICE { "display" } else { "device" };
+        let model = [s.txt.get("rpmd"), s.txt.get("model")].into_iter().flatten().map(|m| m.to_string()).find(|m| !m.is_empty());
+        let address = s.ipv6.map_or("?".into(), |ip| format!("[{ip}%{ifname}]:{}", s.port));
+        format!("[{}] {} ({kind}) host={} addr={address} model={}", i + 1, shown(&s.instance), shown(&s.host_name), names::shown(&model.unwrap_or_default(), "-", 63))
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
 // ------------------------------------------------------------------------------------------------ handoff
 
 fn handoff(typed: &Typed) -> Done {
@@ -265,7 +340,10 @@ fn handoff(typed: &Typed) -> Done {
                 say(format!("[{hour:02}:{minute:02}:{:02}] {} (0x{:02x}): {}", now % 60, frame.name(), frame.kind, handoff::describe(frame)));
             });
             heard.map(|_listener| {
-                time.map_or_else(|| end.wait(), |time| end.wait_for(time));
+                match time {
+                    Some(time) => _ = end.wait_for(time),
+                    None => end.wait(),
+                }
                 0
             })
         }
@@ -297,10 +375,6 @@ fn secret(question: &str) -> String {
     }
     eprintln!();
     line.trim_end_matches(['\r', '\n']).into()
-}
-
-fn computer_name() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().into()
 }
 
 fn shown(name: &str) -> String {
@@ -359,6 +433,10 @@ mod tests {
         }
         for line in ["airplay fly", "airplay info", "airplay info x::y", "airplay discover -t soon", "airplay receive -p 70000", "airplay discover x"] {
             assert!(airplay(&typed(line).unwrap()).is_err(), "{line}");
+        }
+        for line in ["display", "display fly", "display serve x", "display serve --source tv", "display serve --width wide", "display serve --port 70000",
+                     "display discover --fps 3"] {
+            assert!(typed(line).is_ok_and(|t| t.words.len() < 2 || display(&t).is_err()), "{line}");
         }
         assert_eq!(typed("handoff push-url x --to-model iPhone").unwrap().text("--to"), Some("iPhone"));
         for line in ["handoff fly", "handoff push-url", "handoff push-url file:///etc/passwd", "handoff push-url http://a --port 1", "handoff daemon x",

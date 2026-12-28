@@ -18,9 +18,9 @@ use crate::doctor::{Finding, bad, ok, warn};
 #[path = "media.rs"]
 mod media;
 
-/// What is still in Python: the second display and the shared clipboard
+/// What is still in Python: the shared clipboard
 const TOOLS: &str = "/usr/lib/aurora-awdl/tools";
-const TOOL_COMMANDS: [&str; 2] = ["clipboard", "display"];
+const TOOL_COMMANDS: [&str; 1] = ["clipboard"];
 /// TCP for HTTPS, UDP for HTTP/3
 const PORT: u16 = 8770;
 
@@ -44,7 +44,7 @@ pub fn other_command(args: &[OsString]) -> Option<ExitCode> {
             word => break word,
         }
     };
-    if matches!(word, "airplay" | "handoff") {
+    if matches!(word, "airplay" | "display" | "handoff") {
         return Some(media::run(args));
     }
     if !TOOL_COMMANDS.contains(&word) {
@@ -79,11 +79,11 @@ impl Signals {
         while unsafe { libc::sigwait(&self.0, &mut signal) } != 0 {}
     }
 
-    /// The same, but no longer than that
-    pub fn wait_for(&self, time: Duration) {
+    /// The same, but no longer than that. True if one came.
+    pub fn wait_for(&self, time: Duration) -> bool {
         let time = libc::timespec { tv_sec: time.as_secs() as _, tv_nsec: time.subsec_nanos() as _ };
         // SAFETY: as above; it wants no details of the signal
-        unsafe { libc::sigtimedwait(&self.0, std::ptr::null_mut(), &time) };
+        unsafe { libc::sigtimedwait(&self.0, std::ptr::null_mut(), &time) > 0 }
     }
 }
 
