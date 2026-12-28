@@ -13,9 +13,6 @@ license = {text = "GPL-2.0-only"}
 aurora-awdl = "aurora_awdl.cli:main"
 aurora-awdld = "aurora_awdl.daemon:main"
 
-[project.gui-scripts]
-aurora-awdl-gtk = "aurora_awdl.gtk_app:main"
-
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["aurora_awdl*"]

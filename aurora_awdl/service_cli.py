@@ -17,8 +17,7 @@ from typing import Callable, Optional, Sequence
 
 from gi.repository import Gio, GLib
 
-from . import outbox
-from .applet_ctl import PROMPT_MS, _call, _proxy, _unpack
+from . import bus, outbox
 from .awdl import Problem
 from .names import RECEIVE_NAMES, time_limit
 
@@ -33,7 +32,7 @@ class Service:
     """The running aurora-awdld."""
 
     def __init__(self) -> None:
-        self.proxy = _proxy()
+        self.proxy = bus.proxy()
         self.owner = self.proxy.get_name_owner()
         self.transfers: dict[str, dict] = {}  # the last that was said about each
         self.proxy.connect("g-signal", self._on_signal)
@@ -60,12 +59,12 @@ class Service:
 
     def _on_signal(self, _proxy, _sender, name: str, params) -> None:
         if name == "TransferChanged":
-            (t,) = _unpack(params)
+            (t,) = bus.unpack(params)
             self.transfers[t["id"]] = t
 
     def call(self, method: str, sig: str = "", *args):
         try:
-            out = _call(self.proxy, method, GLib.Variant(sig, args) if sig else None, PROMPT_MS)
+            out = bus.call(self.proxy, method, GLib.Variant(sig, args) if sig else None, bus.PROMPT_MS)
         except GLib.Error as exc:
             raise Problem(_said(exc)) from exc
         return out[0] if out else None

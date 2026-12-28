@@ -160,7 +160,7 @@ def _ask_the_bus() -> dict:
     out: dict = {"state": None, "allowed": None, "powered": None, "firewalld": False}
     try:
         from gi.repository import Gio, GLib
-        from .applet_ctl import BUS_NAME, IFACE, OBJECT_PATH, _unpack
+        from .bus import BUS_NAME, IFACE, OBJECT_PATH, unpack
         bus = Gio.bus_get_sync(Gio.BusType.SESSION if os.environ.get("AURORA_AWDL_BUS") == "session"
                                else Gio.BusType.SYSTEM, None)
     except Exception:  # no PyGObject, no bus: then nobody can answer
@@ -171,7 +171,7 @@ def _ask_the_bus() -> dict:
                              None).unpack()
     dbus = ("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")
     try:
-        out["state"] = _unpack(ask(BUS_NAME, OBJECT_PATH, IFACE, "GetState")[0])
+        out["state"] = unpack(ask(BUS_NAME, OBJECT_PATH, IFACE, "GetState")[0])
         try:
             ask(BUS_NAME, OBJECT_PATH, IFACE, "GetPeers")
             out["allowed"] = True

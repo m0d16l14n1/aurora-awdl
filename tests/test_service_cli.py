@@ -129,7 +129,7 @@ class OutputTests(unittest.TestCase):
 class CtrlCTests(unittest.TestCase):
     def test_not_lost_in_a_callback(self):
         """What is raised while GLib calls us does not get out of there."""
-        with mock.patch.object(service_cli, "_proxy"), mock.patch("signal.signal"):
+        with mock.patch.object(service_cli.bus, "proxy"), mock.patch("signal.signal"):
             svc = service_cli.Service()
 
         def callback():

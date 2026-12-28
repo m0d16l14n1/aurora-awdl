@@ -791,57 +791,6 @@ class SmallTests(unittest.TestCase):
             self.assertEqual(list(Path(d).iterdir()), [])
 
 
-class TrayTests(unittest.TestCase):
-    def setUp(self):
-        try:
-            from aurora_awdl.tray import Tray
-        except (ImportError, ValueError):
-            self.skipTest("PyGObject not installed")
-        self.answers = []
-        self.state = {"enabled": True, "receive_mode": "everyone"}
-        self.transfers = []
-        self.app = SimpleNamespace(
-            offers={}, tray_state=lambda: self.state, tray_peers=lambda: [], show_window=None, quit_tray=None,
-            set_enabled=None, set_receive_mode=None, tray_active_transfers=lambda: self.transfers,
-            answer=lambda oid, yes: self.answers.append((oid, yes)))
-        self.tray = Tray(self.app)
-        self.tray.conn = object()
-        self.sent = []
-        self.tray._emit_menu = lambda name, _p: self.sent.append(name)
-        self.tray._emit_item = lambda name, _p: self.sent.append(name)
-
-    def ids(self, label):
-        return [i + self.tray.first_id for i, it in enumerate(self.tray.items) if it.label == label]
-
-    def test_progress_leaves_the_menu_alone(self):
-        self.transfers = [{"direction": "in", "done": 1}]
-        self.tray.rebuild()
-        self.sent.clear()
-        for n in range(20):
-            self.transfers = [{"direction": "in", "done": n}]
-            self.tray.rebuild()
-        self.assertEqual(self.sent, [])
-
-    def test_a_time_limit(self):
-        self.state = {"enabled": True, "receive_mode": "everyone", "lasting_mode": "contacts",
-                      "until": int(time.mktime((2026, 1, 2, 14, 32, 0, 0, 0, -1)))}
-        self.tray.rebuild()
-        self.assertEqual(self.tray._status()[3], "On · Everyone until 14:32, then Known Devices Only")
-        self.assertEqual([it.label for it in self.tray.items if it.check], ["AWDL", "Receiving: Everyone for 10 Minutes"])
-
-    def test_a_late_click_hits_nothing_else(self):
-        same = {"sender": "Phone", "files": [{"name": "a.jpg"}]}
-        self.app.offers = {"o1": {"id": "o1", **same}}
-        self.tray.rebuild()
-        old = self.ids("Accept")[0]
-        self.app.offers = {"o2": {"id": "o2", **same}}  # looks the same, is another request
-        self.tray.rebuild()
-        self.assertFalse(self.tray._event(old, "clicked"))
-        with mock.patch("aurora_awdl.tray.GLib.idle_add", lambda f: f()):
-            self.assertTrue(self.tray._event(self.ids("Accept")[0], "clicked"))
-        self.assertEqual(self.answers, [("o2", True)])
-
-
 class BleTests(unittest.TestCase):
     def test_a_name_that_is_not_utf8(self):
         """btmon prints device names as they come; one bad byte ended the listener."""

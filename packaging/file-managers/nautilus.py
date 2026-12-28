@@ -12,6 +12,6 @@ class AuroraAwdlMenu(GObject.GObject, Nautilus.MenuProvider):
         if not paths or None in paths:  # not on this computer
             return []
         item = Nautilus.MenuItem(name="AuroraAwdl::send", label="Send with AWDL", icon="org.aurora.Awdl")
-        item.connect("activate", lambda _item: subprocess.Popen(["aurora-awdl-gtk", "--send", *paths],
+        item.connect("activate", lambda _item: subprocess.Popen(["aurora-awdl-ui", "--send", *paths],
                                                                 start_new_session=True))
         return [item]

@@ -5,19 +5,22 @@
 #   curl -fsSL https://raw.githubusercontent.com/m0d16l14n1/aurora-awdl/main/install.sh | sudo bash
 #   curl -fsSL https://raw.githubusercontent.com/m0d16l14n1/aurora-awdl/main/install.sh | sudo bash -s -- --uninstall
 #
-# From a checkout: sudo ./install.sh [--uninstall [--purge]] [--no-deps]
+# From a checkout: sudo ./install.sh [--uninstall [--purge]] [--no-deps] [--no-window]
+# The window is built here (about a minute; needs Qt 6.8 and Rust 1.89). AWDL_UI_BUILD=DIR takes a
+# finished build instead.
 # Works on Arch Linux ARM / Omarchy (pacman), Debian (apt) and Fedora (dnf). NixOS: not this way.
 set -euo pipefail
 
 REPO=https://github.com/m0d16l14n1/aurora-awdl
 LIB=/usr/lib/aurora-awdl
-ACTION=install PURGE=no DEPS=yes
+ACTION=install PURGE=no DEPS=yes WINDOW=yes
 for a in "$@"; do
   case "$a" in
     --uninstall) ACTION=uninstall ;;
     --purge) PURGE=yes ;;
     --no-deps) DEPS=no ;;
-    -h|--help) sed -n '3,9p' "$0" 2>/dev/null || true; exit 0 ;;
+    --no-window) WINDOW=no ;;
+    -h|--help) sed -n '3,11p' "$0" 2>/dev/null || true; exit 0 ;;
     *) echo "unknown option: $a" >&2; exit 2 ;;
   esac
 done
@@ -39,7 +42,8 @@ as_user() {  # systemctl --user and friends for the desktop user, if there is on
 have_systemd() { [ -d /run/systemd/system ]; }
 
 FILES=(
-  /usr/bin/aurora-awdl /usr/bin/aurora-awdld /usr/bin/aurora-awdl-gtk /usr/bin/aurora-awdl-applet-ctl
+  /usr/bin/aurora-awdl /usr/bin/aurora-awdld /usr/bin/aurora-awdl-ui
+  /usr/bin/aurora-awdl-gtk /usr/bin/aurora-awdl-applet-ctl  # of the versions before 2.0
   /usr/lib/systemd/system/aurora-awdld.service
   /etc/systemd/system/aurora-awdld.service.d/10-installer.conf
   /usr/lib/systemd/user/aurora-awdl.service
@@ -60,6 +64,18 @@ FILES=(
   /etc/modprobe.d/aurora-awdl.conf
 )
 
+# The window and what Plasma's widget needs of it, as cmake wrote them down when it installed them
+remove_window() {
+  [ -f "$LIB/window-files.txt" ] || return 0
+  while IFS= read -r f; do
+    case "$f" in */aurora-awdl-ui|*/org/aurora/awdl/*) rm -f "$f"; rmdir -p --ignore-fail-on-non-empty "$(dirname "$f")" 2>/dev/null || true ;; esac
+  done < "$LIB/window-files.txt"
+}
+stop_window() {  # of the desktop user, or of everybody
+  pkill ${1:+-u "$1"} -x aurora-awdl-ui 2>/dev/null || true
+  pkill ${1:+-u "$1"} -f 'aurora_awdl\.gtk_app' 2>/dev/null || true
+}
+
 refresh_caches() {
   command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -f -t /usr/share/icons/hicolor || true
   command -v update-desktop-database >/dev/null && update-desktop-database -q /usr/share/applications || true
@@ -72,9 +88,10 @@ refresh_caches() {
 
 if [ "$ACTION" = uninstall ]; then
   say "Removing aurora-awdl"
-  pkill -f 'aurora_awdl.gtk_app' 2>/dev/null || true
+  stop_window
   have_systemd && systemctl disable --now aurora-awdld.service 2>/dev/null || true
   as_user systemctl --user disable --now aurora-awdl.service
+  remove_window
   rm -f "${FILES[@]}"
   rm -rf /usr/share/plasma/plasmoids/org.aurora.awdl
   rmdir -p --ignore-fail-on-non-empty /usr/share/nautilus-python/extensions /usr/share/nemo/actions \
@@ -90,18 +107,38 @@ fi
 # ---------------------------------------------------------------- dependencies
 if [ "$DEPS" = yes ]; then
   say "Installing dependencies"
+  ui=() build=()
   if command -v pacman >/dev/null; then
-    pacman -S --needed --noconfirm python python-gobject gtk4 libadwaita iproute2 openssl bluez-utils polkit fuse3 \
+    if [ "$WINDOW" = yes ]; then
+      ui=(qt6-base qt6-declarative qt6-svg qt6-wayland layer-shell-qt)
+      [ -n "${AWDL_UI_BUILD:-}" ] || build=(cmake ninja gcc)
+      [ -n "${AWDL_UI_BUILD:-}" ] || command -v cargo >/dev/null || build+=(rust)
+    fi
+    pacman -S --needed --noconfirm python python-gobject iproute2 openssl bluez-utils polkit fuse3 "${ui[@]}" "${build[@]}" \
       || warn "pacman could not install everything"
   elif command -v apt-get >/dev/null; then
+    export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq || true
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 python3-gi gir1.2-gtk-4.0 \
-      gir1.2-adw-1 iproute2 openssl bluez polkitd fuse3 || warn "apt-get could not install everything"
+    apt-get install -y --no-install-recommends python3 python3-gi iproute2 openssl bluez polkitd fuse3 \
+      || warn "apt-get could not install everything"
+    if [ "$WINDOW" = yes ]; then
+      ui=(libqt6svg6 qt6-svg-plugins qt6-wayland qml6-module-{qtqml,qtquick,qtquick-window,qtquick-templates,qtquick-shapes,qtquick-effects,qtquick-dialogs})
+      [ -n "${AWDL_UI_BUILD:-}" ] || build=(cmake ninja-build g++ qt6-base-dev qt6-declarative-dev qt6-svg-dev)
+      [ -n "${AWDL_UI_BUILD:-}" ] || command -v cargo >/dev/null || build+=(cargo)
+      apt-get install -y --no-install-recommends "${ui[@]}" "${build[@]}" || warn "apt-get could not install what the window needs"
+      # The popup at the panel, on desktops that can have it
+      apt-get install -y --no-install-recommends qml6-module-org-kde-layershell 2>/dev/null || true
+    fi
   elif command -v dnf >/dev/null; then
-    dnf install -y python3 python3-gobject gtk4 libadwaita iproute openssl bluez polkit fuse3 \
+    if [ "$WINDOW" = yes ]; then
+      ui=(qt6-qtbase qt6-qtdeclarative qt6-qtsvg qt6-qtwayland layer-shell-qt)
+      [ -n "${AWDL_UI_BUILD:-}" ] || build=(cmake ninja-build gcc-c++ qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg-devel)
+      [ -n "${AWDL_UI_BUILD:-}" ] || command -v cargo >/dev/null || build+=(cargo)
+    fi
+    dnf install -y python3 python3-gobject iproute openssl bluez polkit fuse3 "${ui[@]}" "${build[@]}" \
       || warn "dnf could not install everything"
   else
-    warn "unknown package manager: install Python 3 with PyGObject, GTK 4, libadwaita, iproute2, openssl, BlueZ, fuse3"
+    warn "unknown package manager: install Python 3 with PyGObject, iproute2, openssl, BlueZ, fuse3; for the window Qt 6.8 (base, declarative, svg), cmake, ninja, a C++ compiler and Rust 1.89"
   fi
   # HTTP/3 for faster transfers. On its own: where there is no such package, the rest must still go in
   if ! python3 -c 'import aioquic' 2>/dev/null; then
@@ -111,8 +148,7 @@ if [ "$DEPS" = yes ]; then
       || warn "no HTTP/3 (aioquic): files go over HTTPS"
   fi
 fi
-python3 -c 'import gi; gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1")
-from gi.repository import Gtk, Adw' 2>/dev/null || warn "PyGObject with GTK 4 + libadwaita not found: the window will not start"
+python3 -c 'from gi.repository import Gio' 2>/dev/null || warn "PyGObject not found: the service will not start"
 
 # ---------------------------------------------------------------- the source
 SRC=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)
@@ -124,8 +160,32 @@ if [ -z "$SRC" ] || [ ! -f "$SRC/aurora_awdl/daemon.py" ]; then
 fi
 P=$SRC/packaging
 
+# ------------------------------------------------- the window, before anything is replaced
+BUILD=${AWDL_UI_BUILD:-}
+if [ "$WINDOW" = yes ] && [ -z "$BUILD" ]; then
+  say "Building the window (about a minute)"
+  # As the user, not as root; not in /tmp, which is often memory
+  WORK=$(mktemp -d "${TMPDIR:-/var/tmp}/aurora-awdl-build-XXXXXX"); trap 'rm -rf "$WORK" ${TMP:+"$TMP"}' EXIT
+  mkdir "$WORK/src" "$WORK/src/packaging"
+  cp -r "$SRC/ui" "$WORK/src/"; cp -r "$P/icons" "$WORK/src/packaging/"
+  as_builder=()
+  if [ -n "$USER_NAME" ]; then chown -R "$USER_NAME" "$WORK"; as_builder=(sudo -u "$USER_NAME" -H); fi
+  gen=(); command -v ninja >/dev/null && gen=(-G Ninja)
+  if (cd "$WORK" && "${as_builder[@]}" cmake -S src/ui -B build "${gen[@]}" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
+      && "${as_builder[@]}" cmake --build build --parallel "$(nproc)") > "$WORK/log" 2>&1; then
+    BUILD=$WORK/build
+  else
+    grep -iE 'error|could not' -A3 "$WORK/log" | tail -20 >&2 || true
+    warn "the window could not be built; the service and the aurora-awdl command work without it"
+    [ -f "$LIB/window-files.txt" ] && WINDOW=keep
+  fi
+fi
+
 say "Installing into $LIB"
+KEPT=
+if [ "$WINDOW" = keep ]; then KEPT=$(cat "$LIB/window-files.txt"); else remove_window; fi
 rm -rf "$LIB"; install -d "$LIB"
+[ -z "$KEPT" ] || printf '%s\n' "$KEPT" > "$LIB/window-files.txt"
 cp -r "$SRC/aurora_awdl" "$LIB/"
 PY_TAG=$(python3 -c 'import sys; print(f"site-cp{sys.version_info.major}{sys.version_info.minor}")' 2>/dev/null || echo "")
 VENDOR_SRC=""
@@ -141,11 +201,16 @@ if [ -n "$VENDOR_SRC" ]; then
 fi
 find "$LIB" -name '__pycache__' -prune -exec rm -rf {} + ; find "$LIB" -name '._*' -delete
 chmod -R a+rX "$LIB"
-for pair in aurora-awdl:cli aurora-awdld:daemon aurora-awdl-gtk:gtk_app aurora-awdl-applet-ctl:applet_ctl; do
+for pair in /usr/bin/aurora-awdl:cli /usr/bin/aurora-awdld:daemon "$LIB/session:session"; do
   printf '#!/bin/sh\nexec env PYTHONPATH=%s:%s/vendor${PYTHONPATH:+:$PYTHONPATH} python3 -m aurora_awdl.%s "$@"\n' \
-    "$LIB" "$LIB" "${pair#*:}" > "/usr/bin/${pair%%:*}"
-  chmod 755 "/usr/bin/${pair%%:*}"
+    "$LIB" "$LIB" "${pair#*:}" > "${pair%%:*}"
+  chmod 755 "${pair%%:*}"
 done
+[ "$WINDOW" = keep ] || rm -f /usr/bin/aurora-awdl-gtk /usr/bin/aurora-awdl-applet-ctl
+if [ -n "$BUILD" ]; then
+  cmake --install "$BUILD" --prefix /usr >/dev/null && cp "$BUILD/install_manifest.txt" "$LIB/window-files.txt" \
+    && ln -sf aurora-awdl-ui /usr/bin/aurora-awdl-gtk  # its name before 2.0, in people's own shortcuts
+fi
 
 install -Dm644 "$P/systemd/aurora-awdld.service" /usr/lib/systemd/system/aurora-awdld.service
 install -Dm644 "$P/aurora-awdl.service" /usr/lib/systemd/user/aurora-awdl.service
@@ -167,8 +232,8 @@ install -Dm644 "$P/80-centauri-awdl.rules" /etc/udev/rules.d/80-centauri-awdl.ru
 # The driver makes awdl0 only when asked to; the rule above keeps NetworkManager from using it
 printf '%s\n' "# written by aurora-awdl's install.sh: the Wi-Fi driver makes the AWDL interface awdl0" \
   'options apple_centauri awdl_enable=1' > /etc/modprobe.d/aurora-awdl.conf
-if [ -d "$P/plasma/org.aurora.awdl" ] && [ -d /usr/share/plasma/plasmoids ]; then
-  rm -rf /usr/share/plasma/plasmoids/org.aurora.awdl
+[ "$WINDOW" = keep ] || rm -rf /usr/share/plasma/plasmoids/org.aurora.awdl
+if [ -n "$BUILD" ] && [ -d /usr/share/plasma/plasmoids ]; then
   cp -r "$P/plasma/org.aurora.awdl" /usr/share/plasma/plasmoids/org.aurora.awdl
   chmod -R a+rX /usr/share/plasma/plasmoids/org.aurora.awdl
 fi
@@ -204,11 +269,11 @@ fi
 if [ -n "$USER_UID" ] && [ -d "/run/user/$USER_UID" ]; then
   envs=$(tr '\0' '\n' < "/proc/$(pgrep -u "$USER_UID" -n -x 'plasmashell|gnome-shell|Hyprland|waybar' 2>/dev/null \
          || echo self)/environ" 2>/dev/null | grep -E '^(DISPLAY|WAYLAND_DISPLAY|XDG_CURRENT_DESKTOP)=' | tr '\n' ' ' || true)
-  if [ -n "$envs" ]; then
-    pkill -u "$USER_UID" -f 'aurora_awdl.gtk_app' 2>/dev/null || true
+  if [ -n "$envs" ] && [ -x /usr/bin/aurora-awdl-ui ]; then
+    stop_window "$USER_UID"
     sudo -u "$USER_NAME" env $envs XDG_RUNTIME_DIR="/run/user/$USER_UID" \
       DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$USER_UID/bus" \
-      setsid -f /usr/bin/aurora-awdl-gtk --background >/dev/null 2>&1 || true
+      setsid -f /usr/bin/aurora-awdl-ui --background >/dev/null 2>&1 || true
   fi
 fi
 

@@ -12,7 +12,7 @@ Provides:
    - Falls back cleanly to X11/Spectacle/test capture when running outside a portal session.
    - Enforces one-time 256-bit token pairing bound to an `HttpOnly` session cookie so
      unauthorized devices on the network cannot view the display or inject input.
-   - Designed to be launched in one click from `aurora-awdl-gtk`, pushing the one-time
+   - Designed to be launched in one click from the AWDL window, pushing the one-time
      `.webloc` link straight to the iPad over AWDL (1 tap to open full-screen).
 """
 
