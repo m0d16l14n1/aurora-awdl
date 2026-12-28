@@ -604,6 +604,10 @@ impl Engine {
         if !on {
             drop(s);
             self.turn_off();
+            let mut s = self.state.hold();
+            if s.wanted && s.on.is_none() && s.status == Status::Off {
+                self.begin(&mut s); // somebody turned it on again while it still ran
+            }
         } else if s.on.is_none() && s.status != Status::Starting {
             self.begin(&mut s);
         }

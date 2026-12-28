@@ -248,6 +248,20 @@ fn off_while_it_starts() {
 }
 
 #[test]
+fn on_again_while_it_turns_off() {
+    let air = air();
+    air.turn_on();
+    std::thread::scope(|scope| {
+        let life = air.life.hold(); // nothing can end yet
+        scope.spawn(|| air.set_enabled(false));
+        wait_until("the switch", || air.state()["status"] == "off");
+        air.set_enabled(true);
+        drop(life);
+    });
+    wait_until("AWDL to be on", || air.state()["enabled"] == true);
+}
+
+#[test]
 fn a_failed_start_undoes_everything() {
     let air = air_with(|o| o.times.retry = vec![Duration::from_secs(30)]);
     air.radio.hold().index = 999_999;
