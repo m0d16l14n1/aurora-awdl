@@ -4,10 +4,12 @@
 //! - `copy`: something that was copied, the way both devices describe it to each other
 //! - `data`: what a copied thing looks like on the clipboard, the types that programs ask for
 //! - `wayland`: the clipboard itself
+//! - `mount`: files that are still on the other device, as files here
 
 pub mod copy;
 pub mod data;
 mod fd;
+pub mod mount;
 pub mod wayland;
 
 use std::path::Path;
