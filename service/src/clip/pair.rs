@@ -175,6 +175,15 @@ impl Identity {
         replace_private(cert_path, to_pem(cert.der()).as_bytes())
     }
 
+    /// As one of the others, who calls
+    #[cfg(test)]
+    pub fn client_config(&self) -> Arc<rustls::ClientConfig> {
+        let config = rustls::ClientConfig::builder_with_provider(provider()).with_safe_default_protocol_versions().unwrap()
+            .dangerous().with_custom_certificate_verifier(Arc::new(crate::tls::AnyCert))
+            .with_client_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(self.shown.clone())));
+        Arc::new(config)
+    }
+
     /// For the server. A caller may come without a certificate, which is good for pairing only. One with a
     /// certificate has its key as well; whether it is one of ours is to be looked up.
     pub fn server_config(&self) -> Result<Arc<ServerConfig>> {
@@ -250,6 +259,8 @@ pub struct Device {
     pub name: String,
     /// "mac", "linux"
     pub kind: String,
+    /// It is here now: only `Share::devices` knows that
+    pub online: bool,
 }
 
 /// What a file was when we read it
@@ -349,7 +360,7 @@ impl Devices {
 
 fn device(id: &str, d: &Map<String, Value>) -> Device {
     let text = |key| d.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
-    Device { id: id.into(), name: text("name"), kind: text("kind") }
+    Device { id: id.into(), name: text("name"), kind: text("kind"), online: false }
 }
 
 // ------------------------------------------------------------------------------------------------ pairing
@@ -833,7 +844,7 @@ mod tests {
         assert_eq!(desk.end(), "paired with Mac");
         assert!(!desk.host.is_open());
         let known = Devices::new(&desk.dir.path().join("devices.json"));
-        assert_eq!(known.all(), [Device { id: mac.me.id.clone(), name: "Mac".into(), kind: "mac".into() }]);
+        assert_eq!(known.all(), [Device { id: mac.me.id.clone(), name: "Mac".into(), kind: "mac".into(), online: false }]);
         assert!(mac.first().unwrap_err().starts_with("open “Pair a Mac”"));
         assert!(desk.quiet());
     }
