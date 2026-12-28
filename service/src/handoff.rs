@@ -259,7 +259,7 @@ fn secret(types: &str) -> bool {
 /// In the browser. Only for the web: other addresses may start any program.
 pub fn open_url(url: &str) -> bool {
     let Some(opener) = program::on_path("xdg-open").filter(|_| url.starts_with("http://") || url.starts_with("https://")) else { return false };
-    let started = Command::new(opener).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let started = program::free(Command::new(opener).arg(url)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     started.is_ok_and(|mut child| thread::Builder::new().spawn(move || child.wait()).is_ok())
 }
 

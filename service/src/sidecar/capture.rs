@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::Source;
-use crate::program::{ask, on_path};
+use crate::program::{ask, free, on_path};
 use crate::util::{Event, Lock, TempDir};
 use crate::Error;
 
@@ -288,7 +288,7 @@ impl Hub {
             if self.stop.is_set() {
                 return false; // stop() has already looked for a program to end
             }
-            match command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
+            match free(&mut command).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
                 Ok(new) => child.insert(new).stdout.take().unwrap(),
                 Err(e) => {
                     log::warn!("The capture did not start: {}", Error::from(e));
