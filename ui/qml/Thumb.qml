@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
 import QtQuick
-import QtQuick.Effects
 
 // A picture of a file, or the sign for its kind
 Item {
@@ -10,8 +9,6 @@ Item {
     property color ink: Theme.soft
     property real corner: 8
     readonly property bool pictured: image.status === Image.Ready
-    // Drawn without a graphics chip there are no effects: the picture has square corners then
-    readonly property bool plain: GraphicsInfo.api === GraphicsInfo.Software
 
     implicitWidth: 38
     implicitHeight: 38
@@ -31,30 +28,8 @@ Item {
     Image {
         id: image
         anchors.fill: parent
-        source: thumb.picture
+        source: String(thumb.picture) ? `image://awdl-photo/${thumb.corner / Math.max(1, thumb.width)}/${encodeURIComponent(thumb.picture)}` : ""
         asynchronous: true
-        fillMode: Image.PreserveAspectCrop
-        sourceSize.width: Math.round(thumb.width * 2 * Screen.devicePixelRatio)
-        autoTransform: true
-        visible: thumb.plain
-        layer.enabled: thumb.pictured && !thumb.plain
-    }
-    Rectangle {
-        id: mask
-        anchors.fill: parent
-        radius: thumb.corner
-        visible: false
-        layer.enabled: thumb.pictured && !thumb.plain
-    }
-    Loader {
-        anchors.fill: parent
-        active: thumb.pictured && !thumb.plain
-        sourceComponent: MultiEffect {
-            source: image
-            maskEnabled: true
-            maskSource: mask
-            maskThresholdMin: 0.5
-            maskSpreadAtMin: 1
-        }
+        sourceSize: Qt.size(Math.round(thumb.width * Screen.devicePixelRatio), Math.round(thumb.height * Screen.devicePixelRatio))
     }
 }

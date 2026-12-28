@@ -12,3 +12,11 @@ public:
 private:
     Icons() : QQuickImageProvider(QQmlImageProviderBase::Pixmap) {}
 };
+
+// A photo cut to the asked size with round corners, without effects, which need a graphics chip:
+// "image://awdl-photo/CORNER/ADDRESS", the corner as a part of the width, the address
+class Photos : public QQuickImageProvider {
+public:
+    Photos() : QQuickImageProvider(QQmlImageProviderBase::Image) {}
+    QImage requestImage(const QString &id, QSize *size, const QSize &wanted) override; // in a thread of Qt's
+};

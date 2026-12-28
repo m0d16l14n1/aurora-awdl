@@ -122,7 +122,7 @@ if [ "$DEPS" = yes ]; then
     apt-get install -y --no-install-recommends python3 python3-gi iproute2 openssl bluez polkitd fuse3 \
       || warn "apt-get could not install everything"
     if [ "$WINDOW" = yes ]; then
-      ui=(libqt6svg6 qt6-svg-plugins qt6-wayland qml6-module-{qtqml,qtquick,qtquick-window,qtquick-templates,qtquick-shapes,qtquick-effects,qtquick-dialogs})
+      ui=(libqt6svg6 qt6-svg-plugins qt6-wayland qml6-module-{qtqml,qtquick,qtquick-window,qtquick-templates,qtquick-shapes,qtquick-dialogs})
       [ -n "${AWDL_UI_BUILD:-}" ] || build=(cmake ninja-build g++ qt6-base-dev qt6-declarative-dev qt6-svg-dev)
       [ -n "${AWDL_UI_BUILD:-}" ] || command -v cargo >/dev/null || build+=(cargo)
       apt-get install -y --no-install-recommends "${ui[@]}" "${build[@]}" || warn "apt-get could not install what the window needs"

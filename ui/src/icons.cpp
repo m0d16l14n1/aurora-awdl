@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "icons.h"
 
+#include <QBuffer>
+#include <QFile>
 #include <QHash>
+#include <QImageReader>
 #include <QPainter>
+#include <QPainterPath>
 #include <QQmlEngine>
 #include <QSvgRenderer>
+#include <QUrl>
 
 using namespace Qt::StringLiterals;
 
@@ -56,6 +61,8 @@ void Icons::install(QQmlEngine *engine)
 {
     if (!engine->imageProvider("awdl"_L1))
         engine->addImageProvider("awdl"_L1, new Icons);
+    if (!engine->imageProvider("awdl-photo"_L1))
+        engine->addImageProvider("awdl-photo"_L1, new Photos);
 }
 
 QPixmap Icons::draw(const QString &name, const QColor &color, int size)
@@ -79,4 +86,38 @@ QPixmap Icons::requestPixmap(const QString &id, QSize *size, const QSize &wanted
     if (size)
         *size = {n, n};
     return draw(id.section(u'/', 0, 0), QColor(id.section(u'/', 1)), n);
+}
+
+QImage Photos::requestImage(const QString &id, QSize *size, const QSize &wanted)
+{
+    const QUrl from(QUrl::fromPercentEncoding(id.section(u'/', 1).toUtf8()));
+    QFile file(from.toLocalFile());
+    QBuffer data;
+    if (from.scheme() == "data"_L1)
+        data.setData(QByteArray::fromBase64(from.path().section(u',', 1).toLatin1()));
+    QImageReader reader(from.isLocalFile() ? static_cast<QIODevice *>(&file) : &data);
+    reader.setAutoTransform(true);
+    const bool turned = reader.transformation() & QImageIOHandler::TransformationRotate90;
+    const QSize whole = turned ? reader.size().transposed() : reader.size();
+    if (!wanted.isEmpty() && !whole.isEmpty()) { // a JPEG is read faster when it only has to be small
+        const QSize scaled = whole.scaled(wanted, Qt::KeepAspectRatioByExpanding);
+        reader.setScaledSize(turned ? scaled.transposed() : scaled);
+    }
+    const QImage photo = reader.read();
+    if (photo.isNull())
+        return {};
+    QImage out(wanted.isEmpty() ? photo.size() : wanted, QImage::Format_ARGB32_Premultiplied);
+    out.fill(Qt::transparent);
+    const QSizeF full = QSizeF(photo.size()).scaled(out.size(), Qt::KeepAspectRatioByExpanding);
+    const qreal corner = id.section(u'/', 0, 0).toDouble() * out.width(), zoom = full.width() / photo.width();
+    QBrush brush(photo);
+    brush.setTransform(QTransform::fromTranslate((out.width() - full.width()) / 2, (out.height() - full.height()) / 2).scale(zoom, zoom));
+    QPainter painter(&out);
+    painter.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+    QPainterPath shape;
+    shape.addRoundedRect(out.rect(), corner, corner);
+    painter.fillPath(shape, brush);
+    if (size)
+        *size = out.size();
+    return out;
 }
