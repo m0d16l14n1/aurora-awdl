@@ -26,6 +26,10 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// when nothing is running is the first part of an upload that a kill or a power cut ended.
 pub const PART_PREFIX: &str = ".awdl-part-";
 
+/// More headers than this no message may have. A real /Upload has 9 (315 bytes with their names), over HTTP/3 four
+/// more. Each costs us some hundred bytes, and the sender as little as one.
+pub const MAX_FIELDS: usize = 100;
+
 /// The headers of a request or an answer
 #[derive(Clone, Debug, Default)]
 pub struct Headers(pub Vec<(String, String)>);

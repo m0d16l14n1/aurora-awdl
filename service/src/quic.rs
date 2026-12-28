@@ -26,7 +26,7 @@ use crate::archive::Frames;
 use crate::cert::Cert;
 use crate::h3;
 use crate::http::{
-    AFTER_UPLOAD_IDLE, BODY_TIME, Body, FIRST_REQUEST, HANDSHAKE_TIMEOUT, Host, Link, MAX_HEAD, MAX_META, Room, STALL, closed,
+    AFTER_UPLOAD_IDLE, BODY_TIME, Body, FIRST_REQUEST, HANDSHAKE_TIMEOUT, Host, Link, MAX_META, Room, STALL, closed,
     failure_status, respond, timed_out,
 };
 use crate::plist::Plist;
@@ -52,6 +52,10 @@ const SILENCE: Duration = Duration::from_secs(60);
 const CONNECT: Duration = Duration::from_secs(10);
 const GOODBYE: Duration = Duration::from_secs(1);
 const REQUESTS: u32 = 32;
+/// For the head of a request to come, all of it
+const HEAD_TIME: Duration = if cfg!(test) { Duration::from_secs(1) } else { STALL };
+/// and for an upload to begin after its head: as long as it may pause later on
+const FIRST_BYTE: Duration = if cfg!(test) { Duration::from_secs(1) } else { IDLE_TIMEOUT };
 /// Read from a stream in one go
 const PIECE: usize = 256 << 10;
 
@@ -138,8 +142,11 @@ fn transport(keep_alive: Option<Duration>, window: u32) -> Arc<TransportConfig> 
     Arc::new(t)
 }
 
-/// The streams beside the requests: ours, and what comes on theirs is of no use to us.
+/// The streams beside the requests: ours, and what comes on theirs is of no use to us. Nor are datagrams, but one
+/// that nobody reads would be kept, and the whole packet with it.
 fn greet(conn: &Connection) {
+    let theirs = conn.clone();
+    tokio::spawn(async move { while theirs.read_datagram().await.is_ok() {} });
     let conn = conn.clone();
     tokio::spawn(async move {
         let mut ours = Vec::new(); // kept as long as the connection: that one ends is an error to the other side
@@ -204,7 +211,7 @@ impl Reader {
                         (self.at, self.data) = (self.at + head, len);
                         continue;
                     }
-                    h3::HEADERS if len > MAX_HEAD as u64 => return Err(unusable("endless headers")),
+                    h3::HEADERS if len > h3::MAX_HEAD => return Err(unusable("endless headers")),
                     h3::HEADERS if (here.len() - head) as u64 >= len => {
                         let all = &here[head..head + len as usize];
                         self.at += head + len as usize;
@@ -355,7 +362,7 @@ async fn connection(new: Incoming, place: Arc<Place>, host: Arc<dyn Host>) {
 
 async fn request(caller: Arc<Caller>, mut send: SendStream, mut r: Reader) {
     let remote = &*caller.granted.place.remote;
-    let Ok(Ok(Step::Head(headers))) = timeout(STALL, r.step()).await else {
+    let Ok(Ok(Step::Head(headers))) = timeout(HEAD_TIME, r.step()).await else {
         log::debug!("HTTP/3 from {remote}: a stream without a request");
         let _ = send.reset(MESSAGE_ERROR);
         return;
@@ -439,14 +446,18 @@ async fn refuse(mut send: SendStream, r: Reader, path: &str, status: u16) {
 /// Straight to the disk, and answered as soon as the archive is whole
 async fn upload(caller: Arc<Caller>, mut send: SendStream, mut r: Reader, headers: Headers) {
     // It begins with its first byte: an empty one is none
-    match r.step().await {
-        Ok(Step::Data) => {}
-        Ok(_) => {
+    match timeout(FIRST_BYTE, r.step()).await {
+        Ok(Ok(Step::Data)) => {}
+        Ok(Ok(_)) => {
             log::info!("HTTP/3 upload: 0 bytes (no body) from {}", caller.granted.place.remote);
             answer(&mut send, "/Upload", 200, None).await;
             return;
         }
-        Err(e) => return log::info!("HTTP/3 upload from {}: {e}", caller.granted.place.remote),
+        Ok(Err(e)) => return log::info!("HTTP/3 upload from {}: {e}", caller.granted.place.remote),
+        Err(_) => {
+            log::info!("HTTP/3 upload from {}: {}", caller.granted.place.remote, timed_out(FIRST_BYTE));
+            return refuse(send, r, "/Upload", 400).await;
+        }
     }
     // Only one with a yes is worth a thread: there are not so many of those
     let Some(grant) = caller.granted.take() else {
@@ -824,34 +835,100 @@ mod tests {
         }
     }
 
+    fn here(port: u16) -> SocketAddrV6 {
+        SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0)
+    }
+
+    fn server() -> Server {
+        Server::start(here(0), &Cert::make("test").unwrap(), Arc::new(Nobody(UploadGrants::new(Duration::ZERO)))).unwrap()
+    }
+
+    /// Somebody who talks to it as they like
+    fn stranger(rt: &Runtime, how: TransportConfig) -> Endpoint {
+        let mut tls = (*tls::client_config().unwrap()).clone();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+        config.transport_config(Arc::new(how));
+        let mut endpoint = endpoint(rt, here(0), None).unwrap();
+        endpoint.set_default_client_config(config);
+        endpoint
+    }
+
+    fn head(path: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        h3::put_frame(&mut out, h3::HEADERS, &h3::encode(&[(":method", "POST"), (":scheme", "https"), (":authority", "x"), (":path", path)]));
+        out
+    }
+
     /// All the connections one device may have wait for it to take our answer. It gets another one.
     #[test]
     fn nobody_takes_the_answers() {
-        let here = |port| SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0);
-        let server = Server::start(here(0), &Cert::make("test").unwrap(), Arc::new(Nobody(UploadGrants::new(Duration::ZERO)))).unwrap();
-        let mut tls = (*tls::client_config().unwrap()).clone();
-        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let (server, rt) = (server(), runtime().unwrap());
         let mut nothing = TransportConfig::default();
         nothing.stream_receive_window(0u32.into());
-        let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
-        config.transport_config(Arc::new(nothing));
-        let rt = runtime().unwrap();
-        let endpoint = endpoint(&rt, here(0), None).unwrap();
-        let connect = || endpoint.connect_with(config.clone(), here(server.port()).into(), "aurora").unwrap();
-        let mut request = Vec::new();
-        h3::put_frame(&mut request, h3::HEADERS, &h3::encode(&[(":method", "POST"), (":scheme", "https"), (":authority", "x"), (":path", "/Discover")]));
+        let stranger = stranger(&rt, nothing);
+        let connect = || stranger.connect(here(server.port()).into(), "aurora").unwrap();
         rt.block_on(async {
             let mut open = Vec::new();
             for _ in 0..12 {
                 let conn = connect().await.unwrap();
                 let (mut send, recv) = conn.open_bi().await.unwrap();
-                send.write_all(&request).await.unwrap();
+                send.write_all(&head("/Discover")).await.unwrap();
                 send.finish().unwrap();
                 open.push((conn, send, recv));
             }
             sleep(Duration::from_millis(500)).await;
             assert!(open.iter().all(|(conn, ..)| conn.close_reason().is_none()));
             connect().await.expect("a place");
+        });
+    }
+
+    /// Without a yes nobody has us keep a request that does not go on, nor one with an endless head.
+    #[test]
+    fn requests_that_stand_still() {
+        let (server, rt) = (server(), runtime().unwrap());
+        let stranger = stranger(&rt, TransportConfig::default());
+        let mut endless = Vec::new();
+        h3::put_number(&mut endless, h3::HEADERS);
+        h3::put_number(&mut endless, h3::MAX_HEAD + 1);
+        rt.block_on(async {
+            let conn = stranger.connect(here(server.port()).into(), "aurora").unwrap().await.unwrap();
+            let answer = async |data: &[u8]| {
+                let (mut send, recv) = conn.open_bi().await.unwrap();
+                send.write_all(data).await.unwrap();
+                timeout(Duration::from_secs(5), read_answer(Reader::new(recv))).await.expect("still held").map(|(status, _)| status).ok()
+            };
+            let (upload, half) = (head("/Upload"), head("/Ask"));
+            assert_eq!(answer(&upload).await, Some(400));
+            assert_eq!(answer(&half[..half.len() / 2]).await, None);
+            let began = Instant::now();
+            assert_eq!(answer(&endless).await, None);
+            assert!(began.elapsed() < HEAD_TIME / 2, "it waits for the rest of it");
+        });
+    }
+
+    /// Datagrams are nothing we asked for: they are thrown away as they come.
+    #[test]
+    fn nobody_keeps_datagrams() {
+        let rt = runtime().unwrap();
+        let mut tls = (*tls::server_config(&Cert::make("test").unwrap()).unwrap()).clone();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
+        let (ours, stranger) = (endpoint(&rt, here(0), Some(config)).unwrap(), stranger(&rt, TransportConfig::default()));
+        rt.block_on(async {
+            let to = ours.local_addr().unwrap();
+            let here = tokio::spawn(async move { ours.accept().await.unwrap().await.unwrap() });
+            let there = stranger.connect(to, "aurora").unwrap().await.unwrap();
+            let here = here.await.unwrap();
+            greet(&here);
+            for _ in 0..20 {
+                there.send_datagram(b"x"[..].into()).unwrap();
+            }
+            while here.stats().frame_rx.datagram < 20 {
+                sleep(Duration::from_millis(10)).await;
+            }
+            sleep(Duration::from_millis(100)).await;
+            assert!(timeout(Duration::from_millis(100), here.read_datagram()).await.is_err(), "one is still there");
         });
     }
 }

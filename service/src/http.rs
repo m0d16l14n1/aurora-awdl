@@ -17,7 +17,7 @@ use crate::plist::{Plist, dict};
 use crate::serve::{self, Place, Places};
 use crate::sock::{self, Stop};
 use crate::tls::{self, Got, Tls};
-use crate::upload::{Granted, Headers, IDLE_TIMEOUT, IncomingUpload, Receiver};
+use crate::upload::{Granted, Headers, IDLE_TIMEOUT, IncomingUpload, MAX_FIELDS, Receiver};
 use crate::util::{Lock, brief};
 use crate::{Error, Result};
 
@@ -44,7 +44,7 @@ const MAX_HELD: u64 = 64 << 20;
 /// beside this much for every connection: for a usual /Ask there is always room
 const OWN_ROOM: u64 = 256 << 10;
 const MAX_LINE: usize = 8192;
-pub(crate) const MAX_HEAD: usize = 64 << 10;
+const MAX_HEAD: usize = 64 << 10;
 
 pub const MEDIA_CAPABILITIES: &[u8] = br#"{"Version":1,"Codecs":{"hvc1":{"Profiles":{"Main":{"MaxLevel":153}}}},"ContainerFormats":{"public.heic":{},"public.jpeg":{},"public.png":{}}}"#;
 
@@ -161,6 +161,10 @@ impl<C: Conn> Http<C> {
             self.skip_empty();
             let new = &self.buf[self.at..];
             if let Some(end) = head_end(new) {
+                // Beside the headers: the request itself, and the empty line
+                if new[..end].iter().filter(|b| **b == b'\n').count() > MAX_FIELDS + 2 {
+                    return Err(bad_request("too many headers"));
+                }
                 let text = String::from_utf8_lossy(&new[..end]);
                 let lines = text.lines().map(|l| l.trim_end().to_string()).collect();
                 self.at += end;
@@ -375,6 +379,7 @@ pub(crate) fn chunked(headers: &Headers) -> bool {
     headers.text("Transfer-Encoding").to_ascii_lowercase().contains("chunked")
 }
 
+/// Of the lines from `Http::head`, which sees to it that there are not too many
 pub(crate) fn headers(lines: &[String]) -> Result<Headers> {
     let mut out = Headers::default();
     for line in lines.iter().filter(|l| !l.is_empty()) {
@@ -1076,6 +1081,30 @@ impl Link for Https {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// All that it says comes at once
+    struct Says(Vec<u8>);
+
+    impl Conn for Says {
+        fn read(&mut self, out: &mut Vec<u8>, _: Option<Duration>) -> Got {
+            out.append(&mut self.0);
+            Got::Data
+        }
+
+        fn write(&mut self, _: &[&[u8]]) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn not_too_many_headers() {
+        let head = |line: &str, n| Http::new(Says(format!("POST /Ask HTTP/1.1\r\n{}\r\n", line.repeat(n)).into())).head(STALL);
+        let Ok(Head::Lines(lines)) = head("a: b\r\n", MAX_FIELDS) else { panic!("refused") };
+        assert_eq!(headers(&lines[1..]).unwrap().0.len(), MAX_FIELDS);
+        for line in ["a: b\r\n", "a:\n", " more of the one before\n"] {
+            assert!(head(line, MAX_FIELDS + 1).is_err(), "{line:?}");
+        }
+    }
 
     #[test]
     fn room_for_bodies() {
