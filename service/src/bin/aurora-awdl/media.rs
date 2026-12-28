@@ -377,7 +377,8 @@ fn secret(question: &str, end: &Signals) -> Option<String> {
             break true;
         }
         if typed() {
-            break std::io::stdin().read_line(&mut line).is_err();
+            let _ = std::io::stdin().read_line(&mut line); // no text: as if nothing had been typed
+            break false;
         }
     };
     if let Some(mode) = before {
