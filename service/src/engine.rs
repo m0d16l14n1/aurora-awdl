@@ -617,12 +617,13 @@ impl Engine {
     fn turn_off(&self) {
         let mut s = self.state.hold();
         s.cancel.set(); // a start under way ends at its next step, and cleans up
+        let cancel = s.cancel.clone();
         if s.status == Status::Off && s.on.is_none() {
             return;
         }
         (s.status, s.detail) = (Status::Off, String::new());
         drop(s);
-        self.stop_running(None); // before we return, so that the port is free for the next start
+        self.stop_running(&cancel, false); // before we return, so that the port is free for the next start
         self.tell_state(&self.state.hold());
     }
 
@@ -647,7 +648,7 @@ impl Engine {
 
     /// Come up, and after a failure try again until it works or nobody wants it any more.
     fn start(&self, cancel: &Arc<Event>) {
-        self.stop_running(Some(cancel)); // it still runs if the interface was lost under it
+        self.stop_running(cancel, true); // it still runs if the interface was lost under it
         let times = &self.options.times;
         let mut retry = times.retry.iter().chain(std::iter::repeat(times.retry.last().unwrap_or(&times.link_check)));
         while !cancel.is_set() {
@@ -758,12 +759,13 @@ impl Engine {
         self.tell_state(s);
     }
 
-    /// Take everything down that runs; with `unless`, only if that has not happened.
-    fn stop_running(&self, unless: Option<&Event>) {
+    /// Take everything down that runs, to start `again` or not. `cancel` is that of the caller: there may be a newer
+    /// start by the time it is our turn. That one takes down what was there before it, and is not ours to end.
+    fn stop_running(&self, cancel: &Arc<Event>, again: bool) {
         let _life = self.life.hold();
         let on = {
             let mut s = self.state.hold();
-            if unless.is_some_and(Event::is_set) {
+            if !Arc::ptr_eq(&s.cancel, cancel) || (again && cancel.is_set()) {
                 return;
             }
             self.close_window(&mut s);
@@ -779,7 +781,7 @@ impl Engine {
             self.grants.clear();
             self.sync_bluetooth(&s);
             self.tell_peers(&s);
-            if unless.is_some() {
+            if again {
                 self.tell_state(&s); // it is not on until it has started again
             }
             on
@@ -1256,7 +1258,7 @@ impl Engine {
             }
         };
         r.bad += 1;
-        if r.bad >= BAD_LOOKS && s.status != Status::Starting {
+        if r.bad >= BAD_LOOKS && s.status == Status::On { // not if it starts already, or is being turned off
             log::warn!("{} stopped working ({why}): starting AWDL again", self.link.name());
             r.bad = 0;
             self.begin(&mut s);

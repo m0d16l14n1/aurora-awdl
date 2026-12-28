@@ -265,6 +265,25 @@ fn on_again_while_it_turns_off() {
 }
 
 #[test]
+fn an_off_that_comes_late() {
+    // One program turns it off, and has not taken it down yet when another one has turned it on again
+    let air = air();
+    air.turn_on();
+    let first = air.engine.state.hold().cancel.clone();
+    air.set_enabled(false);
+    air.turn_on();
+    air.stop_running(&first, false);
+    assert_eq!((air.state()["enabled"].clone(), air.state()["status"].clone()), (true.into(), "on".into()));
+    // Nor does a lost interface start it again while it is being turned off
+    let stop = air.stop_of_this_run();
+    air.engine.state.hold().status = Status::Off;
+    air.radio.hold().looks = Some(LinkState { index: 0, up: false, carrier: false });
+    let mut rounds = Rounds::default();
+    (0..2 * BAD_LOOKS).for_each(|_| air.watch_link(&mut rounds, &stop));
+    assert_eq!(air.state()["status"], "off");
+}
+
+#[test]
 fn a_failed_start_undoes_everything() {
     let air = air_with(|o| o.times.retry = vec![Duration::from_secs(30)]);
     air.radio.hold().index = 999_999;
