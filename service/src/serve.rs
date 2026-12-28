@@ -227,6 +227,15 @@ impl Place {
         }
     }
 
+    /// For how long nobody has had a use for the connection
+    pub fn idle(&self) -> Duration {
+        match self.places.open.hold().taken.get(&self.number) {
+            Some(t) if t.busy > 0 => Duration::ZERO,
+            Some(t) => t.since.elapsed(),
+            None => Duration::MAX, // it had to make room
+        }
+    }
+
     /// The connection is needed for as long as this is there
     pub fn busy(&self) -> Busy {
         if let Some(t) = self.places.open.hold().taken.get_mut(&self.number) {
@@ -267,6 +276,8 @@ mod tests {
         let take = |remote| Place::take(&places, remote);
         let a = [take("a").unwrap(), take("a").unwrap()];
         let working = a[0].busy();
+        thread::sleep(Duration::from_millis(5));
+        assert!(a[0].idle().is_zero() && a[1].idle() >= Duration::from_millis(5));
         let third = take("a").unwrap(); // instead of the idle one of its own
         assert!((!a[0].stop.is_set(), a[1].stop.is_set(), !third.stop.is_set()) == (true, true, true));
         let more = third.busy();

@@ -84,9 +84,17 @@ pub(crate) trait Conn {
     fn read(&mut self, out: &mut Vec<u8>, timeout: Option<Duration>) -> Got;
     /// Send these pieces as one
     fn write(&mut self, parts: &[&[u8]]) -> io::Result<()>;
+    /// It is over because the link broke off, not because the other side ended it
+    fn lost(&self) -> bool {
+        false
+    }
 }
 
 impl Conn for Tls {
+    fn lost(&self) -> bool {
+        Tls::lost(self)
+    }
+
     fn read(&mut self, out: &mut Vec<u8>, timeout: Option<Duration>) -> Got {
         Tls::read(self, out, timeout)
     }
@@ -125,6 +133,14 @@ impl<C: Conn> Http<C> {
         }
         self.at = 0;
         self.conn.read(&mut self.buf, timeout)
+    }
+
+    /// The connection is over, too early
+    fn ended(&self, how: &str) -> Error {
+        if self.conn.lost() {
+            return tls::link_lost().into();
+        }
+        io::Error::new(io::ErrorKind::ConnectionReset, format!("the other device closed the connection {how}")).into()
     }
 
     /// The other side has gone. What it sends meanwhile is kept.
@@ -277,8 +293,7 @@ impl<C: Conn> Http<C> {
                 Next::Data(piece) => out.extend_from_slice(piece),
                 Next::End => return Ok(Some(out)),
                 Next::Eof if open => return Ok(Some(out)),
-                Next::Eof => return Err(io::Error::new(io::ErrorKind::ConnectionReset,
-                                                       format!("the other device closed the connection after {} bytes", out.len())).into()),
+                Next::Eof => return Err(self.ended(&format!("after {} bytes", out.len()))),
                 Next::Idle => return Ok(None),
             }
         }
@@ -298,7 +313,7 @@ impl<C: Conn> Http<C> {
             let lines = match self.head(end.saturating_duration_since(Instant::now()))? {
                 Head::Lines(lines) => lines,
                 Head::Idle => return late(),
-                Head::End => return Err(io::Error::new(io::ErrorKind::ConnectionReset, "the other device closed the connection without an answer").into()),
+                Head::End => return Err(self.ended("without an answer")),
             };
             let Some((version, status)) = status_of(&lines[0]) else {
                 return Err(bad_request("the other device gave an answer that is not HTTP"));
@@ -824,7 +839,11 @@ impl Conversation<'_> {
                         return Ok(());
                     }
                 }
-                Next::End | Next::Eof => return up.finish(), // an error unless the archive is whole
+                Next::End => return up.finish(), // an error unless the archive is whole
+                Next::Eof => return up.finish().map_err(|e| match e {
+                    e if matches!(e, Error::Cancelled) || !self.http.conn.lost() => e,
+                    _ => tls::link_lost().into(),
+                }),
                 Next::Idle => {
                     up.check_cancelled()?;
                     if heard.elapsed() > IDLE_TIMEOUT {
@@ -1094,6 +1113,30 @@ mod tests {
         fn write(&mut self, _: &[&[u8]]) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    /// Over before the answer: because the link broke off, or not
+    struct Over(bool);
+
+    impl Conn for Over {
+        fn read(&mut self, _: &mut Vec<u8>, _: Option<Duration>) -> Got {
+            Got::End
+        }
+
+        fn write(&mut self, _: &[&[u8]]) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn lost(&self) -> bool {
+            self.0
+        }
+    }
+
+    #[test]
+    fn who_ended_it() {
+        let why = |lost| Http::new(Over(lost)).answer(STALL, MAX_META).unwrap_err();
+        assert!(closed(&why(false)), "{}", why(false));
+        assert!(!closed(&why(true)) && why(true).to_string().contains("lost"), "{}", why(true));
     }
 
     #[test]

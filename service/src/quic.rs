@@ -36,7 +36,13 @@ use crate::tls;
 use crate::upload::{Granted, Headers, IDLE_TIMEOUT, IncomingUpload, Receiver, UploadGrant};
 use crate::{Error, Result};
 
-const IDLE: Duration = Duration::from_secs(300);
+/// No packet of the other side for this long: it is gone. As long as TCP takes for that (see `sock::tune`)
+const GONE: Duration = Duration::from_secs(if cfg!(test) { 6 } else { 120 });
+/// Whoever is there but has nothing to say is asked for a sign of life: a person may take minutes for the
+/// answer to a request, and a phone to fetch what it is going to send.
+const ALIVE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+/// A connection to us that nobody uses is kept for this long
+const UNUSED: Duration = Duration::from_secs(if cfg!(test) { 8 } else { 300 });
 /// What the other side may send before we have read it, over one connection
 const CONNECTION_WINDOW: u32 = 32 << 20;
 /// and before anybody said yes to it: with pieces missing in front, all of it lies in our memory
@@ -72,7 +78,7 @@ fn error(kind: io::ErrorKind, text: impl Into<String>) -> Error {
 fn lost(e: ConnectionError) -> Error {
     match e {
         ConnectionError::LocallyClosed => error(io::ErrorKind::ConnectionAborted, "the connection was closed here"),
-        ConnectionError::TimedOut => error(io::ErrorKind::TimedOut, "nothing came from the other device any more"),
+        ConnectionError::TimedOut => tls::link_lost().into(),
         e => error(io::ErrorKind::ConnectionReset, format!("the other device closed the connection ({e})")),
     }
 }
@@ -133,9 +139,9 @@ fn endpoint(rt: &Runtime, addr: SocketAddrV6, server: Option<ServerConfig>) -> R
     Ok(Endpoint::new(config, server, sock.into(), Arc::new(TokioRuntime))?)
 }
 
-fn transport(keep_alive: Option<Duration>, window: u32) -> Arc<TransportConfig> {
+fn transport(window: u32) -> Arc<TransportConfig> {
     let mut t = TransportConfig::default();
-    t.max_idle_timeout(IDLE.try_into().ok()).keep_alive_interval(keep_alive)
+    t.max_idle_timeout(GONE.try_into().ok()).keep_alive_interval(Some(ALIVE))
         .receive_window(window.into()).stream_receive_window(STREAM_WINDOW.into()).send_window(SEND_AHEAD)
         .initial_mtu(PAYLOAD).mtu_discovery_config(None)
         .max_concurrent_bidi_streams(REQUESTS.into()).max_concurrent_uni_streams(8u32.into());
@@ -263,6 +269,14 @@ impl Reader {
 
 // --------------------------------------------------------------------------------------------- taking files
 
+fn server_config(cert: &Cert) -> Result<ServerConfig> {
+    let mut tls = (*tls::server_config(cert)?).clone();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let mut config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).map_err(unusable)?));
+    config.transport_config(transport(STRANGER_WINDOW));
+    Ok(config)
+}
+
 pub struct Server {
     rt: Option<Runtime>,
     endpoint: Endpoint,
@@ -271,12 +285,8 @@ pub struct Server {
 
 impl Server {
     pub fn start(addr: SocketAddrV6, cert: &Cert, host: Arc<dyn Host>) -> Result<Server> {
-        let mut tls = (*tls::server_config(cert)?).clone();
-        tls.alpn_protocols = vec![b"h3".to_vec()];
-        let mut config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).map_err(unusable)?));
-        config.transport_config(transport(None, STRANGER_WINDOW));
         let rt = runtime()?;
-        let endpoint = endpoint(&rt, addr, Some(config))?;
+        let endpoint = endpoint(&rt, addr, Some(server_config(cert)?))?;
         let port = endpoint.local_addr()?.port();
         rt.spawn(accept(endpoint.clone(), host));
         Ok(Server { rt: Some(rt), endpoint, port })
@@ -355,7 +365,14 @@ async fn connection(new: Incoming, place: Arc<Place>, host: Arc<dyn Host>) {
             Ok((send, recv)) => tokio::spawn(request(caller.clone(), send, Reader::new(recv))),
             Err(e) => break log::info!("HTTP/3 connection from {} ended: {e}", place.remote),
         };
-        next = conn.accept_bi().await;
+        next = loop {
+            let left = UNUSED.saturating_sub(place.idle());
+            match timeout(left, conn.accept_bi()).await {
+                Ok(next) => break next,
+                Err(_) if left.is_zero() => conn.close(NO_ERROR, b""), // and that is what comes next
+                Err(_) => {}
+            }
+        };
     }
     place.stop.forget();
 }
@@ -552,8 +569,10 @@ async fn wait_for_answer(conn: &Connection, reply: &mut JoinHandle<Answer>, limi
         if now != acks {
             (acks, heard) = (now, Instant::now());
         }
-        if heard.elapsed() > SILENCE || began.elapsed() > limit {
-            return Err(timed_out(SILENCE.min(limit)));
+        if heard.elapsed() > SILENCE {
+            return Err(tls::link_lost().into());
+        } else if began.elapsed() > limit {
+            return Err(timed_out(limit));
         }
     }
 }
@@ -563,7 +582,7 @@ async fn put(send: &mut SendStream, parts: &[&[u8]]) -> Result<()> {
     for part in parts {
         let mut left = *part;
         while !left.is_empty() {
-            let n = timeout(SILENCE, send.write(left)).await.map_err(|_| timed_out(SILENCE))?.map_err(unwritten)?;
+            let n = timeout(SILENCE, send.write(left)).await.map_err(|_| tls::link_lost())?.map_err(unwritten)?;
             left = &left[n..];
         }
     }
@@ -638,7 +657,7 @@ impl H3 {
                 tls.alpn_protocols = vec![b"h3".to_vec()];
                 tls.enable_sni = true;
                 let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).map_err(unusable)?));
-                config.transport_config(transport(Some(Duration::from_secs(10)), CONNECTION_WINDOW)); // a person may take minutes for the answer
+                config.transport_config(transport(CONNECTION_WINDOW));
                 CONFIG.get_or_init(|| config).clone()
             }
         };
@@ -883,6 +902,54 @@ mod tests {
         });
     }
 
+    /// A phone that vanishes without a word is gone after a while. One that is there and says nothing is not.
+    #[test]
+    fn who_is_still_there() {
+        let (rt, theirs, others) = (runtime().unwrap(), runtime().unwrap(), runtime().unwrap());
+        let ours = endpoint(&rt, here(0), Some(server_config(&Cert::make("test").unwrap()).unwrap())).unwrap();
+        let to = ours.local_addr().unwrap();
+        let quiet = || {
+            let mut how = TransportConfig::default();
+            how.max_idle_timeout(None);
+            how
+        };
+        let (gone, silent) = (stranger(&theirs, quiet()), stranger(&others, quiet()));
+        let mut open = Vec::new();
+        for (far, from) in [(&theirs, &gone), (&others, &silent)] {
+            let from = from.clone();
+            let there = far.spawn(async move { from.connect(to, "aurora").unwrap().await.unwrap() });
+            let here = rt.block_on(async { ours.accept().await.unwrap().await.unwrap() });
+            open.push((here, rt.block_on(there).unwrap()));
+        }
+        theirs.shutdown_background(); // no packet goes out any more, not even a goodbye
+        let began = Instant::now();
+        let end = rt.block_on(async { timeout(3 * GONE, open[0].0.closed()).await }).expect("still held");
+        assert!(matches!(end, ConnectionError::TimedOut), "{end}");
+        assert!(began.elapsed() >= GONE / 2);
+        rt.block_on(async { sleep(GONE.saturating_sub(began.elapsed()) + 2 * ALIVE).await });
+        assert!(open[1].0.close_reason().is_none() && open[1].1.close_reason().is_none());
+    }
+
+    /// Nobody holds a connection for ever that they do not use.
+    #[test]
+    fn one_that_nobody_uses() {
+        let (server, rt) = (server(), runtime().unwrap());
+        let mut alive = TransportConfig::default();
+        alive.keep_alive_interval(Some(ALIVE));
+        let stranger = stranger(&rt, alive);
+        rt.block_on(async {
+            let conn = stranger.connect(here(server.port()).into(), "aurora").unwrap().await.unwrap();
+            let (mut send, recv) = conn.open_bi().await.unwrap();
+            send.write_all(&head("/Discover")).await.unwrap();
+            send.finish().unwrap();
+            read_answer(Reader::new(recv)).await.unwrap();
+            let began = Instant::now();
+            let end = timeout(2 * UNUSED, conn.closed()).await.expect("still held");
+            assert!(matches!(end, ConnectionError::ApplicationClosed(_)), "{end}");
+            assert!(began.elapsed() > UNUSED / 2);
+        });
+    }
+
     /// Without a yes nobody has us keep a request that does not go on, nor one with an endless head.
     #[test]
     fn requests_that_stand_still() {
@@ -910,10 +977,7 @@ mod tests {
     /// Datagrams are nothing we asked for: they are thrown away as they come.
     #[test]
     fn nobody_keeps_datagrams() {
-        let rt = runtime().unwrap();
-        let mut tls = (*tls::server_config(&Cert::make("test").unwrap()).unwrap()).clone();
-        tls.alpn_protocols = vec![b"h3".to_vec()];
-        let config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
+        let (rt, config) = (runtime().unwrap(), server_config(&Cert::make("test").unwrap()).unwrap());
         let (ours, stranger) = (endpoint(&rt, here(0), Some(config)).unwrap(), stranger(&rt, TransportConfig::default()));
         rt.block_on(async {
             let to = ours.local_addr().unwrap();
