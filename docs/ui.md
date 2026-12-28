@@ -116,7 +116,7 @@ own, which is the last resort here.
 ```bash
 cmake -S ui -B win -G Ninja -DCMAKE_TOOLCHAIN_FILE=... -DQT_HOST_PATH=/usr -DAWDL_RUST_TARGET=aarch64-pc-windows-gnullvm
 ninja -C win
-python3 ui/windows/bundle.py win QT_FOR_WINDOWS AWDL-win-arm64 --tools LLVM_MINGW/bin
+python3 ui/windows/bundle.py win QT_FOR_WINDOWS AWDL-win-arm64 --tools LLVM_MINGW/bin --dlls LLVM_MINGW/aarch64-w64-mingw32/bin
 ```
 
 The folder has everything it needs. `try.ps1` in it runs the program with invented devices for about two minutes and

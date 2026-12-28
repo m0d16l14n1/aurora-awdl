@@ -26,7 +26,7 @@ function Setup($name, [string]$words) {
     if ($said) { Say "  $said" }
 }
 function Complete($name) {
-    $wanted = @(Get-ChildItem $here -Recurse -File | Where-Object { $_.FullName -notlike "$out\*" -and $_.Name -notin 'install.cmd', 'try.ps1' })
+    $wanted = @(Get-ChildItem $here -Recurse -File | Where-Object { $_.FullName -notlike "$out\*" -and $_.Name -notin 'install.cmd', 'try.ps1', 'try-install.ps1' })
     $there = @(Get-ChildItem $place -Recurse -File -ErrorAction SilentlyContinue)
     Check "${name}: $($there.Count) of $($wanted.Count) files" ($there.Count -eq $wanted.Count -and
         ($there | Measure-Object Length -Sum).Sum -eq ($wanted | Measure-Object Length -Sum).Sum)
