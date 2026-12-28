@@ -99,8 +99,8 @@ const PACE: Pace = Pace {
 
 // ----------------------------------------------------------------------------------------------- the identity
 
-/// Take over the files that a user brought from their Mac. The answer is what works with them. After an error
-/// everything is as it was.
+/// Take over the files that a user brought from their Mac, in place of all that were there. The answer is what
+/// works with them. After an error everything is as it was.
 pub fn import(source: &Path, folder: &Path) -> Result<&'static str> {
     let mut below: Vec<PathBuf> = fs::read_dir(source).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
     below.sort();
@@ -126,11 +126,17 @@ pub fn import(source: &Path, folder: &Path) -> Result<&'static str> {
     private_dir(&trial)?;
     let take_over = || {
         found.iter().try_for_each(|(name, raw)| write_private(&trial.join(name), raw))?;
-        Identity::load(&trial).map_err(|e| {
+        let new = Identity::load(&trial).map_err(|e| {
             log::info!("The identity files: {e}");
             Error::bad("the identity in these files cannot be read")
         })?;
-        found.iter().try_for_each(|(name, _)| Ok(fs::rename(trial.join(name), folder.join(name))?))
+        // The devices that the user has said are theirs stay with the same identity, and with no other
+        let same = Identity::load(folder).is_ok_and(|old| old.public == new.public);
+        found.iter().try_for_each(|(name, _)| fs::rename(trial.join(name), folder.join(name)))?;
+        for name in FILES.iter().filter(|name| !found.iter().any(|(n, _)| n == *name) && !(same && **name == ALLOWED)) {
+            let _ = fs::remove_file(folder.join(name));
+        }
+        Ok(())
     };
     let done: Result<()> = take_over();
     let _ = fs::remove_dir_all(&trial);
@@ -1449,6 +1455,20 @@ pub(crate) mod tests {
         fs::write(from.join(KEY_FILES[0]), made.cert.pem()).unwrap();
         fs::write(from.join(KEY_FILES[1]), made.signing_key.serialize_pem()).unwrap();
         assert_eq!((import(&from, &id).unwrap(), describe(&id)), ("text, pictures and files", "text, pictures and files"));
+
+        // A new import is all there is: the old certificate does not stay beside the new identity
+        allow(&id, "1", "Phone").unwrap();
+        fs::write(id.join("validation_record.cms"), "x").unwrap();
+        let text_only = dir.path().join("text only");
+        identity_files(&text_only, &[]);
+        assert_eq!((import(&text_only, &id).unwrap(), describe(&id)), ("text", "Only text: the certificate for pictures and files is missing"));
+        assert_eq!((fs::read_dir(&id).unwrap().count(), allowed(&id).len()), (3, 1), "the user knows the same devices with the same key");
+        let other = crate::companion::opack::dict([("edSK", [9; 32][..].into()), ("edPK", [8; 32][..].into())]);
+        let other = serde_json::json!([{"data": crate::util::base64(&other.encode())}]).to_string();
+        fs::write(text_only.join(IDENTITY_FILE), other).unwrap();
+        import(&text_only, &id).unwrap();
+        assert_eq!(fs::read_dir(&id).unwrap().count(), 2, "and nothing is left of another account");
+        import(&from, &id).unwrap();
 
         // Bad files change nothing
         let before = fs::read(id.join(IDENTITY_FILE)).unwrap();
