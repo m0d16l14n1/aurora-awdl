@@ -53,8 +53,7 @@ new > /tmp/before
 quiet bash ./install.sh --no-deps $OPTIONS
 echo INSTALLED; new | comm -13 /tmp/before -
 echo RUN; aurora-awdl --version; aurora-awdld --version
-aurora-awdl clipboard --help > /dev/null && echo "tools"
-echo '{"do":"hint"}' | timeout 20 /usr/lib/aurora-awdl/session 2>/dev/null | head -c 11; echo
+echo '{"do":"hint"}' | timeout 20 aurora-awdl session 2>/dev/null | head -c 10; echo
 if [ -x /usr/bin/aurora-awdl-ui ]; then
   QT_QPA_PLATFORM=offscreen timeout 20 aurora-awdl-gtk --demo=main --shot=/tmp/a.png 2>&1
 fi
@@ -83,17 +82,17 @@ class InstallTests(unittest.TestCase):
         files, ran, left = self.run_it("--no-window")
         self.assertTrue("/usr/bin/aurora-awdld" in files)
         self.assertFalse([f for f in files if "aurora-awdl-ui" in f or "/qml/" in f or "plasmoids" in f])
-        self.assertEqual(ran, [f"aurora-awdl {VERSION}", f"aurora-awdld {VERSION}", "tools", '{"t": "clip'])
+        self.assertEqual(ran, [f"aurora-awdl {VERSION}", f"aurora-awdld {VERSION}", '{"t":"clip'])
         self.assertEqual(left, [])
 
     @unittest.skipUnless(BUILD, "AWDL_UI_BUILD is not set")
     def test_with_the_window(self):
         files, ran, left = self.run_it(AWDL_UI_BUILD=BUILD)
-        for name in ("bin/aurora-awdl-ui", "bin/aurora-awdl-gtk", "lib/aurora-awdl/session"):
+        for name in ("bin/aurora-awdl-ui", "bin/aurora-awdl-gtk", "lib/aurora-awdl/window-files.txt"):
             self.assertTrue("/usr/" + name in files, name)
         self.assertTrue([f for f in files if f.endswith("/qml/org/aurora/awdl/qmldir")])
-        self.assertEqual(ran[2:4], ["tools", '{"t": "clip'])
-        self.assertIn("saved", ran[4])
+        self.assertEqual(ran[2], '{"t":"clip')
+        self.assertIn("saved", ran[3])
         self.assertEqual(left, [])
 
 

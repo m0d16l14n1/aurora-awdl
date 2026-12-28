@@ -605,7 +605,7 @@ pub(crate) mod tests {
     /// One that a Mac sent, cut short
     #[test]
     fn a_real_archive() {
-        let whole = include_bytes!("../../../tests/companion/fixtures/applearchive-1727.slice.aar");
+        let whole = include_bytes!("fixtures/applearchive-1727.slice.aar");
         let dir = TempDir::new();
         let path = unpack(whole, 1000, dir.path(), 1 << 20).unwrap();
         assert_eq!(fs::read(path).unwrap(), whole[457..457 + 4096]);

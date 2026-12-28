@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! For the tests: a shared clipboard without a desktop. The argument is JSON: {"folder", "mount", "port", "lan"}.
 //! Each line on standard input is a call with an id, and gets one line with that id. What happens comes in
-//! lines with "event". tests/test_clip_rust.py puts the helper of a Mac at the other end.
+//! lines with "event". tests/test_mac_clip.py puts the helper of a Mac at the other end.
 
 #[cfg(target_os = "linux")]
 mod linux {

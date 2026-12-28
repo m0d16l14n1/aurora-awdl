@@ -565,7 +565,7 @@ mod tests {
     }
 
     #[test]
-    fn as_the_python_version_signs() {
+    fn as_version_2_0_signs() {
         let key = key_of("one two three");
         assert!(hex(&key).starts_with("f577ca587b2b2357ab02caffd3f42a82") && hex(&key).ends_with("76bba0a3503028c"));
         let talk = Talk { nonces: ["n1", "n2"], cert: b"cert" };

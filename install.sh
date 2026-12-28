@@ -13,7 +13,7 @@
 set -euo pipefail
 
 REPO=https://github.com/m0d16l14n1/aurora-awdl
-LIB=/usr/lib/aurora-awdl
+LIB=/usr/lib/aurora-awdl  # what was installed of the window, and the parts in Python before 2.2
 ACTION=install PURGE=no DEPS=yes WINDOW=yes NEED_RUST=
 for a in "$@"; do
   case "$a" in
@@ -122,14 +122,14 @@ if [ "$DEPS" = yes ]; then
       ui=(qt6-base qt6-declarative qt6-svg qt6-wayland layer-shell-qt)
       [ -n "${AWDL_UI_BUILD:-}" ] || build+=(cmake ninja)
     fi
-    pacman -S --needed --noconfirm python python-gobject iproute2 openssl bluez-utils polkit fuse3 "${ui[@]}" "${build[@]}" \
+    pacman -S --needed --noconfirm bluez polkit fuse3 "${ui[@]}" "${build[@]}" \
       || warn "pacman could not install everything"
   elif command -v apt-get >/dev/null; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq || true
     [ -z "$NEED_RUST" ] || build=(gcc libc6-dev)
     [ -z "$NEED_RUST" ] || have_cargo || build+=(cargo)
-    apt-get install -y --no-install-recommends python3 python3-gi iproute2 openssl bluez polkitd fuse3 "${build[@]}" \
+    apt-get install -y --no-install-recommends bluez polkitd fuse3 "${build[@]}" \
       || warn "apt-get could not install everything"
     if [ "$WINDOW" = yes ]; then
       ui=(libqt6svg6 qt6-svg-plugins qt6-wayland qml6-module-{qtqml,qtquick,qtquick-window,qtquick-templates,qtquick-shapes,qtquick-dialogs})
@@ -146,13 +146,12 @@ if [ "$DEPS" = yes ]; then
       ui=(qt6-qtbase qt6-qtdeclarative qt6-qtsvg qt6-qtwayland layer-shell-qt)
       [ -n "${AWDL_UI_BUILD:-}" ] || build+=(cmake ninja-build gcc-c++ qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg-devel)
     fi
-    dnf install -y python3 python3-gobject iproute openssl bluez polkit fuse3 "${ui[@]}" "${build[@]}" \
+    dnf install -y bluez polkit fuse3 "${ui[@]}" "${build[@]}" \
       || warn "dnf could not install everything"
   else
-    warn "unknown package manager: install Rust 1.89, a C compiler, BlueZ, Python 3 with PyGObject, iproute2, openssl, fuse3; for the window Qt 6.8 (base, declarative, svg), cmake, ninja and a C++ compiler"
+    warn "unknown package manager: install Rust 1.89, a C compiler, BlueZ, polkit, fuse3; for the window Qt 6.8 (base, declarative, svg), cmake, ninja and a C++ compiler"
   fi
 fi
-python3 -c 'from gi.repository import Gio' 2>/dev/null || warn "PyGObject not found: no shared clipboard and no second display"
 
 # ---------------------------------------------------------------- the source
 DOWN="" WORK=""; trap 'rm -rf ${DOWN:+"$DOWN"} ${WORK:+"$WORK"}' EXIT
@@ -203,24 +202,14 @@ if [ "$WINDOW" = yes ] && [ -z "$BUILD" ]; then
   fi
 fi
 
-say "Installing into $LIB"
+say "Installing"
 KEPT=
 if [ "$WINDOW" = keep ]; then KEPT=$(cat "$LIB/window-files.txt"); else remove_window; fi
 rm -rf "$LIB"; install -d "$LIB"
 [ -z "$KEPT" ] || printf '%s\n' "$KEPT" > "$LIB/window-files.txt"
-cp -r "$SRC/aurora_awdl" "$LIB/"
-find "$LIB" -name '__pycache__' -prune -exec rm -rf {} + ; find "$LIB" -name '._*' -delete
-chmod -R a+rX "$LIB"
 # The service and the command. In place of a running one, not into it
 for f in aurora-awdl aurora-awdld; do
   install -m755 "$SERVICE/$f" "/usr/bin/.$f.new" && mv -f "/usr/bin/.$f.new" "/usr/bin/$f"
-done
-# Still in Python: the shared clipboard and the second display of the window (session), and the command's
-# airplay, clipboard, display and handoff (tools)
-for pair in session:session tools:cli; do
-  printf '#!/bin/sh\nexec env PYTHONPATH=%s${PYTHONPATH:+:$PYTHONPATH} python3 -m aurora_awdl.%s "$@"\n' \
-    "$LIB" "${pair#*:}" > "$LIB/${pair%%:*}"
-  chmod 755 "$LIB/${pair%%:*}"
 done
 [ "$WINDOW" = keep ] || rm -f /usr/bin/aurora-awdl-gtk /usr/bin/aurora-awdl-applet-ctl
 if [ -n "$BUILD" ]; then

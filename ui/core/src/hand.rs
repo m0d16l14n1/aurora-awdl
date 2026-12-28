@@ -2,7 +2,7 @@
 //! Handing files over to aurora-awdld on Linux.
 //!
 //! The service runs as root and never gets paths to open: we open the files as the user and pass
-//! the descriptors over a socket pair, a packet each. aurora_awdl/outbox.py is the other side and
+//! the descriptors over a socket pair, a packet each. service/src/outbox.rs is the other side and
 //! says what the packets look like: "D<path>" a folder, "F<path>" and a descriptor, "E" the end.
 
 use std::collections::HashSet;
