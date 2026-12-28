@@ -111,7 +111,7 @@ pub struct Times {
     pub retry: Vec<Duration>,
     /// Between two looks at the interface
     pub link_check: Duration,
-    /// How long a yes holds after the connection it was given on has ended
+    /// How long we wait for the files after the connection that the yes was given on has ended
     pub unused: Duration,
 }
 

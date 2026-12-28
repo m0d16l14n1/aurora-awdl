@@ -83,8 +83,10 @@ pub fn peer_key(remote: &str) -> String {
 pub struct UploadGrant {
     number: u64,
     until: Instant,
-    /// An upload on it has begun and broke off
-    tried: bool,
+    /// An upload on it broke off, or nobody waits for one any more: the next yes ends it
+    stale: bool,
+    /// Until when we wait for the upload, once the connection it was given on has ended
+    wait: Option<Instant>,
     /// Keeps the connection open that it was given on
     busy: Option<Arc<Busy>>,
     pub wrapper_dirs: HashSet<String>,
@@ -101,7 +103,8 @@ pub struct UploadGrant {
 pub struct UploadGrants {
     waiting: Mutex<HashMap<String, VecDeque<UploadGrant>>>,
     last: AtomicU64,
-    /// How long a yes holds after the connection it was given on has ended: the upload may come over another
+    /// How long we wait for an upload after the connection of its yes has ended. The yes itself holds on: a
+    /// phone may lose the connection while it fetches the originals, and come back with them on another.
     left: Duration,
 }
 
@@ -118,14 +121,14 @@ impl UploadGrants {
     pub fn grant(&self, remote: &str, files: &[Value], id: &str) -> u64 {
         let number = self.last.fetch_add(1, Ordering::Relaxed) + 1;
         let grant = UploadGrant {
-            number, until: Instant::now() + Self::TTL, tried: false, busy: None,
+            number, until: Instant::now() + Self::TTL, stale: false, wait: None, busy: None,
             wrapper_dirs: archive::ask_wrapper_dirs(files),
             max_bytes: archive::ask_size_limit(files),
             id: id.into(),
         };
         let mut all = self.waiting.hold();
         let waiting = all.entry(peer_key(remote)).or_default();
-        waiting.retain(|g| !g.tried);
+        waiting.retain(|g| !g.stale);
         waiting.push_back(grant);
         number
     }
@@ -155,7 +158,7 @@ impl UploadGrants {
     /// The upload broke off: the same yes still covers another try, which has its time from now on (a big
     /// file may have taken longer than TTL already).
     pub fn again(&self, remote: &str, grant: UploadGrant) {
-        self.put_back(remote, UploadGrant { until: grant.until.max(Instant::now() + Self::TTL), tried: true, ..grant });
+        self.put_back(remote, UploadGrant { until: grant.until.max(Instant::now() + Self::TTL), stale: true, wait: None, ..grant });
     }
 
     /// The connection this was given on is `busy` until it is used.
@@ -169,19 +172,21 @@ impl UploadGrants {
     fn leave(&self, remote: &str, numbers: &[u64]) {
         let until = Instant::now() + self.left;
         if let Some(waiting) = self.waiting.hold().get_mut(&peer_key(remote)) {
-            for g in waiting.iter_mut().filter(|g| !g.tried && numbers.contains(&g.number)) {
-                g.until = g.until.min(until);
+            for g in waiting.iter_mut().filter(|g| !g.stale && numbers.contains(&g.number)) {
+                g.wait = Some(until);
             }
         }
     }
 
-    /// Those that ran out go; returns the receiver's names for them.
+    /// Those that ran out go. Returns the receiver's names for them, and for those we no longer wait for.
     pub fn sweep(&self) -> Vec<String> {
         let (now, mut out) = (Instant::now(), Vec::new());
         self.waiting.hold().retain(|_, waiting| {
-            waiting.retain(|g| {
+            waiting.retain_mut(|g| {
                 let good = g.until > now;
-                if !good {
+                let given_up = g.wait.take_if(|wait| *wait <= now).is_some();
+                g.stale |= given_up;
+                if !good || given_up {
                     out.push(g.id.clone());
                 }
                 good
