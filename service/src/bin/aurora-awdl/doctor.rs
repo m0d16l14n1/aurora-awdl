@@ -68,22 +68,27 @@ fn service(state: &Value, allowed: Result<(), String>) -> Vec<Finding> {
         });
     }
     if let Err(why) = allowed {
-        out.push(bad(format!("This session may not use the service: {why}"), system::RIGHTS_HINT));
+        out.push(not_allowed(&why));
     }
     out
 }
 
-pub fn examine(link: &Link, client: Option<Client>) -> Vec<Finding> {
+fn not_allowed(why: &str) -> Finding {
+    bad(format!("This session may not use the service: {why}"), system::RIGHTS_HINT)
+}
+
+pub fn examine(link: &Link, client: Result<Client, Stop>) -> Vec<Finding> {
     let mut out = interface(link);
     match client {
-        Some(mut c) => {
+        Ok(mut c) => {
             let allowed = match c.call("GetPeers", json!([])) {
-                Err(Stop::Problem(why)) => Err(why),
+                Err(Stop::Problem(why) | Stop::NotAllowed(why)) => Err(why),
                 _ => Ok(()),
             };
             out.extend(service(&c.state, allowed));
         }
-        None => out.push(system::no_service(link)),
+        Err(Stop::NotAllowed(_)) => out.push(not_allowed("it takes no orders from here")),
+        Err(_) => out.push(system::no_service(link)),
     }
     out.extend(system::others(link));
     out

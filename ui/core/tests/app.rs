@@ -29,6 +29,19 @@ fn moving(id: &str, dir: &str, state: &str, done: u64) -> Value {
            "error": "", "paths": [], "trusted": false})
 }
 
+fn failed(id: &str, dir: &str, why: &str) -> Value {
+    let mut t = moving(id, dir, "failed", 0);
+    t["error"] = why.into();
+    t
+}
+
+/// To p1, and this is the ID it gets
+fn send_file(t: &mut T, id: &str) {
+    t.ui("pick", json!({"files": ["/etc/hostname"]})).ui("send", json!({"id": "p1"}));
+    let tag = t.last.iter().find_map(|e| match e { Effect::SendFiles { tag, .. } => Some(*tag), _ => None }).unwrap();
+    t.tell(Msg::Reply { tag, result: Ok(id.into()) });
+}
+
 impl T {
     fn new(role: Role) -> T {
         let mut t = T { app: App::new(role, &json!({"helper": true, "tray": true})), now: 0.0, parts: HashMap::new(), last: vec![] };
@@ -71,6 +84,10 @@ impl T {
         }).collect()
     }
 
+    fn sent_to(&self) -> Vec<&str> {
+        self.last.iter().filter_map(|e| match e { Effect::SendFiles { peer, .. } => Some(peer.as_str()), _ => None }).collect()
+    }
+
     fn events(&self, kind: &str) -> Vec<Value> {
         self.last.iter().filter_map(|e| match e {
             Effect::Emit(v) if v["t"] == kind => Some(v.clone()),
@@ -108,8 +125,12 @@ fn a_choice_shows_at_once_and_goes_back_if_refused() {
     t.ui("view", json!({"name": "window", "on": true}));
     t.ui("mode", json!({"mode": "everyone", "seconds": 600}));
     assert_eq!((&t.parts["main"]["mode"], &t.parts["main"]["timed"]), (&json!("everyone"), &json!(true)));
-    let (tag, method, args) = t.calls()[0].clone();
+    let (_, method, args) = t.calls()[0].clone();
     assert_eq!((method, args), ("SetReceiveMode", json!(["everyone", 600])));
+    // Once more: ten new minutes
+    t.ui("mode", json!({"mode": "everyone", "seconds": 600}));
+    assert_eq!((t.calls()[0].1, &t.calls()[0].2), ("SetReceiveMode", &json!(["everyone", 600])));
+    let tag = t.calls()[0].0;
     t.tell(Msg::Reply { tag, result: Err("GDBus.Error:org.x: not allowed".into()) });
     assert_eq!(t.parts["main"]["mode"], "contacts");
     assert_eq!(t.events("toast")[0]["text"], "Not allowed");
@@ -185,9 +206,172 @@ fn a_file_goes_out_and_can_go_again() {
     assert_eq!(t.parts["transfers"][0]["again"], false);
     t.tell(Msg::Reply { tag, result: Err("busy".into()) });
     assert_eq!(t.parts["transfers"][0]["again"], true, "and may be tried once more");
-    t.signal("PeersChanged", json!([]));
+    // Not in the list: it is looked for, and gets it as soon as it is there
+    t.ui("view", json!({"name": "window", "on": false})).signal("PeersChanged", json!([]));
+    t.now = 60.0;
+    t.tell(Msg::Tick);
+    assert!(t.calls().iter().any(|c| (c.1, &c.2) == ("Browse", &json!([false]))));
+    t.tell(Msg::Notice { key: "done:t1".into(), action: "retry".into(), token: String::new() });
+    assert_eq!(t.notes()[0].1, "Looking for Mia…");
+    assert!(t.calls().iter().any(|c| (c.1, &c.2) == ("Browse", &json!([true]))));
+    t.now = 70.0;
+    t.tell(Msg::Tick);
+    assert!(t.last.iter().all(|e| !matches!(e, Effect::SendFiles { .. })));
+    t.signal("PeersChanged", json!([peer("p4", "Mia")]));
+    assert_eq!(t.sent_to(), ["p4"]);
+}
+
+#[test]
+fn a_device_that_does_not_come_back() {
+    let mut t = T::up(json!({}), vec![peer("p1", "Mia")]);
+    send_file(&mut t, "t1");
+    t.signal("TransferChanged", moving("t1", "out", "sending", 0)).signal("TransferChanged", failed("t1", "out", "x"));
+    t.signal("PeersChanged", json!([])).ui("retry", json!({"id": "t1"}));
+    t.now = 30.0;
+    t.tell(Msg::Tick);
+    assert_eq!(t.notes()[0].1, "Mia is not nearby");
+    assert_eq!(t.parts["transfers"][0]["again"], true);
+    // Two that may be meant: the user chooses, and the files wait
+    t.signal("PeersChanged", json!([peer("p2", "Mia"), peer("p3", "Mia")])).ui("retry", json!({"id": "t1"}));
+    assert_eq!(t.parts["pending"]["title"], "hostname");
+    assert_eq!(t.events("window")[0]["page"], "main");
+    t.ui("send", json!({"id": "p3"}));
+    assert_eq!(t.sent_to(), ["p3"]);
+    // Without the service, or with AWDL off, nobody has to look for it
+    let mut t = T::up(json!({}), vec![peer("p1", "Mia")]);
+    send_file(&mut t, "t1");
+    t.signal("TransferChanged", failed("t1", "out", "x")).signal("StateChanged", state(json!({"enabled": false, "wanted": false, "status": "off"})));
     t.ui("retry", json!({"id": "t1"}));
-    assert_eq!(t.events("toast")[0]["text"], "Mia is not nearby");
+    assert_eq!(t.notes()[0].1, "AWDL is off");
+    t.tell(Msg::Down("gone".into())).ui("retry", json!({"id": "t1"}));
+    assert_eq!(t.notes()[0].1, "The AWDL service isn’t running");
+}
+
+#[test]
+fn why_it_failed() {
+    let mut t = T::up(json!({}), vec![peer("p1", "Mia")]);
+    send_file(&mut t, "t1");
+    t.signal("TransferChanged", moving("t1", "out", "sending", 0)).signal("TransferChanged", failed("t1", "out", "Mia did not answer"));
+    assert_eq!(t.notes()[0].1, "Couldn’t send a.txt to Mia. Mia did not answer");
+    t.signal("TransferChanged", moving("t2", "in", "receiving", 0)).signal("TransferChanged", failed("t2", "in", "the disk is full"));
+    assert_eq!(t.notes()[0].1, "a.txt from Mia didn’t arrive. The disk is full");
+}
+
+#[test]
+fn the_service_starts_again() {
+    let mut t = T::up(json!({}), vec![peer("p1", "Mia")]);
+    send_file(&mut t, "t1");
+    let got = |id: &str, state: &str| json!({"id": id, "direction": "in", "peer": "Mia", "peer_id": "p1", "files": ["a.txt"], "state": state,
+                                             "done": 1, "total": 1, "error": "", "paths": ["/tmp/a.txt"], "trusted": true});
+    t.signal("TransferChanged", moving("t1", "out", "sending", 0));
+    t.signal("TransferChanged", got("t2", "receiving")).signal("TransferChanged", got("t2", "done"));
+    assert!(t.notes()[0].1.contains("copied"));
+    t.tell(Msg::Down("gone".into()));
+    assert_eq!(t.notes(), [("done:t1".to_string(), "Couldn’t send a.txt to Mia. The AWDL service stopped".to_string())]);
+    // What was over is still there, and can go again
+    let up = |peers: Value| Msg::Up(json!({"state": state(json!({})), "trusted": [], "contacts": [], "peers": peers, "offers": [], "transfers": []}));
+    t.tell(up(json!([peer("p2", "Leo")])));
+    assert_eq!(t.parts["transfers"].as_array().unwrap().len(), 2);
+    assert!(t.parts["transfers"].as_array().unwrap().iter().any(|x| x["key"] == "t1" && x["again"] == true));
+    // Should it count from the start again, these are other transfers: nobody gets files of the old ones
+    t.signal("TransferChanged", got("t2", "receiving")).signal("TransferChanged", got("t2", "done"));
+    assert!(t.notes()[0].1.contains("copied"), "{:?}", t.notes());
+    let mut leo = moving("t1", "in", "receiving", 0);
+    (leo["peer"], leo["peer_id"]) = ("Leo".into(), "p2".into());
+    t.signal("TransferChanged", leo.clone());
+    leo["state"] = "failed".into();
+    t.signal("TransferChanged", leo).ui("retry", json!({"id": "t1"}));
+    assert!(t.sent_to().is_empty());
+}
+
+#[test]
+fn a_request_that_is_over() {
+    let offer = json!({"id": "o1", "sender": "Mia", "trusted": false, "kind": "phone", "files": [{"name": "a.jpg", "type": "public.jpeg"}], "total": 2});
+    let closed = || Msg::Signal { name: "OfferClosed".into(), args: vec![json!("o1"), json!("expired")] };
+    for end in [closed(), Msg::Down("gone".into())] {
+        let mut t = T::up(json!({}), vec![]);
+        t.signal("OfferAdded", offer.clone()).ui("answer", json!({"id": "o1", "accept": true}));
+        let tag = t.calls()[0].0; // a password is asked for meanwhile
+        t.tell(end).tell(Msg::Reply { tag, result: Err("not allowed".into()) });
+        assert_eq!(t.parts["offers"], json!([]), "nobody waits for this answer");
+    }
+}
+
+#[test]
+fn a_request_behind_the_settings() {
+    let offer = json!({"id": "o1", "sender": "Mia", "trusted": false, "kind": "phone", "files": [], "total": 2});
+    let mut t = T::up(json!({}), vec![]);
+    t.ui("view", json!({"name": "window", "on": true})).ui("focus", json!({"on": true}));
+    // The page changes: the main one is not in sight any more
+    t.ui("view", json!({"name": "window", "on": false})).ui("view", json!({"name": "settings", "on": true, "quiet": true}));
+    t.signal("OfferAdded", offer);
+    assert_eq!(t.notes().len(), 1);
+}
+
+#[test]
+fn a_stranger_is_turned_away() {
+    let mut t = T::up(json!({}), vec![]);
+    let refused = || Msg::Signal { name: "RequestRefused".into(), args: vec![json!("Mia"), json!("phone")] };
+    t.tell(refused());
+    assert!(t.notes()[0].1.starts_with("Mia couldn’t send: only known devices may."), "{:?}", t.notes());
+    let key = t.notes()[0].0.clone();
+    t.tell(Msg::Notice { key, action: "everyone".into(), token: String::new() });
+    assert_eq!((t.calls()[0].1, &t.calls()[0].2), ("SetReceiveMode", &json!(["everyone", 600])));
+    let mut w = T::new(Role::Widget);
+    w.tell(refused());
+    assert!(w.notes().is_empty());
+}
+
+#[test]
+fn a_service_we_may_not_use() {
+    let mut t = T::up(json!({}), vec![peer("p1", "Mia")]);
+    t.tell(Msg::NotAllowed("this session may not".into()));
+    assert_eq!((&t.parts["main"]["page"], &t.parts["main"]["line"]), (&json!("refused"), &json!("this session may not")));
+    t.ui("allow", json!({}));
+    assert_eq!(t.calls()[0].1, "GetTrusted");
+    t.tell(Msg::Down("gone".into()));
+    assert_eq!(t.parts["main"]["page"], "problem");
+}
+
+#[test]
+fn a_device_that_never_answers() {
+    let mut p = peer("p1", "qzkwvb");
+    (p["resolved"], p["silent"]) = (false.into(), false.into());
+    let mut t = T::up(json!({}), vec![p.clone()]);
+    assert_eq!((&t.parts["peers"][0]["name"], &t.parts["peers"][0]["line"]), (&json!("Apple device"), &json!("Connecting…")));
+    p["silent"] = true.into();
+    t.signal("PeersChanged", json!([p]));
+    assert_eq!(t.parts["peers"][0]["line"], "Doesn’t answer");
+    assert_ne!(t.parts["peers"][0]["hint"], "");
+}
+
+/// The widget sent it. Only the program next to it notifies, and gets the files for "Try Again" from it.
+#[test]
+fn what_the_widget_could_not_send() {
+    let (mut w, mut a) = (T::new(Role::Widget), T::up(json!({}), vec![peer("p1", "Mia")]));
+    w.tell(Msg::Up(json!({"state": state(json!({})), "trusted": [], "contacts": [], "peers": [peer("p1", "Mia")], "offers": [], "transfers": []})));
+    send_file(&mut w, "t1");
+    for t in [&mut w, &mut a] {
+        t.signal("TransferChanged", moving("t1", "out", "sending", 0)).signal("TransferChanged", failed("t1", "out", "x"));
+    }
+    assert_eq!(a.parts["transfers"][0]["again"], false);
+    let args = w.events("launch")[0]["args"].clone();
+    assert_eq!(args, json!(["--failed", "t1", "file:///etc/hostname"]));
+    a.ui("args", json!({"argv": args, "cwd": "/"}));
+    assert!(a.last.iter().any(|e| matches!(e, Effect::Notify { key, actions, .. } if key == "done:t1" && actions.iter().any(|x| x.0 == "retry"))));
+    assert!(a.events("window").is_empty());
+    a.tell(Msg::Notice { key: "done:t1".into(), action: "retry".into(), token: String::new() });
+    assert_eq!(a.sent_to(), ["p1"]);
+}
+
+#[test]
+fn another_program_clears_the_list() {
+    let mut t = T::up(json!({}), vec![peer("p1", "Mia")]);
+    send_file(&mut t, "t1");
+    t.signal("TransferChanged", failed("t1", "out", "x")).signal("TransferChanged", moving("t2", "in", "receiving", 0));
+    t.tell(Msg::Signal { name: "TransfersCleared".into(), args: vec![] });
+    let rows = t.parts["transfers"].as_array().unwrap();
+    assert!(rows.len() == 1 && rows[0]["key"] == "t2");
 }
 
 #[test]

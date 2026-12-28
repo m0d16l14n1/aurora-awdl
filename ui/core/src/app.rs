@@ -17,6 +17,8 @@ pub enum Msg {
     Up(Value),
     /// The service is gone or was never there, and why
     Down(String),
+    /// The service is there, but this session may not use it
+    NotAllowed(String),
     /// Something changed in the service
     Signal { name: String, args: Vec<Value> },
     Reply { tag: u64, result: Result<Value, String> },
@@ -71,8 +73,8 @@ impl Parcel {
 enum Waiting {
     /// Tell the user only if it went wrong; `hope` is what the switch showed meanwhile
     Quiet { hope: Option<&'static str> },
-    /// The answer to a request: it is there again if the service did not hear the answer
-    Answer(Value),
+    /// The answer to a request: it is there again if the service did not hear the answer, unless it is over
+    Answer(Option<Value>),
     Sent { parcel: Parcel, instead_of: String },
     Contacts,
 }
@@ -107,6 +109,8 @@ const ACTIVE: [&str; 3] = ["waiting", "sending", "receiving"];
 const NEWS: f64 = 12.0; // seconds a device's circle says how its last transfer ended
 const LINGER: f64 = 5.0; // seconds of looking for devices after the last view closed
 const NEAR_WAIT: f64 = 6.0; // seconds a device named on the command line has to be found
+const AGAIN_WAIT: f64 = 25.0; // seconds of looking for a device that gets something once more
+const MAX_HANDED_OVER: usize = 500; // files on one command line
 const RECENT: usize = 30;
 
 pub struct App {
@@ -116,6 +120,7 @@ pub struct App {
     tray: bool,
     now: f64,
     up: Option<Result<(), String>>,
+    not_allowed: bool,
     state: Map<String, Value>,
     /// What the user just chose, shown until the service says what is
     hope: HashMap<&'static str, Value>,
@@ -137,6 +142,8 @@ pub struct App {
     stop_browse: Option<f64>,
     /// The device named on the command line, and how long to look for it
     send_when_near: Option<(String, f64)>,
+    /// A transfer that is to go once more, and how long to look for its device
+    again_when_near: Option<(String, f64)>,
     /// Who the files are for that are being chosen, and the number of that dialog
     choice: Option<Choice>,
     choices: u64,
@@ -188,6 +195,7 @@ impl App {
             tray: b(options, "tray"),
             now: 0.0,
             up: None,
+            not_allowed: false,
             state: Map::new(),
             hope: HashMap::new(),
             peers: vec![],
@@ -207,6 +215,7 @@ impl App {
             browsing: false,
             stop_browse: None,
             send_when_near: None,
+            again_when_near: None,
             choice: None,
             choices: 0,
             clip: Value::Null,
@@ -223,6 +232,10 @@ impl App {
             Msg::Ui { name, args } => self.ui(&name, &args),
             Msg::Up(all) => self.came_up(all),
             Msg::Down(why) => self.went_down(why),
+            Msg::NotAllowed(why) => {
+                self.went_down(why);
+                self.not_allowed = true;
+            }
             Msg::Signal { name, args } => self.signal(&name, args),
             Msg::Reply { tag, result } => self.reply(tag, result),
             Msg::Tray(item) => self.tray_clicked(&item),
@@ -246,6 +259,17 @@ impl App {
                 self.send_when_near = Some((peer, until));
             }
         }
+        if let Some((id, until)) = self.again_when_near.take() {
+            if self.try_again(&id) {
+                self.view("again", false);
+            } else if now >= until {
+                self.view("again", false);
+                let who = self.transfers.iter().find(|t| s(t, "id") == id).map_or(String::new(), |t| text::plain(s(t, "peer")));
+                self.toast(&format!("{who} is not nearby"));
+            } else {
+                self.again_when_near = Some((id, until));
+            }
+        }
         self.ended.retain(|_, at| now < *at + NEWS);
         self.show();
         std::mem::take(&mut self.out)
@@ -254,7 +278,7 @@ impl App {
     /// When handle(Tick) is wanted, if nothing else happens first
     pub fn wake_at(&self) -> Option<f64> {
         self.ended.values().map(|t| t + NEWS).chain(self.stop_browse)
-            .chain(self.send_when_near.as_ref().map(|(_, until)| *until)).min_by(f64::total_cmp)
+            .chain([&self.send_when_near, &self.again_when_near].into_iter().flatten().map(|(_, until)| *until)).min_by(f64::total_cmp)
     }
 
     // ------------------------------------------------------------ the service
@@ -272,14 +296,21 @@ impl App {
 
     fn came_up(&mut self, all: Value) {
         self.up = Some(Ok(()));
+        self.not_allowed = false;
         self.hope.clear();
         self.state = all["state"].as_object().cloned().unwrap_or_default();
         self.trusted = rows(&all["trusted"]);
         self.contacts = rows(&all["contacts"]);
         self.peers.clear();
         self.set_peers(rows(&all["peers"]));
-        self.transfers = rows(&all["transfers"]);
-        self.transfers.reverse();
+        let mut transfers = rows(&all["transfers"]);
+        transfers.reverse();
+        self.lose_transfers(&transfers);
+        // A new service knows nothing of what is over. Here it can still be opened, or sent once more.
+        transfers.extend(self.transfers.drain(..).filter(|t| !active(t)));
+        let mut seen = HashSet::new();
+        transfers.retain(|t| seen.insert(s(t, "id").to_string()));
+        self.transfers = transfers;
         self.sort_transfers();
         let offers = rows(&all["offers"]);
         let gone: Vec<String> = self.offers.iter().map(|o| s(o, "id").to_string())
@@ -298,13 +329,37 @@ impl App {
 
     fn went_down(&mut self, why: String) {
         self.up = Some(Err(why));
+        self.not_allowed = false;
         self.state.clear();
         self.hope.clear();
         self.peers.clear();
-        self.transfers.retain(|t| !active(t)); // they ended with the service
+        self.lose_transfers(&[]);
         self.meters.clear();
+        if self.again_when_near.take().is_some() {
+            self.view("again", false);
+        }
+        self.close_answers("");
         for id in self.offers.iter().map(|o| s(o, "id").to_string()).collect::<Vec<_>>() {
             self.drop_offer(&id);
+        }
+    }
+
+    /// Those that were under way ended with the service, except the ones that `still` are
+    fn lose_transfers(&mut self, still: &[Value]) {
+        let lost: Vec<Value> = self.transfers.iter().filter(|t| active(t) && !still.iter().any(|x| s(x, "id") == s(t, "id"))).cloned().collect();
+        for mut t in lost {
+            t["state"] = "failed".into();
+            t["error"] = "the AWDL service stopped".into();
+            self.transfer_changed(t);
+        }
+    }
+
+    /// Nobody waits for the answer to this request ("": to any) now: should it not get through, nothing is lost
+    fn close_answers(&mut self, id: &str) {
+        for w in self.waiting.values_mut() {
+            if let Waiting::Answer(o) = w {
+                o.take_if(|o| id.is_empty() || s(o, "id") == id);
+            }
         }
     }
 
@@ -325,11 +380,21 @@ impl App {
                 let id = first.as_str().unwrap_or("").to_string();
                 let had = self.offers.iter().any(|o| s(o, "id") == id);
                 self.drop_offer(&id);
+                self.close_answers(&id);
                 if had && args.get(1).and_then(Value::as_str) == Some("expired") {
                     self.emit(json!({"t": "toast", "text": "A request timed out"}));
                 }
             }
+            "RequestRefused" => {
+                let who = match text::plain(first.as_str().unwrap_or("")) {
+                    w if w.is_empty() => "A device nearby".into(),
+                    w => w,
+                };
+                self.tell("refused:", &format!("{who} couldn’t send: only known devices may. Let everyone in, then it can try again."),
+                          vec![("everyone", "Everyone for 10 Minutes")]);
+            }
             "TransferChanged" => self.transfer_changed(first),
+            "TransfersCleared" => self.clear_finished(),
             "HandoffReceived" => self.handoff(&first),
             "CopyNearby" => self.to_helper(json!({"do": "hint"})),
             _ => {}
@@ -344,7 +409,8 @@ impl App {
                     self.hope.remove(key);
                 }
             }
-            Some(Waiting::Answer(offer)) if failed.is_some() => self.offers.push(offer),
+            Some(Waiting::Answer(Some(offer))) if failed.is_some() => self.offers.push(offer),
+            Some(Waiting::Answer(_)) if result == Ok(false.into()) => self.toast("That request is over: the sender has to try again"),
             Some(Waiting::Contacts) => {
                 if let Ok(list) = &result {
                     self.contacts = rows(list);
@@ -387,7 +453,9 @@ impl App {
         if id.is_empty() || self.offers.iter().any(|x| s(x, "id") == id) {
             return;
         }
-        if self.role == Role::App && !self.focused {
+        // On the settings page nobody sees it, even with the window in front
+        let settings = self.views.contains("settings") && !self.views.iter().any(|v| matches!(v.as_str(), "window" | "popup"));
+        if self.role == Role::App && (!self.focused || settings) {
             let mut actions = vec![("decline".into(), "Decline".into()), ("accept".into(), "Accept".into())];
             if !b(&o, "trusted") {
                 actions.push(("trust".into(), "Accept & Trust".into()));
@@ -415,9 +483,9 @@ impl App {
         let Some(o) = self.offers.iter().find(|o| s(o, "id") == id).cloned() else { return };
         self.drop_offer(id);
         if yes && trust {
-            self.call("AnswerAndTrust", json!([id, true, true]), Waiting::Answer(o));
+            self.call("AnswerAndTrust", json!([id, true, true]), Waiting::Answer(Some(o)));
         } else {
-            self.call("Answer", json!([id, yes]), Waiting::Answer(o));
+            self.call("Answer", json!([id, yes]), Waiting::Answer(Some(o)));
         }
     }
 
@@ -454,6 +522,11 @@ impl App {
         self.sort_transfers();
         if active(&t) {
             self.ended.remove(&id);
+            if !before.is_empty() && !ACTIVE.contains(&before.as_str()) {
+                // Nothing begins twice: this is another one, of a service that counts from the start again
+                self.forget_sent(&id);
+                self.copied.remove(&id);
+            }
             return;
         }
         self.ended.insert(id.clone(), self.now);
@@ -462,16 +535,38 @@ impl App {
         }
         if self.role == Role::App {
             self.transfer_ended(&id, &t, &state);
+        } else if let (Some(parcel), "failed" | "declined") = (self.sent.get(&id), &*state) {
+            // The program next to us tells the user, and needs the files for its "Try Again"
+            if (1..=MAX_HANDED_OVER).contains(&parcel.files.len()) {
+                let files = parcel.files.iter().map(|f| Value::from(crate::paths::to_url(f)));
+                let args: Vec<Value> = ["--failed".into(), id.into()].into_iter().chain(files).collect();
+                self.emit(json!({"t": "launch", "args": args}));
+            }
         }
+    }
+
+    /// From the widget: what it could not send
+    fn take_failed(&mut self, id: &str, files: &[Value], cwd: &str) {
+        let Some(t) = self.transfers.iter().find(|t| s(t, "id") == id && !active(t) && s(t, "state") != "done").cloned() else { return };
+        let files: Vec<PathBuf> = files.iter().filter_map(|f| crate::paths::from_url(f.as_str()?, cwd)).collect();
+        if self.sent.contains_key(id) || files.is_empty() {
+            return;
+        }
+        self.sent.insert(id.into(), Parcel { files, text: String::new(), title: String::new(), cleanup: None });
+        self.transfer_ended(id, &t, s(&t, "state"));
     }
 
     fn transfer_ended(&mut self, id: &str, t: &Value, state: &str) {
         let who = text::plain(s(t, "peer"));
         let what = transfer_what(t);
+        let why = match s(t, "error") {
+            "" => String::new(),
+            e => format!(". {}", text::plain(&text::error(e))),
+        };
         if s(t, "direction") == "in" {
             if state != "done" {
                 if state == "failed" {
-                    self.tell(&format!("done:{id}"), &format!("{what} from {who} didn’t arrive"), vec![]);
+                    self.tell(&format!("done:{id}"), &format!("{what} from {who} didn’t arrive{why}"), vec![]);
                 }
                 return;
             }
@@ -488,7 +583,7 @@ impl App {
             let text = match state {
                 "done" => format!("Sent {what} to {who}"),
                 "declined" => format!("{who} declined {what}"),
-                "failed" => format!("Couldn’t send {what} to {who}"),
+                "failed" => format!("Couldn’t send {what} to {who}{why}"),
                 _ => return, // cancelled: here, by the user
             };
             let actions = if self.sent.contains_key(id) { vec![("retry", "Try Again")] } else { vec![] };
@@ -530,20 +625,60 @@ impl App {
         self.waiting.insert(tag, Waiting::Sent { parcel, instead_of });
     }
 
+    /// Once more, to the same device. Without a window nobody has looked for devices: then that comes first.
     fn retry(&mut self, id: &str) {
-        let Some(t) = self.transfers.iter().find(|t| s(t, "id") == id && !active(t)).cloned() else { return };
-        let mut near: Vec<&Value> = self.peers.iter().filter(|p| is_with(&t, p)).collect();
-        if near.is_empty() {
-            near = self.peers.iter().filter(|p| s(p, "name") == s(&t, "peer")).collect(); // it came back under a new ID
+        if self.try_again(id) {
+            return;
         }
-        if let [peer] = near[..] {
-            let peer = s(peer, "id").to_string();
-            if let Some(parcel) = self.sent.remove(id) {
-                self.send(&peer, parcel, id.into());
-            }
+        if !matches!(self.up, Some(Ok(()))) {
+            self.toast("The AWDL service isn’t running");
+        } else if !self.flag("enabled") {
+            self.toast("AWDL is off");
         } else {
-            self.toast(&format!("{} is not nearby", text::plain(s(&t, "peer"))));
+            let who = self.transfers.iter().find(|t| s(t, "id") == id).map_or(String::new(), |t| text::plain(s(t, "peer")));
+            self.view("again", true);
+            self.again_when_near = Some((id.into(), self.now + AGAIN_WAIT));
+            self.toast(&format!("Looking for {who}…"));
         }
+    }
+
+    /// False if the device is not there (yet)
+    fn try_again(&mut self, id: &str) -> bool {
+        let Some(t) = self.transfers.iter().find(|t| s(t, "id") == id && !active(t) && self.sent.contains_key(id)) else { return true };
+        let mut near: Vec<&Value> = self.peers.iter().filter(|p| is_with(t, p)).collect();
+        if near.is_empty() {
+            near = self.peers.iter().filter(|p| s(p, "name") == s(t, "peer")).collect(); // it came back under a new ID
+        }
+        match near[..] {
+            [] => return false,
+            [peer] => {
+                let peer = s(peer, "id").to_string();
+                if let Some(parcel) = self.sent.remove(id) {
+                    self.send(&peer, parcel, id.into());
+                }
+            }
+            // One of these it is, and only the user knows which
+            _ => {
+                let many = format!("{} devices here are called {}", near.len(), text::plain(s(t, "peer")));
+                if self.pending.is_some() {
+                    self.toast(&format!("{many}. Send what waits first, then try again"));
+                } else {
+                    self.pending = self.sent.remove(id);
+                    self.toast(&format!("{many}: choose one"));
+                }
+                if !self.is_seen() {
+                    self.emit(json!({"t": "window", "page": "main"}));
+                }
+            }
+        }
+        true
+    }
+
+    fn clear_finished(&mut self) {
+        for t in self.transfers.iter().filter(|t| !active(t)).map(|t| s(t, "id").to_string()).collect::<Vec<_>>() {
+            self.forget_sent(&t);
+        }
+        self.transfers.retain(active);
     }
 
     fn paths_of(&self, id: &str) -> Vec<Value> {
@@ -566,8 +701,13 @@ impl App {
         self.out.push(Effect::Emit(v));
     }
 
+    /// Is anything of ours open? A dialog is the desktop's, and "again" is nothing to look at.
+    fn is_seen(&self) -> bool {
+        self.views.iter().any(|v| v != "dialog" && v != "again")
+    }
+
     fn toast(&mut self, text: &str) {
-        if self.views.is_empty() {
+        if !self.is_seen() {
             return self.tell("toast:", text, vec![]); // nothing is open that could show it
         }
         self.emit(json!({"t": "toast", "text": text}));
@@ -639,6 +779,7 @@ impl App {
             ("link", "open") if is_link(id) => self.emit(json!({"t": "open", "url": id, "token": token})),
             ("done", "open" | "folder") => self.open_received(id, action, token),
             ("done", "retry") => self.retry(id),
+            ("refused", "everyone") => self.ui("mode", &json!({"mode": "everyone", "seconds": 600})),
             _ => self.emit(json!({"t": "window", "page": "main", "token": token})),
         }
     }
@@ -650,6 +791,8 @@ impl App {
         match name {
             "view" => self.view(s(a, "name"), b(a, "on")),
             "focus" => self.focused = b(a, "on"),
+            // Any call will do: polkit asks for a password, and then the service is there
+            "allow" => self.quiet("GetTrusted", json!([])),
             "power" => {
                 self.hope.insert("wanted", a["on"].clone());
                 self.call("SetEnabled", json!([b(a, "on")]), Waiting::Quiet { hope: Some("wanted") });
@@ -682,10 +825,7 @@ impl App {
             "retry" => self.retry(&id),
             "cancel" => self.quiet("Cancel", json!([id])),
             "clear" => {
-                for t in self.transfers.iter().filter(|t| !active(t)).map(|t| s(t, "id").to_string()).collect::<Vec<_>>() {
-                    self.forget_sent(&t);
-                }
-                self.transfers.retain(active);
+                self.clear_finished();
                 self.quiet("ClearFinished", json!([]));
             }
             "open" | "folder" => self.open_received(&id, name, ""),
@@ -835,6 +975,9 @@ impl App {
     fn arguments(&mut self, a: &Value) {
         let (mut files, mut to, mut page, mut quiet, mut next_is_to) = (vec![], String::new(), "main", false, false);
         let mut clipboard = false;
+        if let [Value::String(what), Value::String(id), files @ ..] = &rows(&a["argv"])[..] && what == "--failed" {
+            return self.take_failed(id, files, s(a, "cwd"));
+        }
         for arg in rows(&a["argv"]).iter().filter_map(Value::as_str) {
             match arg {
                 _ if next_is_to => (to, next_is_to) = (arg.into(), false),
@@ -976,6 +1119,7 @@ impl App {
         }
         let (page, title, line) = match &self.up {
             None => ("wait", "Connecting…", String::new()),
+            Some(Err(why)) if self.not_allowed => ("refused", "AWDL needs your permission", why.clone()),
             Some(Err(why)) => ("problem", "The AWDL service isn’t running", why.clone()),
             Some(Ok(())) if !available || status == "unavailable" => ("problem", "AWDL isn’t available",
                 if detail.is_empty() { "The Wi-Fi driver has no AWDL interface.".into() } else { detail }),
@@ -993,7 +1137,7 @@ impl App {
                         })),
                     "everyone" => ("ready", "Everyone nearby can send to you", "Each request asks first".into()),
                     "contacts" => ("ready", "Known devices can send to you", match known {
-                        0 => "None yet: choose Accept & Trust on a request".into(),
+                        0 => "None yet: switch to Everyone, then choose Accept & Trust".into(),
                         1 => "1 known device, let in without asking".into(),
                         n => format!("{n} known devices, let in without asking"),
                     }),
@@ -1060,8 +1204,9 @@ impl App {
     fn view_peer(&self, p: &Value) -> Value {
         let mut row = json!({
             "key": s(p, "id"),
-            "name": match text::plain(s(p, "name")) { n if n.is_empty() => "Apple device".into(), n => n },
-            "kind": s(p, "kind"), "line": "", "tone": "", "out": -1.0, "in": -1.0,
+            // Until it has said its name there is only a made-up word
+            "name": match text::plain(s(p, "name")) { n if n.is_empty() || !b(p, "resolved") => "Apple device".into(), n => n },
+            "kind": s(p, "kind"), "line": "", "tone": "", "hint": "", "out": -1.0, "in": -1.0,
             "ready": b(p, "resolved") && p["takes_files"].as_bool().unwrap_or(true),
         });
         let mut news: Option<(&Value, f64)> = None;
@@ -1102,6 +1247,9 @@ impl App {
             };
             row["line"] = line.into();
             row["tone"] = tone.into();
+        } else if b(p, "silent") {
+            row["line"] = "Doesn’t answer".into();
+            row["hint"] = "Unlock it, and let it receive from Everyone".into();
         } else if !b(p, "resolved") {
             row["line"] = "Connecting…".into();
         } else if p["takes_files"] == false {

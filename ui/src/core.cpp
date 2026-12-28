@@ -54,7 +54,7 @@ Core::Core(const QJsonObject &options)
     , m_clip{{"there"_L1, false}}
     , m_display{{"state"_L1, "off"_L1}}
     , m_contacts{{"list"_L1, QVariantList()}}
-    , m_peers(new RowModel({"name", "kind", "line", "tone", "out", "in", "ready"}, this))
+    , m_peers(new RowModel({"name", "kind", "line", "tone", "hint", "out", "in", "ready"}, this))
     , m_offers(new RowModel({"sender", "what", "line", "kind", "picture", "trusted", "fileKind", "note"}, this))
     , m_transfers(new RowModel({"title", "line", "tone", "incoming", "active", "part", "kind", "picture", "saved", "again"}, this))
     , m_trusted(new RowModel({"name", "kind", "line"}, this))
@@ -135,6 +135,8 @@ void Core::event(const QJsonObject &e)
         Q_EMIT notify(e.toVariantMap());
     } else if (kind == "unnotify"_L1) {
         Q_EMIT unnotify(text("key"_L1));
+    } else if (kind == "launch"_L1) {
+        launch(e["args"_L1].toVariant().toStringList());
     } else if (kind == "quit"_L1) {
         Q_EMIT quit();
     }

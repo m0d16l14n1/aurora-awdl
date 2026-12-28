@@ -240,6 +240,10 @@ impl World {
                 self.trusted.retain(|t| t["id"] != a[0]);
                 self.signal("TrustedChanged", self.trusted.clone().into());
             }
+            "ClearFinished" => {
+                self.transfers.retain(|t| matches!(t["state"].as_str(), Some("waiting" | "sending" | "receiving")));
+                self.to.send(Msg::Signal { name: "TransfersCleared".into(), args: vec![] });
+            }
             "SendText" => return Ok(self.send(a[0].as_str().unwrap_or(""), &[a[2].as_str().unwrap_or("Text")], 2_000).into()),
             "Cancel" => {
                 if let Some(t) = self.transfers.iter_mut().find(|t| t["id"] == a[0]) {

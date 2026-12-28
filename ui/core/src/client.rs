@@ -18,6 +18,8 @@ const ANSWERS_WITHIN: Duration = Duration::from_secs(20);
 pub enum Stop {
     /// It cannot be done, and this is why
     Problem(String),
+    /// The service is there, but not for this session
+    NotAllowed(String),
     /// Ctrl-C
     Interrupted,
 }
@@ -33,7 +35,7 @@ pub struct Client {
     line: Option<String>,
     connected: bool,
     /// Why the service is not there, or no longer. One that comes back knows nothing of what we began.
-    gone: Option<String>,
+    gone: Option<Stop>,
     pub state: Value,
     pub peers: Vec<Value>,
     transfers: HashMap<String, Value>,
@@ -75,7 +77,7 @@ impl Client {
 
     /// Still the one we began with?
     pub fn there(&self) -> Result<()> {
-        self.gone.as_ref().map_or(Ok(()), |why| Err(Stop::Problem(why.clone())))
+        self.gone.clone().map_or(Ok(()), Err)
     }
 
     /// Until something has happened. False if nothing did by `until`.
@@ -94,7 +96,8 @@ impl Client {
                 self.peers = list(&mut all["peers"]);
                 self.transfers = list(&mut all["transfers"]).into_iter().map(|t| (id(&t), t)).collect();
             }
-            Some(Msg::Down(why)) => self.gone = Some(why),
+            Some(Msg::Down(why)) => self.gone = Some(Stop::Problem(why)),
+            Some(Msg::NotAllowed(why)) => self.gone = Some(Stop::NotAllowed(why)),
             Some(Msg::Signal { name, mut args }) if !args.is_empty() => match &*name {
                 "StateChanged" => self.state = args[0].take(),
                 "PeersChanged" => self.peers = list(&mut args[0]),

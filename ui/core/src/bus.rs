@@ -24,6 +24,9 @@ const DBUS: &str = "org.freedesktop.DBus";
 const ALL: [(&str, &str); 6] = [("state", "GetState"), ("trusted", "GetTrusted"), ("contacts", "GetContacts"),
                                 ("peers", "GetPeers"), ("offers", "GetOffers"), ("transfers", "GetTransfers")];
 
+/// The tag of our own call that finds out whether we may use the service now
+const MAY_WE: u64 = 0;
+
 struct Pending {
     tag: u64,
     files: Option<Handover>,
@@ -41,13 +44,14 @@ pub struct Bus {
 }
 
 impl Bus {
-    pub fn start(session: bool, to: To) -> Bus {
+    /// `ask`: polkit may ask for a password at once, and not only when the user does something
+    pub fn start(session: bool, ask: bool, to: To) -> Bus {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let bus = Bus { shared: shared.clone(), to: to.clone() };
         crate::run::thread("awdl-bus", move || {
             let mut said = String::new();
             loop {
-                let end = zbus::block_on(listen(session, &shared, &to));
+                let end = zbus::block_on(listen(session, ask, &shared, &to));
                 let lost: Vec<Pending> = {
                     let mut s = shared.lock().unwrap();
                     s.conn = None;
@@ -92,7 +96,8 @@ impl Service for Bus {
     fn call(&self, tag: u64, method: &'static str, a: &Value) {
         let word = |i: usize| a[i].as_str().unwrap_or("");
         let yes = |i: usize| a[i].as_bool().unwrap_or(false);
-        let m = method_call(method);
+        // Looking for devices begins by itself: no reason to ask for a password
+        let m = method_call(method, method != "Browse");
         let msg = match method {
             "SetEnabled" | "Browse" => m.build(&(yes(0),)),
             "SetReceiveMode" => m.build(&(word(0), a[1].as_i64().unwrap_or(0) as i32)),
@@ -112,7 +117,7 @@ impl Service for Bus {
     fn send_files(&self, tag: u64, peer: &str, paths: Vec<PathBuf>) {
         match Handover::start(paths) {
             Ok((files, theirs)) => {
-                let msg = method_call("SendFiles").build(&(peer, zbus::Fd::from(theirs)));
+                let msg = method_call("SendFiles", true).build(&(peer, zbus::Fd::from(theirs)));
                 self.post(tag, msg, Some(files));
             }
             Err(e) => {
@@ -122,8 +127,25 @@ impl Service for Bus {
     }
 }
 
-fn method_call<'a>(method: &'a str) -> zbus::message::Builder<'a> {
-    Message::method_call(PATH, method).destination(NAME).interface(NAME).with_flags(Flags::ALLOW_INTERACTIVE_AUTH)
+/// `ask`: polkit may ask the user for a password
+fn method_call<'a>(method: &'a str, ask: bool) -> zbus::message::Builder<'a> {
+    let flags = if ask { Flags::ALLOW_INTERACTIVE_AUTH } else { Flags::empty() };
+    Message::method_call(PATH, method).destination(NAME).interface(NAME).with_flags(flags)
+}
+
+/// In a while ask whether we may use the service now: the session may have become the active one
+fn try_later(conn: &Connection, shared: &Arc<Mutex<Shared>>, to: &To) {
+    let (conn, shared, to) = (conn.clone(), shared.clone(), to.clone());
+    crate::run::thread("awdl-later", move || {
+        if to.wait(Duration::from_secs(10)) {
+            return;
+        }
+        // Whoever stopped the service does not want it started by this
+        if let Ok(m) = method_call("GetTrusted", false).with_flags(Flags::NO_AUTO_START).build(&()) {
+            shared.lock().unwrap().calls.insert(m.primary_header().serial_num(), Pending { tag: MAY_WE, files: None });
+            let _ = zbus::block_on(conn.send(&m));
+        }
+    });
 }
 
 fn bus_call<'a>(method: &'a str) -> zbus::message::Builder<'a> {
@@ -134,7 +156,7 @@ async fn next(stream: &mut MessageStream) -> Option<zbus::Result<Message>> {
     std::future::poll_fn(|cx| futures_core::Stream::poll_next(std::pin::Pin::new(&mut *stream), cx)).await
 }
 
-async fn listen(session: bool, shared: &Mutex<Shared>, to: &To) -> zbus::Result<()> {
+async fn listen(session: bool, may_ask: bool, shared: &Arc<Mutex<Shared>>, to: &To) -> zbus::Result<()> {
     let conn = if session { Connection::session().await? } else { Connection::system().await? };
     let mut stream = MessageStream::from(&conn);
     for rule in [
@@ -149,10 +171,11 @@ async fn listen(session: bool, shared: &Mutex<Shared>, to: &To) -> zbus::Result<
     let mut asked: HashMap<NonZeroU32, &str> = HashMap::new();
     let mut all = json!({});
     let mut held: Option<Vec<Msg>> = None;
+    let mut turned_away = false;
     let ask = async |asked: &mut HashMap<NonZeroU32, &str>| -> zbus::Result<()> {
         asked.clear();
         for (key, method) in ALL {
-            let m = method_call(method).build(&())?;
+            let m = method_call(method, may_ask).build(&())?;
             asked.insert(m.primary_header().serial_num(), key);
             conn.send(&m).await?;
         }
@@ -172,14 +195,19 @@ async fn listen(session: bool, shared: &Mutex<Shared>, to: &To) -> zbus::Result<
                 });
                 if let Some(key) = asked.remove(&serial) {
                     match failed {
-                        Some((name, args)) if key == "state" => {
+                        Some((name, _)) if key != "state" && name.ends_with(".UnknownMethod") => all[key] = json!([]), // an older service
+                        Some((name, args)) => {
                             asked.clear();
                             held = None;
-                            if !to.send(Msg::Down(why_down(&name, &args))) {
+                            let why = why_down(&name, &args);
+                            if !to.send(if name.ends_with(".NotAuthorized") { Msg::NotAllowed(why) } else { Msg::Down(why) }) {
                                 return Ok(());
                             }
+                            if key != "state" {
+                                turned_away = true;
+                                try_later(&conn, shared, to);
+                            }
                         }
-                        Some(_) => all[key] = json!([]), // an older service without it
                         None => all[key] = arguments(&msg).into_iter().next().unwrap_or_default(),
                     }
                     if asked.is_empty() && let Some(signals) = held.take() {
@@ -189,6 +217,18 @@ async fn listen(session: bool, shared: &Mutex<Shared>, to: &To) -> zbus::Result<
                     continue;
                 }
                 let Some(call) = shared.lock().unwrap().calls.remove(&serial) else { continue };
+                if turned_away {
+                    if failed.is_none() {
+                        turned_away = false;
+                        held = Some(vec![]);
+                        ask(&mut asked).await?;
+                    } else if call.tag == MAY_WE {
+                        try_later(&conn, shared, to);
+                    }
+                }
+                if call.tag == MAY_WE {
+                    continue;
+                }
                 let result = match failed {
                     None => Ok(arguments(&msg).into_iter().next().unwrap_or_default()),
                     Some((_, args)) => {
@@ -206,6 +246,7 @@ async fn listen(session: bool, shared: &Mutex<Shared>, to: &To) -> zbus::Result<
                 let args = arguments(&msg);
                 if head.interface().is_some_and(|i| i.as_str() == DBUS) {
                     if name == "NameOwnerChanged" && args.first().and_then(Value::as_str) == Some(NAME) {
+                        turned_away = false;
                         if args.get(2).and_then(Value::as_str) == Some("") {
                             held = None;
                             asked.clear();
@@ -220,6 +261,7 @@ async fn listen(session: bool, shared: &Mutex<Shared>, to: &To) -> zbus::Result<
                 let m = Msg::Signal { name, args };
                 match &mut held {
                     Some(list) => list.push(m),
+                    None if turned_away => {}
                     None => {
                         if !to.send(m) {
                             return Ok(());

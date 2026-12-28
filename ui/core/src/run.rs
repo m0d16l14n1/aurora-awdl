@@ -86,13 +86,14 @@ impl Drop for Core {
     }
 }
 
+/// Without a role it is for a command, which the user waits for
 pub(crate) fn service(kind: &str, options: &Value, to: &To) -> Box<dyn Service> {
     match kind {
         "demo" => Box::new(crate::demo::Demo::start(options["scene"].as_str().unwrap_or(""), to.clone())),
         #[cfg(target_os = "linux")]
-        "" | "auto" => Box::new(crate::bus::Bus::start(false, to.clone())),
+        "" | "auto" => Box::new(crate::bus::Bus::start(false, options["role"].is_null(), to.clone())),
         #[cfg(target_os = "linux")]
-        "session" => Box::new(crate::bus::Bus::start(true, to.clone())),
+        "session" => Box::new(crate::bus::Bus::start(true, options["role"].is_null(), to.clone())),
         #[cfg(not(target_os = "linux"))]
         "" | "auto" => Box::new(crate::pipe::Pipe::start(crate::pipe::NAME, to.clone())),
         path => Box::new(crate::pipe::Pipe::start(path, to.clone())),

@@ -91,8 +91,12 @@ fn wait_until_on(c: &mut Client, starting: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn status(link: &Link, client: Option<Client>) -> u8 {
-    let said = client.as_ref().map(|c| summary(&c.state, awdl_ui_core::clock::local));
+pub fn status(link: &Link, client: Result<Client>) -> u8 {
+    let said = match client {
+        Ok(c) => summary(&c.state, awdl_ui_core::clock::local),
+        Err(Stop::NotAllowed(why)) => why,
+        Err(_) => "not running".into(),
+    };
     let name = link.name();
     match link.find() {
         Some(on) => {
@@ -105,7 +109,7 @@ pub fn status(link: &Link, client: Option<Client>) -> u8 {
             return 1;
         }
     }
-    say(format_args!("service:   {}", said.as_deref().unwrap_or("not running")));
+    say(format_args!("service:   {}", said));
     let report = link.report();
     if !report.trim().is_empty() {
         say("driver:");
@@ -151,10 +155,18 @@ pub fn discover(c: &mut Client, time: Option<Duration>) -> Result<u8> {
         c.wait(Some(end))?;
         c.there()?;
     }
-    if told.is_empty() {
+    let silent = c.peers.iter().filter(|p| yes(p, "silent")).count();
+    if silent > 0 {
+        eprintln!("{}", unanswered(silent));
+    } else if told.is_empty() {
         eprintln!("No devices found. On an iPhone, iPad or Mac nearby, open AirDrop and let everyone send.");
     }
     Ok(0)
+}
+
+fn unanswered(count: usize) -> String {
+    let who = if count == 1 { "One Apple device is near but doesn’t".into() } else { format!("{count} Apple devices are near but don’t") };
+    format!("{who} answer. Unlock it, and in AirDrop let everyone send.")
 }
 
 /// The devices `want` may mean: those of exactly that name or ID, else those it is a part of
@@ -191,7 +203,11 @@ fn nobody(peers: &[Value], want: &str) -> String {
     let there: Vec<String> = peers.iter().filter(|p| yes(p, "resolved"))
         .map(|p| format!("{}{}", word(p, "name"), if yes(p, "takes_files") { "" } else { " (takes no files now)" })).collect();
     let who = if want.is_empty() { "No device nearby".into() } else { format!("No device called “{want}” nearby") };
-    if there.is_empty() { who } else { format!("{who}. There is: {}", there.join(", ")) }
+    let who = if there.is_empty() { who } else { format!("{who}. There is: {}", there.join(", ")) };
+    match peers.iter().filter(|p| yes(p, "silent")).count() {
+        0 => who,
+        n => format!("{who}. {}", unanswered(n)),
+    }
 }
 
 fn find(c: &mut Client, want: &str, time: Duration) -> Result<Value> {
@@ -353,6 +369,9 @@ mod tests {
         assert_eq!(nobody(&[], ""), "No device nearby");
         assert_eq!(nobody(&[asleep], ""), "No device nearby");
         assert_eq!(nobody(&[device("Anna", "", "phone"), busy], "Otto"), "No device called “Otto” nearby. There is: Anna, Busy (takes no files now)");
+        let mut mute = device("", "", "phone");
+        (mute["resolved"], mute["silent"]) = (false.into(), true.into());
+        assert_eq!(nobody(&[mute], ""), "No device nearby. One Apple device is near but doesn’t answer. Unlock it, and in AirDrop let everyone send.");
     }
 
     #[test]
