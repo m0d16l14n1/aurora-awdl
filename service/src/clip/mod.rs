@@ -3,9 +3,12 @@
 //!
 //! - `copy`: something that was copied, the way both devices describe it to each other
 //! - `data`: what a copied thing looks like on the clipboard, the types that programs ask for
+//! - `wayland`: the clipboard itself
 
 pub mod copy;
 pub mod data;
+mod fd;
+pub mod wayland;
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -15,6 +18,7 @@ use crate::util::{Lock, since_boot};
 use crate::Result;
 
 pub use copy::{Content, Copy, Data};
+pub use wayland::{Board, Clipboard, Selection};
 
 /// Seconds on a clock that goes on while the computer sleeps. All ages of copies are measured with it.
 pub fn now() -> f64 {
@@ -69,6 +73,16 @@ pub fn private_dir(path: &Path) -> std::io::Result<()> {
     let mut how = std::fs::DirBuilder::new();
     std::os::unix::fs::DirBuilderExt::mode(how.recursive(true), 0o700);
     how.create(path)
+}
+
+#[cfg(test)]
+#[track_caller]
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done() {
+        assert!(std::time::Instant::now() < end, "no {what}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 #[cfg(test)]
