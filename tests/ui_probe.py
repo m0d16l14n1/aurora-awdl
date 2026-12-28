@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parent.parent
 def probe() -> str:
     """The interface's core without a window: cargo build --release --example probe, in ui/core."""
     target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "ui" / "core" / "target")
-    return next((str(p) for p in (target / kind / "examples" / "probe" for kind in ("release", "debug")) if p.exists()), "")
+    built = [p for kind in ("release", "debug") if (p := target / kind / "examples" / "probe").exists()]
+    return str(max(built, key=lambda p: p.stat().st_mtime)) if built else ""
 
 
 class Ui:
