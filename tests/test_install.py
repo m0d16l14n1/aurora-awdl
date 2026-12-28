@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = os.environ.get("AWDL_UI_BUILD", "")
-WRITTEN = """usr/bin usr/lib/systemd/system usr/lib/systemd/user usr/lib/qt6/qml/org usr/share/dbus-1/system.d
+WRITTEN = """usr/bin usr/lib/systemd/system usr/lib/systemd/user usr/lib/qt6/qml/org/aurora/awdl usr/share/dbus-1/system.d
 usr/share/dbus-1/system-services usr/share/polkit-1/actions usr/share/applications usr/share/kio/servicemenus
 usr/share/nautilus-python/extensions usr/share/nemo/actions usr/share/Thunar/sendto usr/share/plasma/plasmoids
 usr/share/icons/hicolor/scalable/apps usr/share/icons/hicolor/symbolic/apps etc/xdg/autostart etc/systemd/system
