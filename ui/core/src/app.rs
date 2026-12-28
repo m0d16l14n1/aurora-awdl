@@ -74,7 +74,7 @@ enum Waiting {
     /// Tell the user only if it went wrong; `hope` is what the switch showed meanwhile
     Quiet { hope: Option<&'static str> },
     /// The answer to a request: it is there again if the service did not hear the answer, unless it is over
-    Answer(Option<Value>),
+    Answer { offer: Option<Value>, yes: bool },
     Sent { parcel: Parcel, instead_of: String },
     Contacts,
 }
@@ -110,6 +110,7 @@ const NEWS: f64 = 12.0; // seconds a device's circle says how its last transfer 
 const LINGER: f64 = 5.0; // seconds of looking for devices after the last view closed
 const NEAR_WAIT: f64 = 6.0; // seconds a device named on the command line has to be found
 const AGAIN_WAIT: f64 = 25.0; // seconds of looking for a device that gets something once more
+const NAMESAKE_WAIT: f64 = 10.0; // seconds of looking after which one that only has the same name will do
 const MAX_HANDED_OVER: usize = 500; // files on one command line
 const RECENT: usize = 30;
 
@@ -139,11 +140,13 @@ pub struct App {
     views: BTreeSet<String>,
     focused: bool,
     browsing: bool,
+    /// Since when the list of devices has been filling
+    looking_since: f64,
     stop_browse: Option<f64>,
     /// The device named on the command line, and how long to look for it
     send_when_near: Option<(String, f64)>,
-    /// A transfer that is to go once more, and how long to look for its device
-    again_when_near: Option<(String, f64)>,
+    /// Transfers that are to go once more, and how long to look for their devices
+    again_when_near: Vec<(String, f64)>,
     /// Who the files are for that are being chosen, and the number of that dialog
     choice: Option<Choice>,
     choices: u64,
@@ -213,9 +216,10 @@ impl App {
             views: BTreeSet::new(),
             focused: false,
             browsing: false,
+            looking_since: 0.0,
             stop_browse: None,
             send_when_near: None,
-            again_when_near: None,
+            again_when_near: vec![],
             choice: None,
             choices: 0,
             clip: Value::Null,
@@ -259,15 +263,20 @@ impl App {
                 self.send_when_near = Some((peer, until));
             }
         }
-        if let Some((id, until)) = self.again_when_near.take() {
-            if self.try_again(&id) {
+        if !self.again_when_near.is_empty() {
+            for (id, until) in std::mem::take(&mut self.again_when_near) {
+                if self.try_again(&id) {
+                    if self.role == Role::App {
+                        self.out.push(Effect::Unnotify(format!("done:{id}"))); // it said "Looking for"
+                    }
+                } else if now >= until {
+                    self.not_again(&id);
+                } else {
+                    self.again_when_near.push((id, until));
+                }
+            }
+            if self.again_when_near.is_empty() {
                 self.view("again", false);
-            } else if now >= until {
-                self.view("again", false);
-                let who = self.transfers.iter().find(|t| s(t, "id") == id).map_or(String::new(), |t| text::plain(s(t, "peer")));
-                self.toast(&format!("{who} is not nearby"));
-            } else {
-                self.again_when_near = Some((id, until));
             }
         }
         self.ended.retain(|_, at| now < *at + NEWS);
@@ -277,8 +286,9 @@ impl App {
 
     /// When handle(Tick) is wanted, if nothing else happens first
     pub fn wake_at(&self) -> Option<f64> {
-        self.ended.values().map(|t| t + NEWS).chain(self.stop_browse)
-            .chain([&self.send_when_near, &self.again_when_near].into_iter().flatten().map(|(_, until)| *until)).min_by(f64::total_cmp)
+        let namesake = (!self.again_when_near.is_empty()).then_some(self.looking_since + NAMESAKE_WAIT).filter(|at| *at > self.now);
+        self.ended.values().map(|t| t + NEWS).chain(self.stop_browse).chain(namesake)
+            .chain(self.send_when_near.iter().chain(&self.again_when_near).map(|(_, until)| *until)).min_by(f64::total_cmp)
     }
 
     // ------------------------------------------------------------ the service
@@ -306,6 +316,13 @@ impl App {
         let mut transfers = rows(&all["transfers"]);
         transfers.reverse();
         self.lose_transfers(&transfers);
+        for t in &transfers {
+            // It arrived after all, or this is another one with the same ID: no files are kept for it
+            let over = self.transfers.iter().any(|x| s(x, "id") == s(t, "id") && !active(x));
+            if s(t, "state") == "done" || (over && active(t)) {
+                self.forget_sent(s(t, "id"));
+            }
+        }
         // A new service knows nothing of what is over. Here it can still be opened, or sent once more.
         transfers.extend(self.transfers.drain(..).filter(|t| !active(t)));
         let mut seen = HashSet::new();
@@ -335,9 +352,6 @@ impl App {
         self.peers.clear();
         self.lose_transfers(&[]);
         self.meters.clear();
-        if self.again_when_near.take().is_some() {
-            self.view("again", false);
-        }
         self.close_answers("");
         for id in self.offers.iter().map(|o| s(o, "id").to_string()).collect::<Vec<_>>() {
             self.drop_offer(&id);
@@ -357,8 +371,8 @@ impl App {
     /// Nobody waits for the answer to this request ("": to any) now: should it not get through, nothing is lost
     fn close_answers(&mut self, id: &str) {
         for w in self.waiting.values_mut() {
-            if let Waiting::Answer(o) = w {
-                o.take_if(|o| id.is_empty() || s(o, "id") == id);
+            if let Waiting::Answer { offer, .. } = w {
+                offer.take_if(|o| id.is_empty() || s(o, "id") == id);
             }
         }
     }
@@ -367,8 +381,12 @@ impl App {
         let first = if args.is_empty() { Value::Null } else { args[0].take() };
         match name {
             "StateChanged" => {
+                let was = self.flag("enabled");
                 self.state = first.as_object().cloned().unwrap_or_default();
                 self.hope.clear();
+                if !was && self.flag("enabled") {
+                    self.looking_since = self.now;
+                }
                 if !self.flag("enabled") {
                     self.peers.clear();
                 }
@@ -386,9 +404,10 @@ impl App {
                 }
             }
             "RequestRefused" => {
+                // Anybody can call a device anything: the name must not read like words of ours
                 let who = match text::plain(first.as_str().unwrap_or("")) {
                     w if w.is_empty() => "A device nearby".into(),
-                    w => w,
+                    w => format!("A device called “{}”", w.replace(['“', '”', '"'], "'")),
                 };
                 self.tell("refused:", &format!("{who} couldn’t send: only known devices may. Let everyone in, then it can try again."),
                           vec![("everyone", "Everyone for 10 Minutes")]);
@@ -409,8 +428,8 @@ impl App {
                     self.hope.remove(key);
                 }
             }
-            Some(Waiting::Answer(Some(offer))) if failed.is_some() => self.offers.push(offer),
-            Some(Waiting::Answer(_)) if result == Ok(false.into()) => self.toast("That request is over: the sender has to try again"),
+            Some(Waiting::Answer { offer: Some(offer), .. }) if failed.is_some() => self.offers.push(offer),
+            Some(Waiting::Answer { yes: true, .. }) if result == Ok(false.into()) => self.toast("That request is over: the sender has to try again"),
             Some(Waiting::Contacts) => {
                 if let Ok(list) = &result {
                     self.contacts = rows(list);
@@ -426,6 +445,7 @@ impl App {
                 Err(_) if self.pending.is_none() => self.pending = Some(parcel),
                 Err(_) => self.clean(parcel),
             },
+            None => return, // of something that began by itself: nobody waits to hear how it went
             _ => {}
         }
         if let Some(why) = failed {
@@ -483,9 +503,9 @@ impl App {
         let Some(o) = self.offers.iter().find(|o| s(o, "id") == id).cloned() else { return };
         self.drop_offer(id);
         if yes && trust {
-            self.call("AnswerAndTrust", json!([id, true, true]), Waiting::Answer(Some(o)));
+            self.call("AnswerAndTrust", json!([id, true, true]), Waiting::Answer { offer: Some(o), yes });
         } else {
-            self.call("Answer", json!([id, yes]), Waiting::Answer(Some(o)));
+            self.call("Answer", json!([id, yes]), Waiting::Answer { offer: Some(o), yes });
         }
     }
 
@@ -545,15 +565,18 @@ impl App {
         }
     }
 
-    /// From the widget: what it could not send
+    /// From the widget: what it could not send. This may be here before the service's own word that it failed.
     fn take_failed(&mut self, id: &str, files: &[Value], cwd: &str) {
-        let Some(t) = self.transfers.iter().find(|t| s(t, "id") == id && !active(t) && s(t, "state") != "done").cloned() else { return };
+        let ours = |t: &&Value| s(t, "id") == id && s(t, "direction") == "out" && s(t, "state") != "done";
+        let Some(t) = self.transfers.iter().find(ours).cloned() else { return };
         let files: Vec<PathBuf> = files.iter().filter_map(|f| crate::paths::from_url(f.as_str()?, cwd)).collect();
         if self.sent.contains_key(id) || files.is_empty() {
             return;
         }
         self.sent.insert(id.into(), Parcel { files, text: String::new(), title: String::new(), cleanup: None });
-        self.transfer_ended(id, &t, s(&t, "state"));
+        if !active(&t) {
+            self.transfer_ended(id, &t, s(&t, "state"));
+        }
     }
 
     fn transfer_ended(&mut self, id: &str, t: &Value, state: &str) {
@@ -630,24 +653,41 @@ impl App {
         if self.try_again(id) {
             return;
         }
-        if !matches!(self.up, Some(Ok(()))) {
-            self.toast("The AWDL service isn’t running");
-        } else if !self.flag("enabled") {
-            self.toast("AWDL is off");
-        } else {
-            let who = self.transfers.iter().find(|t| s(t, "id") == id).map_or(String::new(), |t| text::plain(s(t, "peer")));
-            self.view("again", true);
-            self.again_when_near = Some((id.into(), self.now + AGAIN_WAIT));
-            self.toast(&format!("Looking for {who}…"));
+        if !matches!(self.up, Some(Ok(()))) || !self.flag("enabled") {
+            return self.not_again(id);
         }
+        self.view("again", true);
+        self.again_when_near.retain(|(x, _)| x != id);
+        self.again_when_near.push((id.into(), self.now + AGAIN_WAIT));
+        self.tell_of(id, &format!("Looking for {}…", self.who(id)), vec![]);
+    }
+
+    /// Why nothing was sent once more. The files are still there: with the button for another try.
+    fn not_again(&mut self, id: &str) {
+        let why = if !matches!(self.up, Some(Ok(()))) {
+            "The AWDL service isn’t running".into()
+        } else if self.flag("enabled") {
+            format!("{} is not nearby", self.who(id))
+        } else if self.word("status") == "starting" {
+            "AWDL is still starting".into()
+        } else {
+            "AWDL is off".to_string()
+        };
+        self.tell_of(id, &why, vec![("retry", "Try Again")]);
+    }
+
+    fn who(&self, id: &str) -> String {
+        self.transfers.iter().find(|t| s(t, "id") == id).map_or(String::new(), |t| text::plain(s(t, "peer")))
     }
 
     /// False if the device is not there (yet)
     fn try_again(&mut self, id: &str) -> bool {
         let Some(t) = self.transfers.iter().find(|t| s(t, "id") == id && !active(t) && self.sent.contains_key(id)) else { return true };
-        let mut near: Vec<&Value> = self.peers.iter().filter(|p| is_with(t, p)).collect();
-        if near.is_empty() {
-            near = self.peers.iter().filter(|p| s(p, "name") == s(t, "peer")).collect(); // it came back under a new ID
+        let mut near: Vec<&Value> = self.peers.iter().filter(|p| s(p, "id") == s(t, "peer_id")).collect();
+        // A device can come back under a new ID. But the one that is meant may only be slower than its
+        // namesake, and many are just called "iPhone": so not before all have had the time to turn up.
+        if near.is_empty() && self.browsing && self.now >= self.looking_since + NAMESAKE_WAIT {
+            near = self.peers.iter().filter(|p| b(p, "resolved") && s(p, "name") == s(t, "peer")).collect();
         }
         match near[..] {
             [] => return false,
@@ -713,11 +753,25 @@ impl App {
         self.emit(json!({"t": "toast", "text": text}));
     }
 
+    /// About a transfer that is over: where its end was told
+    fn tell_of(&mut self, id: &str, text: &str, actions: Vec<(&str, &str)>) {
+        let key = format!("done:{id}");
+        if self.is_seen() {
+            self.toast_with(&key, text, &actions);
+        } else {
+            self.tell(&key, text, actions);
+        }
+    }
+
+    fn toast_with(&mut self, key: &str, text: &str, actions: &[(&str, &str)]) {
+        let button = actions.first().map(|(name, label)| json!({"key": key, "action": name, "label": label}));
+        self.emit(json!({"t": "toast", "text": text, "button": button}));
+    }
+
     /// In the window if the user is looking at it, else as a notification
     fn tell(&mut self, key: &str, text: &str, actions: Vec<(&str, &str)>) {
         if self.focused {
-            let button = actions.first().map(|(name, label)| json!({"key": key, "action": name, "label": label}));
-            self.emit(json!({"t": "toast", "text": text, "button": button}));
+            self.toast_with(key, text, &actions);
         } else if self.role == Role::App {
             self.out.push(Effect::Notify {
                 key: key.into(),
@@ -1009,6 +1063,7 @@ impl App {
     fn browse(&mut self, on: bool) {
         if on != self.browsing {
             self.browsing = on;
+            self.looking_since = self.now;
             if matches!(self.up, Some(Ok(()))) {
                 // Nobody asked for this in so many words, so no message if it fails
                 let tag = self.next_tag;

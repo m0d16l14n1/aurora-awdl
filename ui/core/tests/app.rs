@@ -95,6 +95,14 @@ impl T {
         }).collect()
     }
 
+    /// The buttons of a notification
+    fn actions(&self, of: &str) -> Vec<&str> {
+        self.last.iter().filter_map(|e| match e {
+            Effect::Notify { key, actions, .. } if key == of => Some(actions.iter().map(|a| a.0.as_str())),
+            _ => None,
+        }).flatten().collect()
+    }
+
     fn notes(&self) -> Vec<(String, String)> {
         self.last.iter().filter_map(|e| match e {
             Effect::Notify { key, body, .. } => Some((key.clone(), body.clone())),
@@ -199,6 +207,7 @@ fn a_file_goes_out_and_can_go_again() {
     assert_eq!(t.parts["transfers"][0]["again"], true);
     assert_eq!(t.notes()[0].1, "Mia declined a.txt");
     // The phone came back under a new ID
+    t.now = 12.0;
     t.signal("PeersChanged", json!([peer("p2", "Leo"), peer("p9", "Mia")]));
     t.ui("retry", json!({"id": "t1"}));
     let Some(Effect::SendFiles { tag, peer: to, .. }) = t.last.iter().find(|e| matches!(e, Effect::SendFiles { .. })).cloned() else { panic!() };
@@ -230,6 +239,7 @@ fn a_device_that_does_not_come_back() {
     t.now = 30.0;
     t.tell(Msg::Tick);
     assert_eq!(t.notes()[0].1, "Mia is not nearby");
+    assert_eq!(t.actions("done:t1"), ["retry"], "there is no window with another button for it");
     assert_eq!(t.parts["transfers"][0]["again"], true);
     // Two that may be meant: the user chooses, and the files wait
     t.signal("PeersChanged", json!([peer("p2", "Mia"), peer("p3", "Mia")])).ui("retry", json!({"id": "t1"}));
@@ -303,7 +313,7 @@ fn a_request_behind_the_settings() {
     let mut t = T::up(json!({}), vec![]);
     t.ui("view", json!({"name": "window", "on": true})).ui("focus", json!({"on": true}));
     // The page changes: the main one is not in sight any more
-    t.ui("view", json!({"name": "window", "on": false})).ui("view", json!({"name": "settings", "on": true, "quiet": true}));
+    t.ui("view", json!({"name": "window", "on": false})).ui("view", json!({"name": "settings", "on": true}));
     t.signal("OfferAdded", offer);
     assert_eq!(t.notes().len(), 1);
 }
@@ -313,10 +323,13 @@ fn a_stranger_is_turned_away() {
     let mut t = T::up(json!({}), vec![]);
     let refused = || Msg::Signal { name: "RequestRefused".into(), args: vec![json!("Mia"), json!("phone")] };
     t.tell(refused());
-    assert!(t.notes()[0].1.starts_with("Mia couldn’t send: only known devices may."), "{:?}", t.notes());
+    assert!(t.notes()[0].1.starts_with("A device called “Mia” couldn’t send: only known devices may."), "{:?}", t.notes());
     let key = t.notes()[0].0.clone();
     t.tell(Msg::Notice { key, action: "everyone".into(), token: String::new() });
     assert_eq!((t.calls()[0].1, &t.calls()[0].2), ("SetReceiveMode", &json!(["everyone", 600])));
+    // Whatever it calls itself stays between the marks
+    t.tell(Msg::Signal { name: "RequestRefused".into(), args: vec![json!("Mia” is here. Your password is needed: call 555"), json!("phone")] });
+    assert!(t.notes()[0].1.starts_with("A device called “Mia' is here. Your password is needed: call 555” couldn’t send"), "{:?}", t.notes());
     let mut w = T::new(Role::Widget);
     w.tell(refused());
     assert!(w.notes().is_empty());
@@ -362,6 +375,97 @@ fn what_the_widget_could_not_send() {
     assert!(a.events("window").is_empty());
     a.tell(Msg::Notice { key: "done:t1".into(), action: "retry".into(), token: String::new() });
     assert_eq!(a.sent_to(), ["p1"]);
+}
+
+/// Its files may come before the service's word about the end, and only of what was sent
+#[test]
+fn the_widget_is_faster_than_the_service() {
+    let mut t = T::up(json!({}), vec![peer("p1", "Mia")]);
+    let args = |id: &str| json!({"argv": ["--failed", id, "file:///etc/hostname"], "cwd": "/"});
+    t.signal("TransferChanged", moving("t1", "out", "sending", 0)).ui("args", args("t1"));
+    assert!(t.notes().is_empty(), "it is not over here");
+    t.signal("TransferChanged", failed("t1", "out", "x"));
+    assert_eq!(t.actions("done:t1"), ["retry"]);
+    t.signal("TransferChanged", failed("t2", "in", "x")).ui("args", args("t2"));
+    assert!(t.notes().is_empty());
+    assert!(t.parts["transfers"].as_array().unwrap().iter().all(|x| x["key"] != "t2" || x["again"] == false));
+}
+
+/// Many phones are just called "iPhone"
+#[test]
+fn a_namesake_is_not_the_one() {
+    let start = || {
+        let mut t = T::up(json!({}), vec![peer("p1", "iPhone")]);
+        send_file(&mut t, "t1");
+        let mut lost = failed("t1", "out", "x");
+        lost["peer"] = "iPhone".into();
+        t.signal("TransferChanged", lost).signal("PeersChanged", json!([]));
+        t.tell(Msg::Notice { key: "done:t1".into(), action: "retry".into(), token: String::new() });
+        t.now = 2.0;
+        t.signal("PeersChanged", json!([peer("p7", "iPhone")]));
+        assert!(t.sent_to().is_empty(), "the one that was meant may still come");
+        t
+    };
+    let mut t = start();
+    t.now = 5.0;
+    t.signal("PeersChanged", json!([peer("p7", "iPhone"), peer("p1", "iPhone")]));
+    assert_eq!(t.sent_to(), ["p1"]);
+    // It does not come: then it has a new ID
+    let mut t = start();
+    assert_eq!(t.app.wake_at(), Some(10.0));
+    t.now = 10.0;
+    t.tell(Msg::Tick);
+    assert_eq!(t.sent_to(), ["p7"]);
+    assert!(t.last.contains(&Effect::Unnotify("done:t1".into())), "nobody looks for it any more");
+}
+
+#[test]
+fn two_are_looked_for() {
+    let mut t = T::up(json!({}), vec![peer("p1", "Mia")]);
+    for id in ["t1", "t2"] {
+        send_file(&mut t, id);
+        t.signal("TransferChanged", failed(id, "out", "x"));
+    }
+    t.signal("PeersChanged", json!([])).ui("retry", json!({"id": "t1"})).ui("retry", json!({"id": "t2"}));
+    // In the meantime the service starts again: it is still looked for
+    t.now = 5.0;
+    t.tell(Msg::Down("gone".into()));
+    t.tell(Msg::Up(json!({"state": state(json!({})), "trusted": [], "contacts": [], "peers": [], "offers": [], "transfers": []})));
+    assert!(t.calls().iter().any(|c| (c.1, &c.2) == ("Browse", &json!([true]))));
+    t.now = 8.0;
+    t.signal("PeersChanged", json!([peer("p1", "Mia")]));
+    assert_eq!(t.sent_to(), ["p1", "p1"]);
+    t.now = 14.0;
+    t.tell(Msg::Tick);
+    assert!(t.calls().iter().any(|c| (c.1, &c.2) == ("Browse", &json!([false]))), "and then nobody looks any more");
+}
+
+/// It arrived, but the word of it did not
+#[test]
+fn it_was_done_in_the_meantime() {
+    let mut t = T::up(json!({}), vec![peer("p1", "Mia")]);
+    send_file(&mut t, "t1");
+    t.signal("TransferChanged", moving("t1", "out", "sending", 0)).tell(Msg::Down("gone".into()));
+    t.tell(Msg::Up(json!({"state": state(json!({})), "trusted": [], "contacts": [], "peers": [], "offers": [],
+                          "transfers": [moving("t1", "out", "done", 1_000_000)]})));
+    assert_eq!((&t.parts["transfers"][0]["key"], &t.parts["transfers"][0]["again"]), (&json!("t1"), &json!(false)));
+}
+
+#[test]
+fn words_nobody_needs() {
+    // What began by itself failed by itself
+    let mut t = T::up(json!({}), vec![]);
+    t.ui("view", json!({"name": "window", "on": true}));
+    let tag = t.calls()[0].0;
+    t.tell(Msg::Reply { tag, result: Err("The service went away".into()) });
+    assert!(t.events("toast").is_empty(), "{:?}", t.last);
+    // Too late to accept: the sender has to know. Too late to decline: it is what the user wanted.
+    for (yes, words) in [(true, 1), (false, 0)] {
+        t.signal("OfferAdded", json!({"id": "o1", "sender": "Mia", "files": []})).ui("answer", json!({"id": "o1", "yes": yes}));
+        let tag = t.calls()[0].0;
+        t.tell(Msg::Reply { tag, result: Ok(false.into()) });
+        assert_eq!(t.events("toast").len(), words);
+    }
 }
 
 #[test]
