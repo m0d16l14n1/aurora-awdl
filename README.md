@@ -153,6 +153,9 @@ aurora-awdl airplay send --target <name-or-ip> /path/to/video.mp4
 sudo aurora-awdl airplay receive --name "Aurora Linux"  # photos go to AirPlay in your Downloads
 ```
 
+It saves photos as you, not as root. A folder that an older version made with `--dir` belongs to root and is
+refused now; make it yours with `sudo chown -R "$USER": FOLDER`.
+
 ## Testing with an iPhone, iPad or Mac
 
 You need a Mac with an N1 Wi-Fi/Bluetooth chip running a kernel with the `awdl0` interface

@@ -45,10 +45,18 @@ impl User {
     }
 
     /// Do this on the disk with the user's rights instead of ours. What it makes is the user's, and no link in a
-    /// folder of theirs leads us to where they could not go. It counts for this thread, and only for files.
-    pub fn on_disk<T>(&self, job: impl FnOnce() -> T) -> Result<T> {
-        let _until_the_end = Rights::of(self)?;
-        Ok(job())
+    /// folder of theirs leads us to where they could not go. A thread does it that becomes the user altogether:
+    /// what the user has mounted (sshfs, an encrypted folder) lets nobody else in, not even root.
+    pub fn on_disk<T: Send>(&self, job: impl FnOnce() -> T + Send) -> Result<T> {
+        let account = account(self.0)?;
+        let groups = groups(&account);
+        std::thread::scope(|threads| {
+            let as_user = std::thread::Builder::new().name("awdl-as-user".into()).spawn_scoped(threads, || {
+                become_user(self.0, account.group, &groups)?;
+                Ok(job())
+            })?;
+            as_user.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
     }
 
     pub(super) fn parse(text: &str) -> Option<User> {
@@ -103,48 +111,15 @@ impl User {
     }
 }
 
-/// This thread has a user's rights to files until this is dropped
-struct Rights {
-    group: libc::gid_t,
-    groups: Vec<libc::gid_t>,
-}
-
-impl Rights {
-    fn of(user: &User) -> Result<Rights> {
-        let account = account(user.0)?;
-        let mut groups_now = vec![0; 1 << 16]; // the most there can be
-        // SAFETY: there is room for so many, and the others only say who we are
-        let (n, group) = unsafe { (libc::getgroups(groups_now.len() as _, groups_now.as_mut_ptr()), libc::getegid()) };
-        groups_now.truncate(usize::try_from(n).map_err(|_| io::Error::last_os_error())?);
-        let ours = Rights { group, groups: groups_now }; // dropped if something fails from here on
-        set_rights(user.0, account.group, &groups(&account))?;
-        Ok(ours)
-    }
-}
-
-impl Drop for Rights {
-    fn drop(&mut self) {
-        // SAFETY: it only says who we are
-        if let Err(e) = set_rights(unsafe { libc::geteuid() }, self.group, &self.groups) {
-            log::error!("This thread keeps the rights of a user: {e}");
-        }
-    }
-}
-
-/// To files, for this thread. With a user's number the kernel takes away what root may do to files of others, and
-/// gives it back with ours.
-fn set_rights(uid: u32, group: libc::gid_t, groups: &[libc::gid_t]) -> io::Result<()> {
-    // SAFETY: plain system calls. That of the C library would change the groups of all threads. The two others do not
-    // say if they failed, only what was there before; -1 is nobody, and changes nothing.
+/// This thread is that user from here on, and there is no way back
+fn become_user(uid: u32, group: libc::gid_t, groups: &[libc::gid_t]) -> io::Result<()> {
+    // SAFETY: plain system calls. Those of the C library would change all threads.
     let done = unsafe {
-        if libc::syscall(libc::SYS_setgroups, groups.len(), groups.as_ptr()) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        libc::setfsgid(group);
-        libc::setfsuid(uid);
-        (libc::setfsuid(u32::MAX) as u32, libc::setfsgid(u32::MAX) as u32) == (uid, group)
+        libc::syscall(libc::SYS_setgroups, groups.len(), groups.as_ptr()) == 0
+            && libc::syscall(libc::SYS_setresgid, group, group, group) == 0
+            && libc::syscall(libc::SYS_setresuid, uid, uid, uid) == 0
     };
-    if done { Ok(()) } else { Err(io::ErrorKind::PermissionDenied.into()) }
+    if done { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 /// What the child process does. None: these are not the arguments of one.
