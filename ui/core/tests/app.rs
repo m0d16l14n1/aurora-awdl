@@ -377,6 +377,120 @@ fn what_the_widget_could_not_send() {
     assert_eq!(a.sent_to(), ["p1"]);
 }
 
+/// Both have the files then, and both see what the other one does. They go once more, not twice.
+#[test]
+fn again_from_one_of_two_programs() {
+    let again = |t: &T, id: &str| t.parts["transfers"].as_array().unwrap().iter().any(|x| x["key"] == id && x["again"] == true);
+    let click = |id: &str| Msg::Notice { key: format!("done:{id}"), action: "retry".into(), token: String::new() };
+    // Mia is back under another ID: that is why it failed
+    for back in ["p1", "p9"] {
+        for widget_does_it in [true, false] {
+            let (mut w, mut a) = (T::new(Role::Widget), T::up(json!({}), vec![peer("p1", "Mia")]));
+            w.tell(Msg::Up(json!({"state": state(json!({})), "trusted": [], "contacts": [], "peers": [peer("p1", "Mia")], "offers": [], "transfers": []})));
+            send_file(&mut w, "t1");
+            for t in [&mut w, &mut a] {
+                t.signal("TransferChanged", moving("t1", "out", "sending", 0)).signal("TransferChanged", failed("t1", "out", "x"));
+            }
+            a.ui("args", json!({"argv": w.events("launch")[0]["args"], "cwd": "/"}));
+            assert!(again(&w, "t1") && again(&a, "t1"));
+            let mut second = moving("t2", "out", "waiting", 0);
+            second["peer_id"] = back.into();
+            let (one, other) = if widget_does_it { (&mut w, &mut a) } else { (&mut a, &mut w) };
+            one.signal("PeersChanged", json!([peer(back, "Mia")])).ui("view", json!({"name": "window", "on": true}));
+            one.now = 20.0; // long enough for a namesake
+            one.tell(Msg::Tick).ui("retry", json!({"id": "t1"}));
+            let tag = one.last.iter().find_map(|e| match e { Effect::SendFiles { tag, .. } => Some(*tag), _ => None }).unwrap();
+            // The one that did not do it, and has no list of devices to look into
+            other.signal("PeersChanged", json!([])).signal("TransferChanged", second.clone());
+            assert!(!again(other, "t1"), "it is on its way");
+            assert_eq!(other.last.contains(&Effect::Unnotify("done:t1".into())), widget_does_it, "nor does the message offer it any more");
+            other.tell(click("t1")).ui("retry", json!({"id": "t1"}));
+            assert!(other.sent_to().is_empty());
+            // It fails once more, and then either of them has the files for a third time
+            one.signal("TransferChanged", second.clone()).tell(Msg::Reply { tag, result: Ok("t2".into()) });
+            let mut end = failed("t2", "out", "x");
+            end["peer_id"] = back.into();
+            w.signal("TransferChanged", end.clone());
+            a.signal("TransferChanged", end);
+            assert_eq!(a.actions("done:t2"), ["retry"]);
+            a.ui("args", json!({"argv": w.events("launch")[0]["args"], "cwd": "/"}));
+            assert!(a.notes().is_empty(), "told already");
+            assert!(again(&w, "t2") && again(&a, "t2") && !again(&w, "t1") && !again(&a, "t1"));
+            // And a click that comes when all is over: the third one arrived
+            let mut third = moving("t3", "out", "waiting", 0);
+            third["peer_id"] = back.into();
+            let (one, other) = if widget_does_it { (&mut w, &mut a) } else { (&mut a, &mut w) };
+            one.ui("retry", json!({"id": "t2"}));
+            let tag = one.last.iter().find_map(|e| match e { Effect::SendFiles { tag, .. } => Some(*tag), _ => None }).unwrap();
+            one.tell(Msg::Reply { tag, result: Ok("t3".into()) });
+            for t in [one, other] {
+                t.signal("TransferChanged", third.clone());
+                let mut end = third.clone();
+                end["state"] = "done".into();
+                t.signal("TransferChanged", end).signal("PeersChanged", json!([peer(back, "Mia")]));
+                for id in ["t1", "t2", "t3"] {
+                    t.tell(click(id)).ui("retry", json!({"id": id}));
+                    assert!(t.sent_to().is_empty() && !again(t, id), "{id}");
+                }
+            }
+        }
+    }
+}
+
+/// Something else that is on its way takes nothing from what failed
+#[test]
+fn another_transfer_is_not_the_same_again() {
+    let again = |t: &T| t.parts["transfers"].as_array().unwrap().iter().any(|x| x["key"] == "t1" && x["again"] == true);
+    let start = || {
+        let mut t = T::up(json!({}), vec![peer("p1", "Mia"), peer("p2", "Mia")]);
+        send_file(&mut t, "t1");
+        t.signal("TransferChanged", moving("t1", "out", "sending", 0)).signal("TransferChanged", failed("t1", "out", "x"));
+        assert!(again(&t));
+        t
+    };
+    for (key, other) in [("peer_id", json!("p2")), ("files", json!(["b.txt"])), ("total", json!(5)), ("count", json!(2)), ("direction", json!("in"))] {
+        let mut t = start();
+        let mut second = moving("t2", "out", "waiting", 0);
+        second[key] = other;
+        t.signal("TransferChanged", second);
+        assert!(again(&t), "{key}");
+    }
+    // Mia is gone, and this one is not her
+    let mut t = start();
+    let mut second = moving("t2", "out", "waiting", 0);
+    (second["peer"], second["peer_id"]) = ("Leo".into(), "p5".into());
+    t.signal("PeersChanged", json!([])).signal("TransferChanged", second);
+    assert!(again(&t));
+    // Sent from here, to a namesake of one that is gone: it has files of its own
+    let mut t = start();
+    t.signal("PeersChanged", json!([peer("p2", "Mia")]));
+    t.ui("pick", json!({"files": ["/etc/hostname"]})).ui("send", json!({"id": "p2"}));
+    let tag = t.last.iter().find_map(|e| match e { Effect::SendFiles { tag, .. } => Some(*tag), _ => None }).unwrap();
+    let mut second = moving("t2", "out", "waiting", 0);
+    second["peer_id"] = "p2".into();
+    t.signal("TransferChanged", second.clone()).tell(Msg::Reply { tag, result: Ok("t2".into()) });
+    assert!(again(&t));
+    // The answer may also be here first
+    let mut t = start();
+    t.signal("PeersChanged", json!([peer("p2", "Mia")]));
+    t.ui("pick", json!({"files": ["/etc/hostname"]})).ui("send", json!({"id": "p2"}));
+    let tag = t.last.iter().find_map(|e| match e { Effect::SendFiles { tag, .. } => Some(*tag), _ => None }).unwrap();
+    t.tell(Msg::Reply { tag, result: Ok("t2".into()) }).signal("TransferChanged", second);
+    assert!(again(&t));
+}
+
+/// The button in the window does what the one of the message offers: one of them is enough
+#[test]
+fn a_message_goes_when_its_button_is_done() {
+    let mut t = T::up(json!({}), vec![peer("p1", "Mia")]);
+    send_file(&mut t, "t1");
+    t.signal("TransferChanged", moving("t1", "out", "sending", 0)).signal("TransferChanged", failed("t1", "out", "x"));
+    assert_eq!(t.actions("done:t1"), ["retry"]);
+    t.ui("retry", json!({"id": "t1"}));
+    assert_eq!(t.sent_to(), ["p1"]);
+    assert!(t.last.contains(&Effect::Unnotify("done:t1".into())));
+}
+
 /// Its files may come before the service's word about the end, and only of what was sent
 #[test]
 fn the_widget_is_faster_than_the_service() {
