@@ -62,6 +62,8 @@ pub struct Parcel {
     title: String,
     /// A folder of ours with a picture from the clipboard, to be removed afterwards
     cleanup: Option<PathBuf>,
+    /// The widget and the program both have it
+    both: bool,
 }
 
 impl Parcel {
@@ -561,9 +563,10 @@ impl App {
         }
         if self.role == Role::App {
             self.transfer_ended(&id, &t, &state);
-        } else if let (Some(parcel), "failed" | "declined") = (self.sent.get(&id), &*state) {
+        } else if let (Some(parcel), "failed" | "declined") = (self.sent.get_mut(&id), &*state) {
             // The program next to us tells the user, and needs the files for its "Try Again"
             if (1..=MAX_HANDED_OVER).contains(&parcel.files.len()) {
+                parcel.both = true;
                 let files = parcel.files.iter().map(|f| Value::from(crate::paths::to_url(f)));
                 let args: Vec<Value> = ["--failed".into(), id.into()].into_iter().chain(files).collect();
                 self.emit(json!({"t": "launch", "args": args}));
@@ -584,7 +587,8 @@ impl App {
             // It may be back under a new ID; one that is still there under the old one is another device
             let device = s(old, "peer_id") == s(new, "peer_id")
                 || (s(old, "peer") == s(new, "peer") && !self.peers.iter().any(|p| s(p, "id") == s(old, "peer_id")));
-            device && !active(old) && self.sent.contains_key(s(old, "id")) && ["direction", "files", "count", "total"].iter().all(|k| old[k] == new[k])
+            let both = self.sent.get(s(old, "id")).is_some_and(|p| p.both); // nobody else can try the others again
+            both && device && !active(old) && ["direction", "files", "count", "total"].iter().all(|k| old[k] == new[k])
         };
         let Some(old) = self.transfers.iter().find(same).map(|t| s(t, "id").to_string()) else { return };
         if let Some(parcel) = self.sent.remove(&old) {
@@ -608,7 +612,7 @@ impl App {
         if self.sent.contains_key(id) || files.is_empty() {
             return;
         }
-        self.sent.insert(id.into(), Parcel { files, text: String::new(), title: String::new(), cleanup: None });
+        self.sent.insert(id.into(), Parcel { files, text: String::new(), title: String::new(), cleanup: None, both: true });
         if !active(&t) {
             self.transfer_ended(id, &t, s(&t, "state"));
         }
@@ -975,6 +979,7 @@ impl App {
             },
             text,
             cleanup: a["cleanup"].as_str().map(PathBuf::from),
+            both: false,
         };
         let mut missing = String::new();
         for f in rows(&a["files"]).iter().filter_map(Value::as_str) {

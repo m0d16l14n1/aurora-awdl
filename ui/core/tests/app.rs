@@ -443,8 +443,8 @@ fn another_transfer_is_not_the_same_again() {
     let again = |t: &T| t.parts["transfers"].as_array().unwrap().iter().any(|x| x["key"] == "t1" && x["again"] == true);
     let start = || {
         let mut t = T::up(json!({}), vec![peer("p1", "Mia"), peer("p2", "Mia")]);
-        send_file(&mut t, "t1");
         t.signal("TransferChanged", moving("t1", "out", "sending", 0)).signal("TransferChanged", failed("t1", "out", "x"));
+        t.ui("args", json!({"argv": ["--failed", "t1", "/etc/hostname"], "cwd": "/"}));
         assert!(again(&t));
         t
     };
@@ -477,6 +477,32 @@ fn another_transfer_is_not_the_same_again() {
     let tag = t.last.iter().find_map(|e| match e { Effect::SendFiles { tag, .. } => Some(*tag), _ => None }).unwrap();
     t.tell(Msg::Reply { tag, result: Ok("t2".into()) }).signal("TransferChanged", second);
     assert!(again(&t));
+}
+
+/// Every text without a title is called Clipboard.txt: two codes with six digits look the same from outside
+#[test]
+fn another_text_is_not_the_same_again() {
+    let again = |t: &T, id: &str| t.parts["transfers"].as_array().unwrap().iter().any(|x| x["key"] == id && x["again"] == true);
+    let text = |id: &str, state: &str| {
+        let mut t = moving(id, "out", state, 0);
+        (t["files"], t["count"], t["total"]) = (json!(["Clipboard.txt"]), 1.into(), 6.into());
+        t
+    };
+    for role in [Role::App, Role::Widget] {
+        let mut t = T::new(role);
+        t.tell(Msg::Up(json!({"state": state(json!({})), "trusted": [], "contacts": [], "peers": [peer("p1", "Mia")], "offers": [], "transfers": []})));
+        t.ui("pick", json!({"text": "123456", "title": ""})).ui("send", json!({"id": "p1"}));
+        let tag = t.calls().iter().find(|c| c.1 == "SendText").unwrap().0;
+        t.tell(Msg::Reply { tag, result: Ok("t1".into()) }).signal("TransferChanged", text("t1", "waiting")).signal("TransferChanged", text("t1", "failed"));
+        assert!(again(&t, "t1"));
+        // Another one, from the command line, the widget or the window
+        t.signal("TransferChanged", text("t2", "waiting"));
+        assert!(again(&t, "t1"), "it has not arrived");
+        t.signal("TransferChanged", text("t2", "failed"));
+        assert!(!again(&t, "t2"), "nobody here knows what it said");
+        t.signal("TransferChanged", text("t3", "waiting")).signal("TransferChanged", text("t3", "done"));
+        assert!(again(&t, "t1"), "still not");
+    }
 }
 
 /// The button in the window does what the one of the message offers: one of them is enough
