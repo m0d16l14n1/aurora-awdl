@@ -185,8 +185,9 @@ transfer, with MAC addresses removed. Leave out file names and device names.
 
 Click the icon in the panel for the popup, or open **AWDL** for the window. Both show the same:
 
-- **The switch and who may send:** **Nobody**, **Known** devices (let in without asking) or **Everyone**. Everyone
-  ends after ten minutes, and what was set before holds again. **Everyone, always** is in the settings.
+- **The switch and who may send:** **Nobody**, **Known** devices (let in without asking) or **Everyone** (each
+  request asks first). It stays until you change it. The menu of the panel icon also has **Everyone, for 10 minutes**,
+  after which what was set before holds again (**Known**, if that was Everyone).
 - **A request** stands on top with what it is: **Decline**, **Accept & trust**, **Accept**. With everything closed, a
   notification has the same buttons.
 - **Devices nearby:** drop files on one, or click it to choose some. **Choose files**, **Paste** (files, a picture, a

@@ -100,7 +100,7 @@ Item {
             const message = createTemporaryObject(newToast, place);
             for (const name of ["Mia", "The name of a device can be as long as this one here is, no more"]) {
                 message.show(`A device called “${name}” couldn’t send: only known devices may. Let everyone in, then it can try again.`,
-                             {key: "", action: "", label: "Everyone for 10 Minutes"});
+                             {key: "", action: "", label: "Everyone"});
                 const words = findChild(message, "words");
                 verify(!words.truncated, name);
                 tryVerify(() => message.width > 200 && message.width <= place.width - 32 && message.height >= words.height + 28 + 10);
@@ -120,9 +120,17 @@ Item {
         }
 
         function test_2_mode() {
-            press("Everyone");
+            // From the tray or a command, for a while; chosen here, until it is changed
+            Awdl.call("mode", {mode: "everyone", seconds: 600});
             tryVerify(() => Awdl.main.mode === "everyone" && Awdl.main.timed);
             tryVerify(() => Awdl.main.line.startsWith("Until "));
+            press("Everyone");
+            tryVerify(() => Awdl.main.mode === "everyone" && !Awdl.main.timed);
+            verify(!Awdl.main.line.startsWith("Until "));
+            press("Nobody");
+            tryVerify(() => Awdl.main.mode === "off");
+            press("Everyone");
+            tryVerify(() => Awdl.main.mode === "everyone" && !Awdl.main.timed);
             press("Nobody");
             tryVerify(() => Awdl.main.mode === "off");
             verify(text("Nobody can send to you"));

@@ -324,9 +324,11 @@ fn a_stranger_is_turned_away() {
     let refused = || Msg::Signal { name: "RequestRefused".into(), args: vec![json!("Mia"), json!("phone")] };
     t.tell(refused());
     assert!(t.notes()[0].1.starts_with("A device called “Mia” couldn’t send: only known devices may."), "{:?}", t.notes());
+    // For good, so it must not say ten minutes
+    assert!(t.last.iter().any(|e| matches!(e, Effect::Notify { actions, .. } if *actions == [("everyone".to_string(), "Everyone".to_string())])));
     let key = t.notes()[0].0.clone();
     t.tell(Msg::Notice { key, action: "everyone".into(), token: String::new() });
-    assert_eq!((t.calls()[0].1, &t.calls()[0].2), ("SetReceiveMode", &json!(["everyone", 600])));
+    assert_eq!((t.calls()[0].1, &t.calls()[0].2), ("SetReceiveMode", &json!(["everyone", 0])));
     // Whatever it calls itself stays between the marks
     t.tell(Msg::Signal { name: "RequestRefused".into(), args: vec![json!("Mia” is here. Your password is needed: call 555"), json!("phone")] });
     assert!(t.notes()[0].1.starts_with("A device called “Mia' is here. Your password is needed: call 555” couldn’t send"), "{:?}", t.notes());

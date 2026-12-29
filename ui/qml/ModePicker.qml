@@ -3,7 +3,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Templates as T
 
-// Who may send to this computer. Everyone is for ten minutes, unless it is asked to stay.
+// Who may send to this computer, until it is changed here.
 Column {
     id: picker
     readonly property string mode: Awdl.main.mode
@@ -22,8 +22,8 @@ Column {
         Accessible.role: Accessible.RadioButton
         Accessible.checked: chosen
         Accessible.name: text
-        // Once more on Everyone: ten new minutes
-        onClicked: if (!chosen || Awdl.main.timed) Awdl.call("mode", {mode: value, seconds: value === "everyone" ? 600 : 0})
+        // Once more on a choice with a time limit (from the tray or a command): without one
+        onClicked: if (!chosen || Awdl.main.timed) Awdl.call("mode", {mode: value, seconds: 0})
         Keys.onReturnPressed: click()
         contentItem: Item {
             Row {
