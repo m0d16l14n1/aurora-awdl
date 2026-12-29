@@ -56,7 +56,7 @@ fn service(state: &Value, allowed: Result<(), String>) -> Vec<Finding> {
     if state["enabled"] == true {
         out.push(ok(format!("AWDL is on, as “{}”", word(state, "name"))));
         if state["receiving"] != true {
-            out.push(warn("Receiving is off: others do not see this computer", "Choose “Everyone for 10 Minutes” in the AWDL window or its icon’s menu"));
+            out.push(warn("Receiving is off: others do not see this computer", "Choose “Everyone” in the AWDL window or its icon’s menu"));
         }
     } else {
         out.push(match word(state, "status") {

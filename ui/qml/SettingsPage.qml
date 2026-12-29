@@ -82,19 +82,8 @@ Item {
 
             Section {
                 width: parent.width
-                title: qsTr("Who may send")
+                title: qsTr("Known devices")
                 line: Awdl.trusted.count === 0 ? qsTr("“Accept & trust” on a request makes its sender a known device: it can send without asking.") : ""
-                SettingRow {
-                    readonly property bool always: Awdl.main.mode === "everyone" && !Awdl.main.timed
-                    title: qsTr("Everyone, always")
-                    line: qsTr("Else “Everyone” ends after 10 minutes")
-                    enabled: Awdl.main.page === "ready"
-                    Toggle {
-                        text: parent.parent.title
-                        on: parent.parent.always
-                        onAsked: on => Awdl.call("mode", {mode: "everyone", seconds: on ? 0 : 600})
-                    }
-                }
                 Repeater {
                     model: Awdl.trusted
                     SettingRow {

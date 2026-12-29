@@ -415,7 +415,7 @@ impl App {
                     w => format!("A device called “{}”", w.replace(['“', '”', '"'], "'")),
                 };
                 self.tell("refused:", &format!("{who} couldn’t send: only known devices may. Let everyone in, then it can try again."),
-                          vec![("everyone", "Everyone for 10 Minutes")]);
+                          vec![("everyone", "Everyone")]);
             }
             "TransferChanged" => self.transfer_changed(first),
             "TransfersCleared" => self.clear_finished(),
@@ -887,7 +887,7 @@ impl App {
             ("done", "open" | "folder") => self.open_received(id, action, token),
             ("done", "retry") => self.retry(id),
             ("allow", "yes" | "no") => self.allow(id, action == "yes"),
-            ("refused", "everyone") => self.ui("mode", &json!({"mode": "everyone", "seconds": 600})),
+            ("refused", "everyone") => self.ui("mode", &json!({"mode": "everyone", "seconds": 0})),
             _ => self.emit(json!({"t": "window", "page": "main", "token": token})),
         }
     }
@@ -1462,8 +1462,8 @@ impl App {
             check(if on { "power:off" } else { "power:on" }, "AWDL", on, b(main, "usable")),
             check("mode:off", "Nobody can send to me", mode == "off", ready),
             check("mode:contacts", "Known devices can send to me", mode == "contacts", ready),
-            check("mode:everyone:600", "Everyone, for 10 minutes", mode == "everyone" && timed, ready),
             check("mode:everyone", "Everyone", mode == "everyone" && !timed, ready),
+            check("mode:everyone:600", "Everyone, for 10 minutes", mode == "everyone" && timed, ready),
         ];
         for o in self.offers.iter().take(4) {
             let id = s(o, "id");
