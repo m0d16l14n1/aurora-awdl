@@ -80,7 +80,7 @@ Each is a JSON object; `t` says what it is.
 | `copy_text` | `text` | |
 | `notice` | `key`, `action` | A button of a toast or a notification |
 | `tray` | `id` | An entry of the icon's menu |
-| `args` | `argv`, `cwd`, `token` | A command line, also that of a second start. `--failed ID FILES…` is from the widget: the files of a transfer that failed, for "Try Again". A program that does not know the transfer ignores it, and none is started for it |
+| `args` | `argv`, `cwd`, `token` | A command line, also that of a second start. `--failed ID FILES…` is from the widget: the files of a transfer that failed, for "Try Again". A program that does not know the transfer ignores it, and none is started for it. Both have the files then: whoever sees the same ones go to the same device again, not sent from here, keeps them for that transfer and no longer offers the old one |
 | `allow` | | The service said no to this session (`main` has the `page` `refused`): ask again, and the desktop may ask for a password |
 | `helper` | a message, see below | For the shared clipboard and the second display |
 | `display_send` | | Send the link of the second display: it waits like a text |

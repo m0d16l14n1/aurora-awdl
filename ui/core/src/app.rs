@@ -62,6 +62,8 @@ pub struct Parcel {
     title: String,
     /// A folder of ours with a picture from the clipboard, to be removed afterwards
     cleanup: Option<PathBuf>,
+    /// The widget and the program both have it
+    both: bool,
 }
 
 impl Parcel {
@@ -271,9 +273,7 @@ impl App {
         if !self.again_when_near.is_empty() {
             for (id, until) in std::mem::take(&mut self.again_when_near) {
                 if self.try_again(&id) {
-                    if self.role == Role::App {
-                        self.out.push(Effect::Unnotify(format!("done:{id}"))); // it said "Looking for"
-                    }
+                    self.take_back(&id); // it said "Looking for"
                 } else if now >= until {
                     self.not_again(&id);
                 } else {
@@ -539,7 +539,10 @@ impl App {
         }
         match at {
             Some(i) => self.transfers[i] = t.clone(),
-            None => self.transfers.insert(0, t.clone()),
+            None => {
+                self.same_again(&t);
+                self.transfers.insert(0, t.clone());
+            }
         }
         if state == before {
             return;
@@ -560,13 +563,44 @@ impl App {
         }
         if self.role == Role::App {
             self.transfer_ended(&id, &t, &state);
-        } else if let (Some(parcel), "failed" | "declined") = (self.sent.get(&id), &*state) {
+        } else if let (Some(parcel), "failed" | "declined") = (self.sent.get_mut(&id), &*state) {
             // The program next to us tells the user, and needs the files for its "Try Again"
             if (1..=MAX_HANDED_OVER).contains(&parcel.files.len()) {
+                parcel.both = true;
                 let files = parcel.files.iter().map(|f| Value::from(crate::paths::to_url(f)));
                 let args: Vec<Value> = ["--failed".into(), id.into()].into_iter().chain(files).collect();
                 self.emit(json!({"t": "launch", "args": args}));
             }
+        }
+    }
+
+    /// Widget and program both have the files of what the widget could not send. A new transfer that neither
+    /// asked for here nor differs from the one that failed is the other's "Try Again": the files belong to it
+    /// now, and nobody sends them a second time.
+    fn same_again(&mut self, new: &Value) {
+        let id = s(new, "id");
+        let ours = self.sent.contains_key(id) || self.waiting.values().any(|w| matches!(w, Waiting::Sent { .. }));
+        if ours || s(new, "direction") != "out" {
+            return;
+        }
+        let same = |old: &&Value| {
+            // It may be back under a new ID; one that is still there under the old one is another device
+            let device = s(old, "peer_id") == s(new, "peer_id")
+                || (s(old, "peer") == s(new, "peer") && !self.peers.iter().any(|p| s(p, "id") == s(old, "peer_id")));
+            let both = self.sent.get(s(old, "id")).is_some_and(|p| p.both); // nobody else can try the others again
+            both && device && !active(old) && ["direction", "files", "count", "total"].iter().all(|k| old[k] == new[k])
+        };
+        let Some(old) = self.transfers.iter().find(same).map(|t| s(t, "id").to_string()) else { return };
+        if let Some(parcel) = self.sent.remove(&old) {
+            self.sent.insert(id.into(), parcel);
+        }
+        self.take_back(&old);
+    }
+
+    /// The message about how a transfer ended: what it offers is done, or no longer possible
+    fn take_back(&mut self, id: &str) {
+        if self.role == Role::App {
+            self.out.push(Effect::Unnotify(format!("done:{id}")));
         }
     }
 
@@ -578,7 +612,7 @@ impl App {
         if self.sent.contains_key(id) || files.is_empty() {
             return;
         }
-        self.sent.insert(id.into(), Parcel { files, text: String::new(), title: String::new(), cleanup: None });
+        self.sent.insert(id.into(), Parcel { files, text: String::new(), title: String::new(), cleanup: None, both: true });
         if !active(&t) {
             self.transfer_ended(id, &t, s(&t, "state"));
         }
@@ -656,7 +690,7 @@ impl App {
     /// Once more, to the same device. Without a window nobody has looked for devices: then that comes first.
     fn retry(&mut self, id: &str) {
         if self.try_again(id) {
-            return;
+            return self.take_back(id);
         }
         if !matches!(self.up, Some(Ok(()))) || !self.flag("enabled") {
             return self.not_again(id);
@@ -945,6 +979,7 @@ impl App {
             },
             text,
             cleanup: a["cleanup"].as_str().map(PathBuf::from),
+            both: false,
         };
         let mut missing = String::new();
         for f in rows(&a["files"]).iter().filter_map(Value::as_str) {
