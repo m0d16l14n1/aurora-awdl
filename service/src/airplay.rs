@@ -528,7 +528,7 @@ struct Photos {
 
 impl Photos {
     /// Do this in the folder, with the rights of its owner
-    fn there<T>(&self, job: impl FnOnce(&Path) -> T) -> Result<T> {
+    fn there<T: Send>(&self, job: impl FnOnce(&Path) -> T + Send) -> Result<T> {
         match &self.owner {
             #[cfg(target_os = "linux")]
             Some(owner) => owner.on_disk(|| job(&self.folder)),

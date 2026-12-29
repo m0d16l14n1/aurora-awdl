@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """`sudo aurora-awdl airplay receive`: the photos are those of whoever typed it. In a network namespace, with a second user."""
 
+import ctypes
 import os
 from pathlib import Path
 import signal
 import socket
+import struct
 import subprocess
 import sys
+import threading
 import unittest
 
 from tests.tools import ROOT, built, wait_for
@@ -96,7 +99,7 @@ class Receiver(unittest.TestCase):
         s = self.connect(p)
         self.assertIn(b"200", self.photo(s))
         self.assertIn(b"200", self.photo(s, b"\x89PNG"))
-        # The thread is there as long as the connection, and has root's rights again
+        # Only a thread that is gone by now was the user
         for task in Path(f"/proc/{p.pid}/task").iterdir():
             status = dict(line.split(":", 1) for line in (task / "status").read_text().splitlines())
             self.assertEqual((status["Uid"].split(), status["Gid"].split()), (["0"] * 4, ["0"] * 4), status["Name"])
@@ -125,6 +128,38 @@ class Receiver(unittest.TestCase):
         s = self.connect(self.start("--dir", shared))
         self.assertIn(b"200", self.photo(s))
         self.assertEqual([p.stat().st_uid for p in shared.iterdir()], [ME])
+
+    def test_a_folder_the_user_has_mounted(self):
+        """Like sshfs or an encrypted one: the kernel lets only the user in, not even root. This one is full."""
+        folder, asked = self.folder("me/mounted", ME, ME, 0o700), []
+        fuse = os.open("/dev/fuse", os.O_RDWR)
+        self.addCleanup(os.close, fuse)
+        options = f"fd={fuse},rootmode=40000,user_id={ME},group_id={ME}".encode()
+        if ctypes.CDLL(None, use_errno=True).mount(b"test", bytes(folder), b"fuse", 0, options):
+            self.skipTest(f"no FUSE here: {os.strerror(ctypes.get_errno())}")
+        self.addCleanup(subprocess.run, ["umount", "-l", folder], check=True)
+        LOOKUP, FORGET, GETATTR, INIT, CREATE, INTERRUPT, BATCH_FORGET, ENOENT, ENOSPC, ENOSYS = 1, 2, 3, 26, 35, 36, 42, 2, 28, 38
+
+        def serve():
+            while True:
+                try:
+                    _, what, number, _, uid = struct.unpack_from("<IIQQI", os.read(fuse, 1 << 20))
+                except OSError:
+                    return  # unmounted
+                asked.append((what, uid))
+                if what in (FORGET, INTERRUPT, BATCH_FORGET):
+                    continue
+                error, answer = {LOOKUP: ENOENT, CREATE: ENOSPC, GETATTR: 0, INIT: 0}.get(what, ENOSYS), b""
+                if what == INIT:
+                    answer = struct.pack("<4I2H2I2HI28x", 7, 31, 0, 0, 0, 0, 4096, 1, 0, 0, 0)
+                elif what == GETATTR:
+                    answer = struct.pack("<QII6Q10I", 0, 0, 0, 1, *[0] * 8, 0o40700, 2, ME, ME, 0, 4096, 0)
+                os.write(fuse, struct.pack("<IiQ", 16 + len(answer), -error, number) + answer)
+        threading.Thread(target=serve, daemon=True).start()
+        p = self.start("--dir", folder)
+        self.assertEqual(p.wait(10), 1)
+        self.assertIn("No space left", p.stderr.read())
+        self.assertIn((CREATE, ME), asked)
 
     def test_not_where_only_root_may(self):
         """Neither by name nor by a link: it does not start, and says why"""
